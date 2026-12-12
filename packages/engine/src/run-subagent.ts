@@ -8,6 +8,7 @@ import { coderSubject } from './host.js';
 import { runAgentLoop, type LoopCallbacks, type LoopResult } from './loop.js';
 import type { LanguageModel } from './provider.js';
 import { registerMemoryResource } from './resources.js';
+import { SecretManager } from './secrets.js';
 import { SessionLog } from './session.js';
 import { loadSubagent, subagentSubject } from './subagent.js';
 import type { Workspace } from './workspace.js';
@@ -26,10 +27,12 @@ export async function runNamedSubagent(options: {
   grantbound: Grantbound;
   model: LanguageModel;
   store?: GrantboundStore;
+  secrets?: SecretManager;
   parentSubject?: Subject;
   maxTurns?: number;
   ttlMs?: number;
   parentSessionId?: string;
+  initialTaint?: string[];
   callbacks?: LoopCallbacks;
   signal?: AbortSignal;
 }): Promise<RunNamedSubagentResult> {
@@ -75,7 +78,9 @@ export async function runNamedSubagent(options: {
       goal: options.goal,
       maxTurns,
       session,
+      secrets: options.secrets ?? new SecretManager(options.workspace.root),
       onBehalfOf: { id: parent.id, type: parent.type },
+      initialTaint: options.initialTaint,
       callbacks: options.callbacks,
       signal: options.signal,
     });

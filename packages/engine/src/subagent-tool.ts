@@ -65,6 +65,7 @@ export function subagentRunCapability(workspace: Workspace, runtime: HarnessRunt
         store: runtime.store,
         maxTurns,
         parentSessionId: typeof context.requestId === 'string' ? context.requestId : undefined,
+        initialTaint: context.taint,
         signal: context.signal,
       });
       return {

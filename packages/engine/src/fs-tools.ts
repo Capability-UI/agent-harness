@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { readdir, stat } from 'node:fs/promises';
+import { lstat, readdir } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { BASH_TIMEOUT_MS } from './constants.js';
 import { capObservationSync } from './observations.js';
@@ -39,7 +39,14 @@ export async function walkFiles(root: string, acc: string[] = [], dir = root): P
   for (const name of entries) {
     if (SKIP_DIR.has(name)) continue;
     const abs = join(dir, name);
-    const info = await stat(abs);
+    let info;
+    try {
+      info = await lstat(abs);
+    } catch {
+      continue;
+    }
+    // Skip symbolic links to prevent broken-link crashes, infinite cycles, and jail escapes
+    if (info.isSymbolicLink()) continue;
     if (info.isDirectory()) await walkFiles(root, acc, abs);
     else if (info.isFile()) acc.push(abs);
   }

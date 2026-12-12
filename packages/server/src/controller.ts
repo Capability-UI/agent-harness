@@ -13,6 +13,7 @@ import {
 import {
   addAllowlistRule,
   applyApprovalMode,
+  buildSystemPrompt,
   createDefaultHooks,
   createHarnessCup,
   createModel,
@@ -23,16 +24,20 @@ import {
   openGrantboundStore,
   registerWorkspaceResources,
   runAgentLoop,
+  SecretManager,
   SessionLog,
   Workspace,
   type AgentGeneratedView,
   type ApprovalMode,
   type ApprovalRequest,
   type ApprovalResponse,
+  type ChatMessage,
   type GrantboundStore,
   type HarnessRuntime,
   type LanguageModel,
   type LoopResult,
+  type SecretMetadata,
+  type SecretScope,
   type SessionSummary,
 } from '@grantbound/harness-engine';
 
@@ -128,8 +133,8 @@ export class HarnessSessionController {
     });
     await grantbound.hydrate();
     await registerWorkspaceResources(grantbound, workspace, store);
-    await loadAndMountWorkspaceMcp(workspace, grantbound, coder.id).catch(() => {});
-    const model = options.model ?? createModel();
+    await loadAndMountWorkspaceMcp(workspace, grantbound, coder.id, runtime.secrets).catch(() => {});
+    const model = options.model ?? createModel(undefined, workspace.root);
     return new HarnessSessionController(
       workspace,
       store,
@@ -179,6 +184,23 @@ export class HarnessSessionController {
   }
 
   async addPolicy(policy: Policy, persist = false): Promise<void> {
+    if (
+      !policy
+      || typeof policy !== 'object'
+      || typeof policy.id !== 'string'
+      || !policy.id.trim()
+      || (policy.effect !== 'allow' && policy.effect !== 'deny')
+      || !policy.principal
+      || typeof policy.principal !== 'object'
+      || (!policy.operation || (typeof policy.operation !== 'string' && !Array.isArray(policy.operation)))
+      || !policy.resource
+      || typeof policy.resource.id !== 'string'
+      || !policy.resource.id.trim()
+      || typeof policy.priority !== 'number'
+      || !Number.isFinite(policy.priority)
+    ) {
+      throw new Error('INVALID_POLICY: id, effect, principal, operation, resource.id, and finite priority are required');
+    }
     this.grantbound.policy.replace(policy);
     if (persist && this.store.persistence.savePolicy) {
       await this.store.persistence.savePolicy(policy);
@@ -230,6 +252,51 @@ export class HarnessSessionController {
 
   listViews(): AgentGeneratedView[] {
     return [...this.views];
+  }
+
+  private getSecrets(): SecretManager {
+    if (!this.runtime.secrets) {
+      this.runtime.secrets = new SecretManager(this.workspace.root);
+    }
+    return this.runtime.secrets;
+  }
+
+  listSecrets(): SecretMetadata[] {
+    return this.getSecrets().listSecrets();
+  }
+
+  async setSecret(
+    name: string,
+    value: string,
+    options?: { scope?: SecretScope; allow?: string[] },
+  ): Promise<SecretMetadata> {
+    const sm = this.getSecrets();
+    const meta = await sm.setSecret(name, value, options);
+    sm.registerSecretResources(this.grantbound);
+    if (!this.model && (meta.name === 'OPENAI_API_KEY' || meta.name === 'ANTHROPIC_API_KEY')) {
+      const nextModel = createModel(undefined, this.workspace.root);
+      if (nextModel) {
+        this.model = nextModel;
+        this.runtime.model = nextModel;
+      }
+    }
+    return meta;
+  }
+
+  async deleteSecret(name: string, scope?: SecretScope): Promise<boolean> {
+    return this.getSecrets().deleteSecret(name, scope);
+  }
+
+  listVars(): Array<{ name: string; value: string; scope: SecretScope }> {
+    return this.getSecrets().listVars();
+  }
+
+  async setVar(name: string, value: string, scope?: SecretScope): Promise<void> {
+    await this.getSecrets().setVar(name, value, scope);
+  }
+
+  async deleteVar(name: string, scope?: SecretScope): Promise<boolean> {
+    return this.getSecrets().deleteVar(name, scope);
   }
 
   listPendingApprovals(): Array<{ sessionId: string; approval: ApprovalRequest }> {
@@ -312,6 +379,14 @@ export class HarnessSessionController {
     const ac = this.activeControllers.get(sessionId);
     if (!ac) return false;
     ac.abort();
+    // Immediately unblock any pending approvals belonging to this session
+    for (const [reqId, pending] of this.pendingApprovals) {
+      if (pending.sessionId === sessionId) {
+        this.pendingApprovals.delete(reqId);
+        this.emit({ type: 'approval_resolved', sessionId, requestId: reqId, approved: false });
+        pending.resolve({ approved: false, reason: 'Session cancelled' });
+      }
+    }
     return true;
   }
 
@@ -324,7 +399,14 @@ export class HarnessSessionController {
     const promise = (async (): Promise<LoopResult> => {
       try {
         if (!this.model) {
-          throw new Error('MODEL_NOT_CONFIGURED: Set OPENAI_API_KEY or ANTHROPIC_API_KEY');
+          const detected = createModel(undefined, this.workspace.root);
+          if (detected) {
+            this.model = detected;
+            this.runtime.model = detected;
+          }
+        }
+        if (!this.model) {
+          throw new Error('MODEL_NOT_CONFIGURED: Set OPENAI_API_KEY or ANTHROPIC_API_KEY (or store in Secrets Vault)');
         }
         const state = await loadHarnessState(this.workspace, this.store, this.coder.id);
         const session = new SessionLog(this.workspace, sessionId, this.store, this.coder.id);
@@ -333,6 +415,28 @@ export class HarnessSessionController {
           postEditCommand: this.postEditCommand,
           verifyOnStopCommand: this.verifyOnStopCommand,
         });
+
+        // Reconstruct prior conversation messages when continuing an existing sessionId
+        let initialMessages: ChatMessage[] | undefined;
+        if (options.sessionId) {
+          const priorEvents = await this.store.readSessionRaw(this.coder.id, sessionId).catch(() => []);
+          const history: ChatMessage[] = [];
+          for (const ev of priorEvents as Array<{ kind?: string; text?: string; name?: string; observation?: string }>) {
+            if (ev.kind === 'user' && ev.text) {
+              history.push({ role: 'user', content: ev.text });
+            } else if (ev.kind === 'assistant' && ev.text) {
+              history.push({ role: 'assistant', content: ev.text });
+            } else if (ev.kind === 'tool' && ev.name) {
+              history.push({ role: 'assistant', content: `[prior tool ${ev.name}]: ${String(ev.observation ?? '').slice(0, 500)}` });
+            }
+          }
+          if (history.length > 0) {
+            initialMessages = [
+              { role: 'system', content: buildSystemPrompt(state, this.workspace.root, options.prompt) },
+              ...history,
+            ];
+          }
+        }
 
         const result = await runAgentLoop({
           grantbound: this.grantbound,
@@ -343,6 +447,8 @@ export class HarnessSessionController {
           goal: options.prompt,
           maxTurns: options.maxTurns ?? 40,
           session,
+          secrets: this.getSecrets(),
+          initialMessages,
           channel: 'gui',
           onBehalfOf: { id: this.human.id, type: this.human.type },
           checkpoints: this.runtime.checkpoints,
@@ -356,7 +462,25 @@ export class HarnessSessionController {
             onToolEnd: (call, receipt, observation) => this.emit({ type: 'tool_end', sessionId, callId: call.id, name: call.name, receipt, observation }),
             onApprovalRequired: req =>
               new Promise<ApprovalResponse>(resolve => {
-                this.pendingApprovals.set(req.requestId, { sessionId, request: req, resolve });
+                if (ac.signal.aborted) {
+                  resolve({ approved: false, reason: 'Session cancelled' });
+                  return;
+                }
+                const onAbort = () => {
+                  if (this.pendingApprovals.delete(req.requestId)) {
+                    this.emit({ type: 'approval_resolved', sessionId, requestId: req.requestId, approved: false });
+                    resolve({ approved: false, reason: 'Session cancelled' });
+                  }
+                };
+                ac.signal.addEventListener('abort', onAbort, { once: true });
+                this.pendingApprovals.set(req.requestId, {
+                  sessionId,
+                  request: req,
+                  resolve: res => {
+                    ac.signal.removeEventListener('abort', onAbort);
+                    resolve(res);
+                  },
+                });
                 this.emit({ type: 'approval_required', sessionId, approval: req });
               }),
           },
@@ -377,6 +501,10 @@ export class HarnessSessionController {
 
   close(): void {
     this.unsubView();
+    for (const [reqId, pending] of this.pendingApprovals) {
+      this.pendingApprovals.delete(reqId);
+      pending.resolve({ approved: false, reason: 'Controller closed' });
+    }
     for (const ac of this.activeControllers.values()) ac.abort();
     this.store.close();
   }

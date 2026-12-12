@@ -15,18 +15,23 @@
     }
   },
   "bin": {
+    "grantbound": "./dist/src/bin.js",
+    "gb": "./dist/src/bin.js",
     "harness": "./dist/src/bin.js"
   },
   "files": [
     "dist/src",
+    "packages/gui/dist",
     "README.md"
   ],
   "scripts": {
     "build": "npm run build -w @grantbound/harness-engine && npm run build -w @grantbound/harness-server && npm run build -w @grantbound/harness-tui && tsc -p tsconfig.json",
-    "build:all": "npm run build --workspaces --if-present && tsc -p tsconfig.json",
+    "build:all": "npm run build -w @grantbound/harness-engine && npm run build -w @grantbound/harness-server && npm run build -w @grantbound/harness-tui && npm run build -w @grantbound/harness-gui && npm run build -w @grantbound/harness-desktop && tsc -p tsconfig.json",
     "check": "npm run check --workspaces --if-present && tsc -p tsconfig.json --noEmit",
     "test": "npm run test --workspaces --if-present",
-    "harness": "tsx src/bin.ts"
+    "harness": "tsx src/bin.ts",
+    "bundle:cli": "node scripts/bundle-cli.mjs",
+    "build:sea": "node scripts/build-sea.mjs"
   },
   "repository": {
     "type": "git",
@@ -37,7 +42,7 @@
   },
   "license": "MIT",
   "dependencies": {
-    "@grantbound/core": "git+https://github.com/Capability-UI/Capability-UI.git#e79224260d39c71c65a713726284477b5556d9e1",
+    "@grantbound/core": "git+https://github.com/Capability-UI/Capability-UI.git#333de4f32cfd3b48a70a86b32fbc9770f1c05a9c",
     "@grantbound/harness-engine": "*",
     "@grantbound/harness-server": "*",
     "@grantbound/harness-tui": "*"

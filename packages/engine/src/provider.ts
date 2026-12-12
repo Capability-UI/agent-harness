@@ -1,6 +1,8 @@
 import { AnthropicModel } from './anthropic-provider.js';
 import { DEFAULT_MODEL } from './constants.js';
 import type { ChatMessage, ToolCall } from './context.js';
+import { SecretManager } from './secrets.js';
+import { loadUserConfigSync } from './user-config.js';
 
 export interface ToolSpec {
   name: string;
@@ -364,29 +366,50 @@ export interface ModelConfig {
   model: string;
 }
 
-export function resolveModelConfig(overrides?: Partial<ModelConfig>): ModelConfig | undefined {
-  const provider = overrides?.provider ?? (process.env.ANTHROPIC_API_KEY && !overrides?.apiKey && !process.env.OPENAI_API_KEY ? 'anthropic' : 'openai');
+export function resolveModelConfig(overrides?: Partial<ModelConfig>, workspaceRoot?: string): ModelConfig | undefined {
+  const saved = loadUserConfigSync();
+  const vault = new SecretManager(workspaceRoot);
+  const vaultAnthropicKey = vault.getSecretForTarget('ANTHROPIC_API_KEY', 'internal:provider');
+  const vaultOpenAiKey = vault.getSecretForTarget('OPENAI_API_KEY', 'internal:provider');
+
+  const provider =
+    overrides?.provider
+    ?? (process.env.ANTHROPIC_API_KEY && !overrides?.apiKey && !process.env.OPENAI_API_KEY
+      ? 'anthropic'
+      : !process.env.OPENAI_API_KEY && !overrides?.apiKey && saved.provider
+        ? saved.provider
+        : !process.env.OPENAI_API_KEY && !overrides?.apiKey && !saved.apiKey && vaultAnthropicKey && !vaultOpenAiKey
+          ? 'anthropic'
+          : 'openai');
   if (provider === 'anthropic') {
-    const apiKey = overrides?.apiKey ?? process.env.ANTHROPIC_API_KEY;
+    const apiKey =
+      overrides?.apiKey
+      ?? process.env.ANTHROPIC_API_KEY
+      ?? (saved.provider === 'anthropic' ? saved.apiKey : undefined)
+      ?? vaultAnthropicKey;
     if (!apiKey) return undefined;
     return {
       provider: 'anthropic',
       apiKey,
-      baseUrl: overrides?.baseUrl ?? process.env.ANTHROPIC_BASE_URL ?? 'https://api.anthropic.com',
-      model: overrides?.model ?? process.env.ANTHROPIC_MODEL ?? 'claude-sonnet-4-20250514',
+      baseUrl: overrides?.baseUrl ?? process.env.ANTHROPIC_BASE_URL ?? (saved.provider === 'anthropic' ? saved.baseUrl : undefined) ?? 'https://api.anthropic.com',
+      model: overrides?.model ?? process.env.ANTHROPIC_MODEL ?? (saved.provider === 'anthropic' ? saved.model : undefined) ?? 'claude-sonnet-4-20250514',
     };
   }
-  const apiKey = overrides?.apiKey ?? process.env.OPENAI_API_KEY;
+  const apiKey =
+    overrides?.apiKey
+    ?? process.env.OPENAI_API_KEY
+    ?? (saved.provider !== 'anthropic' ? saved.apiKey : undefined)
+    ?? vaultOpenAiKey;
   if (!apiKey) return undefined;
   return {
     apiKey,
-    baseUrl: overrides?.baseUrl ?? process.env.OPENAI_BASE_URL ?? 'https://api.openai.com/v1',
-    model: overrides?.model ?? process.env.OPENAI_MODEL ?? DEFAULT_MODEL,
+    baseUrl: overrides?.baseUrl ?? process.env.OPENAI_BASE_URL ?? (saved.provider !== 'anthropic' ? saved.baseUrl : undefined) ?? 'https://api.openai.com/v1',
+    model: overrides?.model ?? process.env.OPENAI_MODEL ?? (saved.provider !== 'anthropic' ? saved.model : undefined) ?? DEFAULT_MODEL,
   };
 }
 
-export function createModel(overrides?: Partial<ModelConfig>): LanguageModel | undefined {
-  const config = resolveModelConfig(overrides);
+export function createModel(overrides?: Partial<ModelConfig>, workspaceRoot?: string): LanguageModel | undefined {
+  const config = resolveModelConfig(overrides, workspaceRoot);
   if (!config) return undefined;
   if (config.provider === 'anthropic') {
     return new AnthropicModel(config);

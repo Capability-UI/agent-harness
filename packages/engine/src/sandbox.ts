@@ -3,12 +3,26 @@ import type { ProgressChunk } from '@grantbound/core';
 import { BASH_TIMEOUT_MS } from './constants.js';
 import type { Workspace } from './workspace.js';
 
+const MAX_BUFFER_BYTES = 2 * 1024 * 1024;
+
 const SECRET_ENV_PATTERNS = [
   /API_KEY$/i,
+  /_KEY$/i,
   /TOKEN$/i,
   /SECRET$/i,
   /PASSWORD$/i,
+  /PASSWD$/i,
   /PRIVATE_KEY$/i,
+  /CREDENTIAL/i,
+  /AUTH_SOCK$/i,
+  /AUTHTOKEN/i,
+  /BEARER/i,
+  /COOKIE/i,
+  /DATABASE_URL$/i,
+  /REDIS_URL$/i,
+  /MONGO.*URL$/i,
+  /CONNECTION_STRING$/i,
+  /_DSN$/i,
   /^OPENAI_/i,
   /^ANTHROPIC_/i,
   /^OPENROUTER_/i,
@@ -19,6 +33,12 @@ const SECRET_ENV_PATTERNS = [
   /^GITHUB_/i,
   /^GH_TOKEN$/i,
   /^NPM_TOKEN$/i,
+  /^NPM_CONFIG_/i,
+  /^STRIPE_/i,
+  /^TWILIO_/i,
+  /^SLACK_/i,
+  /^DISCORD_/i,
+  /^SSH_/i,
 ];
 
 /** Return a scrubbed copy of process.env with credentials/secrets removed. */
@@ -59,7 +79,13 @@ export function detectOsSandbox(): OsSandboxKind {
 
 export interface SandboxedCommandOptions {
   workspace: Workspace;
-  command: string;
+  command?: string;
+  /** Direct argv execution (`[bin, args]`) without invoking a shell (immune to shell injection). */
+  argv?: [string, string[]];
+  /** Explicitly authorized vars and capability-scoped secrets to inject over the scrubbed environment. */
+  extraEnv?: Record<string, string>;
+  /** Optional secret redactor applied to stdout, stderr, and streaming progress chunks. */
+  redact?: (text: string) => string;
   timeoutMs?: number;
   signal?: AbortSignal;
   onProgress?: (chunk: ProgressChunk) => void;
@@ -79,15 +105,35 @@ export interface SandboxedCommandResult {
   reason?: string;
 }
 
-export async function runSandboxedCommand(options: SandboxedCommandOptions): Promise<SandboxedCommandResult> {
-  const { workspace, command, timeoutMs = BASH_TIMEOUT_MS, signal, onProgress, osSandbox = 'off', allowNetwork = false } = options;
-  if (!command.trim()) throw new Error('COMMAND_REQUIRED');
+function killProcessGroup(pid: number | undefined, sig: NodeJS.Signals): void {
+  if (!pid) return;
+  try {
+    if (process.platform !== 'win32') {
+      process.kill(-pid, sig);
+      return;
+    }
+  } catch {
+    // Fall back to direct pid kill
+  }
+  try {
+    process.kill(pid, sig);
+  } catch {
+    // Already exited
+  }
+}
 
-  const env = scrubEnv(process.env);
+export async function runSandboxedCommand(options: SandboxedCommandOptions): Promise<SandboxedCommandResult> {
+  const { workspace, command, argv, extraEnv, redact, timeoutMs = BASH_TIMEOUT_MS, signal, onProgress, osSandbox = 'off', allowNetwork = false } = options;
+  if (!argv && (!command || !command.trim())) throw new Error('COMMAND_REQUIRED');
+
+  const env = { ...scrubEnv(process.env), ...(extraEnv ?? {}) };
   const sandbox: OsSandboxKind = osSandbox === 'auto' ? detectOsSandbox() : 'none';
 
-  let bin = 'bash';
-  let args = ['-lc', command];
+  const targetBin = argv ? argv[0] : 'bash';
+  const targetArgs = argv ? argv[1] : ['-lc', command!];
+
+  let bin = targetBin;
+  let args = targetArgs;
 
   if (sandbox === 'bwrap') {
     bin = 'bwrap';
@@ -100,14 +146,15 @@ export async function runSandboxedCommand(options: SandboxedCommandOptions): Pro
       '--chdir', workspace.root,
       ...(allowNetwork ? [] : ['--unshare-net']),
       '--',
-      'bash', '-lc', command,
+      targetBin,
+      ...targetArgs,
     ];
   } else if (sandbox === 'sandbox-exec') {
     const profile = allowNetwork
       ? `(version 1)(allow default)(deny file-write* (subpath "/"))(allow file-write* (subpath "${workspace.root}") (subpath "/tmp") (subpath "/private/tmp"))`
       : `(version 1)(allow default)(deny network*)(deny file-write* (subpath "/"))(allow file-write* (subpath "${workspace.root}") (subpath "/tmp") (subpath "/private/tmp"))`;
     bin = 'sandbox-exec';
-    args = ['-p', profile, 'bash', '-lc', command];
+    args = ['-p', profile, targetBin, ...targetArgs];
   }
 
   return new Promise((resolvePromise, reject) => {
@@ -126,45 +173,31 @@ export async function runSandboxedCommand(options: SandboxedCommandOptions): Pro
       return;
     }
 
-    const child = spawn(bin, args, { cwd: workspace.root, env });
+    const child = spawn(bin, args, {
+      cwd: workspace.root,
+      env,
+      detached: process.platform !== 'win32',
+    });
     let stdout = '';
     let stderr = '';
+    let stdoutTruncated = false;
+    let stderrTruncated = false;
     let timedOut = false;
     let aborted = false;
+    let settled = false;
 
-    const onAbort = () => {
-      aborted = true;
-      child.kill('SIGTERM');
-      setTimeout(() => child.kill('SIGKILL'), 500).unref();
-    };
-    signal?.addEventListener('abort', onAbort, { once: true });
+    const cleanOut = (text: string) => (redact ? redact(text) : text);
 
-    const timer = setTimeout(() => {
-      timedOut = true;
-      child.kill('SIGKILL');
-    }, timeoutMs);
-
-    child.stdout.on('data', chunk => {
-      const text = String(chunk);
-      stdout += text;
-      onProgress?.({ stream: 'stdout', text });
-    });
-    child.stderr.on('data', chunk => {
-      const text = String(chunk);
-      stderr += text;
-      onProgress?.({ stream: 'stderr', text });
-    });
-    child.on('error', error => {
+    const finish = (code: number | null, exitSignal: NodeJS.Signals | null) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
-      reject(error);
-    });
-    child.on('close', (code, exitSignal) => {
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', onAbort);
+      const rawOut = stdoutTruncated ? `${stdout}\n[stdout truncated at ${MAX_BUFFER_BYTES} bytes]` : stdout;
+      const rawErr = stderrTruncated ? `${stderr}\n[stderr truncated at ${MAX_BUFFER_BYTES} bytes]` : stderr;
       const result: SandboxedCommandResult = {
-        stdout,
-        stderr,
+        stdout: cleanOut(rawOut),
+        stderr: cleanOut(rawErr),
         exitCode: aborted ? 130 : timedOut ? 124 : (code ?? 1),
         timedOut,
         aborted,
@@ -176,6 +209,55 @@ export async function runSandboxedCommand(options: SandboxedCommandOptions): Pro
       else if (timedOut) result.reason = 'BASH_TIMEOUT';
       else if (exitSignal) result.reason = `SIGNAL_${exitSignal}`;
       resolvePromise(result);
+    };
+
+    const onAbort = () => {
+      aborted = true;
+      killProcessGroup(child.pid, 'SIGTERM');
+      setTimeout(() => {
+        killProcessGroup(child.pid, 'SIGKILL');
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        finish(130, 'SIGTERM');
+      }, 250).unref();
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killProcessGroup(child.pid, 'SIGKILL');
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      finish(124, 'SIGKILL');
+    }, timeoutMs);
+
+    child.stdout.on('data', chunk => {
+      const text = String(chunk);
+      if (stdout.length < MAX_BUFFER_BYTES) {
+        stdout += text.slice(0, MAX_BUFFER_BYTES - stdout.length);
+      } else {
+        stdoutTruncated = true;
+      }
+      onProgress?.({ stream: 'stdout', text: cleanOut(text) });
+    });
+    child.stderr.on('data', chunk => {
+      const text = String(chunk);
+      if (stderr.length < MAX_BUFFER_BYTES) {
+        stderr += text.slice(0, MAX_BUFFER_BYTES - stderr.length);
+      } else {
+        stderrTruncated = true;
+      }
+      onProgress?.({ stream: 'stderr', text: cleanOut(text) });
+    });
+    child.on('error', error => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      reject(error);
+    });
+    child.on('close', (code, exitSignal) => {
+      finish(code, exitSignal);
     });
   });
 }

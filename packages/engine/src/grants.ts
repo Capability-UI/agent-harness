@@ -69,12 +69,13 @@ export function installDefaultResourcePolicies(grantbound: Grantbound, coderId: 
   });
 
   // Information-flow taint guardrail: if session context is tainted by untrusted external data,
-  // require explicit human_review before running shell or external MCP tools (priority 50 > normal 10).
-  for (const capId of ['workspace.bash', 'workspace.exec']) {
+  // require explicit human_review before running shell, exec, or spawning subagents for ANY agent
+  // (priority 50 > normal 10 and > turbo 30).
+  for (const capId of ['workspace.bash', 'workspace.exec', 'harness.subagent.run']) {
     grantbound.policy.replace({
       id: `taint-guard-${capId}`,
       effect: 'allow',
-      principal: { id: coderId },
+      principal: { type: 'agent' },
       operation: 'execute',
       resource: { id: capId },
       conditions: [conditions.taintPresent('untrusted_external')],
@@ -109,6 +110,7 @@ export function applyApprovalMode(grantbound: Grantbound, mode: ApprovalMode, su
   // Clear prior mode policies
   for (const capId of GUARDED_CAPABILITIES) {
     grantbound.policy.remove(`mode-${subjectId}-${capId}`);
+    grantbound.policy.remove(`mode-turbo-${subjectId}-${capId}`);
   }
   grantbound.policy.remove(`mode-turbo-${subjectId}`);
 
@@ -127,16 +129,19 @@ export function applyApprovalMode(grantbound: Grantbound, mode: ApprovalMode, su
       });
     }
   } else if (mode === 'turbo') {
-    // High-priority turbo allow without confirmation obligations (still below taint guard priority 50!)
-    grantbound.policy.replace({
-      id: `mode-turbo-${subjectId}`,
-      effect: 'allow',
-      principal: { id: subjectId },
-      operation: ['discover', 'inspect', 'execute'],
-      resource: { id: '**' },
-      obligations: [],
-      priority: 30,
-    });
+    // High-priority turbo allow without confirmation obligations, strictly scoped to GUARDED_CAPABILITIES
+    // (never `**`, so unauthorized/restricted capabilities remain denied; still below taint guard priority 50!)
+    for (const capId of GUARDED_CAPABILITIES) {
+      grantbound.policy.replace({
+        id: `mode-turbo-${subjectId}-${capId}`,
+        effect: 'allow',
+        principal: { id: subjectId },
+        operation: 'execute',
+        resource: { id: capId },
+        obligations: [],
+        priority: 30,
+      });
+    }
   }
   // 'autonomous' relies on the base priority-10 allow policies with no confirmation obligations
 }

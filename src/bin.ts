@@ -1,9 +1,29 @@
 #!/usr/bin/env node
-import { spawnSync } from 'node:child_process';
-import { runCli, type ApprovalMode } from '@grantbound/harness-engine';
+import { spawn, spawnSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
+import { mkdir, unlink, writeFile } from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
+import { createInterface } from 'node:readline/promises';
+import { fileURLToPath } from 'node:url';
+import {
+  generateDaemonSpec,
+  loadUserConfig,
+  redactUserConfig,
+  runCli,
+  runDoctor,
+  saveUserConfig,
+  SecretManager,
+  userConfigPath,
+  type ApprovalMode,
+  type SecretScope,
+  type UserConfig,
+} from '@grantbound/harness-engine';
 import { HarnessSessionController, startHarnessServer } from '@grantbound/harness-server';
 import { runHarnessTui } from '@grantbound/harness-tui';
 
+const CLI_VERSION = '0.2.0';
 const QUIET_FLAG = '--no-warnings=ExperimentalWarning';
 const hasQuietFlag = process.execArgv.includes(QUIET_FLAG);
 
@@ -24,23 +44,480 @@ function flagValue(flag: string, fallback: string): string {
   return idx >= 0 && args[idx + 1] ? args[idx + 1]! : fallback;
 }
 
-if (verb === 'serve') {
+function optionalFlag(flag: string): string | undefined {
+  const idx = args.indexOf(flag);
+  return idx >= 0 && args[idx + 1] ? args[idx + 1] : undefined;
+}
+
+function hasFlag(flag: string): boolean {
+  return args.includes(flag);
+}
+
+function positionalArgs(rawArgs: string[], valueFlags: Set<string>): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < rawArgs.length; i++) {
+    const tok = rawArgs[i]!;
+    if (valueFlags.has(tok)) {
+      i++;
+      continue;
+    }
+    if (tok.startsWith('-')) continue;
+    out.push(tok);
+  }
+  return out;
+}
+
+async function readSecretFromInput(promptLabel: string): Promise<string> {
+  if (!process.stdin.isTTY) {
+    const chunks: Buffer[] = [];
+    for await (const chunk of process.stdin) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+    return Buffer.concat(chunks).toString('utf8').replace(/\r?\n$/, '');
+  }
+  return new Promise<string>((resolveVal, rejectVal) => {
+    process.stdout.write(promptLabel);
+    const stdin = process.stdin;
+    const wasRaw = stdin.isRaw;
+    if (typeof stdin.setRawMode === 'function') stdin.setRawMode(true);
+    stdin.resume();
+    let value = '';
+    const onData = (buf: Buffer) => {
+      const str = buf.toString('utf8');
+      for (const ch of str) {
+        if (ch === '\r' || ch === '\n') {
+          stdin.off('data', onData);
+          if (typeof stdin.setRawMode === 'function') stdin.setRawMode(Boolean(wasRaw));
+          stdin.pause();
+          process.stdout.write('\n');
+          resolveVal(value);
+          return;
+        }
+        if (ch === '\u0003') {
+          stdin.off('data', onData);
+          if (typeof stdin.setRawMode === 'function') stdin.setRawMode(Boolean(wasRaw));
+          stdin.pause();
+          process.stdout.write('\n');
+          rejectVal(new Error('Aborted'));
+          return;
+        }
+        if (ch === '\u007f' || ch === '\b') {
+          if (value.length > 0) {
+            value = value.slice(0, -1);
+            process.stdout.write('\b \b');
+          }
+          continue;
+        }
+        value += ch;
+        process.stdout.write('*');
+      }
+    };
+    stdin.on('data', onData);
+  });
+}
+
+function resolveGuiDistDir(): string | undefined {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    resolve(here, '../../packages/gui/dist'),
+    resolve(here, '../packages/gui/dist'),
+    resolve(here, './gui'),
+    resolve(here, '../gui/dist'),
+  ];
+  return candidates.find(dir => existsSync(join(dir, 'index.html')));
+}
+
+function openBrowser(url: string): void {
+  const cmd = process.platform === 'darwin'
+    ? 'open'
+    : process.platform === 'win32'
+      ? 'cmd'
+      : 'xdg-open';
+  const cmdArgs = process.platform === 'win32' ? ['/c', 'start', '', url] : [url];
+  try {
+    const child = spawn(cmd, cmdArgs, { detached: true, stdio: 'ignore' });
+    child.unref();
+  } catch {
+    // Headless environment without browser opener
+  }
+}
+
+const FULL_HELP = `Grantbound Agent Harness v${CLI_VERSION}
+
+Usage:
+  grantbound                           Launch interactive TUI (when attached to a TTY)
+  grantbound -p "<prompt>"             Run one-shot headless coding loop
+  grantbound ui [options]              Start Grantbound Studio (Web GUI + PWA) and open browser
+  grantbound serve [options]           Start headless HTTP/SSE + MCP + GUI server
+  grantbound tui [options]             Launch interactive Ink TUI
+  grantbound run <prompt> [options]    Run one-shot coding loop as agent:coder
+  grantbound login [options]           Configure API key & provider (~/.config/grantbound/config.json)
+  grantbound secret <set|list|unset|import> [options]
+                                       Manage AES-256-GCM encrypted, capability-scoped secrets
+  grantbound var <set|list|unset> [options]
+                                       Manage plain environment/template variables (global or workspace)
+  grantbound config [show|path|set]    Inspect or update global CLI configuration
+  grantbound doctor [--json]           Check Node.js, SQLite, OS sandbox, credentials, and GUI bundle
+  grantbound daemon <install|uninstall|status|print>
+                                       Install/manage background Studio daemon (launchd / systemd)
+  grantbound init [--workspace <dir>]  Initialize .harness/ and grantbound.db in workspace
+  grantbound tools [--workspace <dir>] List Grantbound-authorized capabilities for agent:coder
+  grantbound subagent <create|list|run> Manage & run Grantbound-scoped subagents
+
+Secret / Var options:
+  --global                Store in global user vault/vars instead of workspace scope
+  --allow <targets>       Comma-separated allow-list for secrets (e.g. workspace.bash,mcp:github,*)
+  --from-env              Read secret value from matching process environment variable
+
+Common options:
+  --workspace, -C <dir>   Workspace root (default: cwd)
+  --mode <mode>           Approval mode: ask | allowlist | autonomous | turbo
+  --port <n>              Server port for ui / serve / daemon (default: 4110)
+  --token <secret>        Bearer/cookie token for serve (auto-generated for ui)
+  --no-auth               Disable HTTP token auth on local serve/ui
+  --no-open               Do not auto-open browser on ui
+  --version, -v           Print CLI version
+  --help, -h              Show this help
+`;
+
+if (verb === '--version' || verb === '-v') {
+  process.stdout.write(`${CLI_VERSION}\n`);
+  process.exit(0);
+}
+
+if (verb === '--help' || verb === '-h' || verb === 'help') {
+  process.stdout.write(FULL_HELP);
+  process.exit(0);
+}
+
+if (verb === 'doctor') {
   const workspaceDir = flagValue('--workspace', flagValue('-C', process.cwd()));
+  const report = await runDoctor({ guiDistDir: resolveGuiDistDir(), workspaceRoot: workspaceDir });
+  if (hasFlag('--json')) {
+    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+  } else {
+    process.stdout.write(`Grantbound Doctor (v${CLI_VERSION})\n`);
+    process.stdout.write(`  Node.js:      ${report.nodeVersion} ${report.nodeOk ? '[OK]' : '[FAIL]'}\n`);
+    process.stdout.write(`  node:sqlite:  ${report.sqliteOk ? '[OK]' : '[FAIL]'}\n`);
+    process.stdout.write(`  OS sandbox:   ${report.osSandbox}\n`);
+    process.stdout.write(`  Config file:  ${report.configPath} (${report.configExists ? 'present' : 'not created'})\n`);
+    process.stdout.write(`  Provider:     ${report.providerConfigured ? `configured (${report.providerSource})` : 'missing'}\n`);
+    process.stdout.write(`  Secrets:      ${report.secretsCount} encrypted (AES-256-GCM)\n`);
+    process.stdout.write(`  Variables:    ${report.varsCount}\n`);
+    process.stdout.write(`  Studio GUI:   ${report.guiBundleFound ? 'built' : 'not built'}\n`);
+    if (report.warnings.length > 0) {
+      process.stdout.write('\nWarnings:\n');
+      for (const w of report.warnings) process.stdout.write(`  - ${w}\n`);
+    }
+  }
+  process.exit(report.ok ? 0 : 1);
+}
+
+if (verb === 'secret') {
+  const sub = args[1] ?? 'list';
+  const workspaceDir = resolve(flagValue('--workspace', flagValue('-C', process.cwd())));
+  const scope: SecretScope = hasFlag('--global') ? 'global' : 'workspace';
+  const sm = new SecretManager(workspaceDir);
+  const valueFlags = new Set(['--workspace', '-C', '--allow']);
+  const pos = positionalArgs(args.slice(2), valueFlags);
+
+  if (sub === 'list') {
+    const items = sm.listSecrets();
+    if (hasFlag('--json')) {
+      process.stdout.write(`${JSON.stringify({ secrets: items }, null, 2)}\n`);
+    } else if (items.length === 0) {
+      process.stdout.write('No secrets stored.\n');
+    } else {
+      for (const item of items) {
+        const targets = item.allow.length > 0 ? item.allow.join(',') : '(none)';
+        process.stdout.write(`${item.name}\t${item.scope}\tallow=${targets}\t${item.hint}\n`);
+      }
+    }
+    process.exit(0);
+  }
+
+  if (sub === 'set') {
+    const name = pos[0];
+    if (!name) {
+      process.stderr.write('Usage: grantbound secret set <NAME> [VALUE] [--global] [--allow a,b] [--from-env]\n');
+      process.exit(1);
+    }
+    let value = pos[1];
+    if (hasFlag('--from-env')) {
+      value = process.env[name];
+      if (!value) {
+        process.stderr.write(`Environment variable ${name} is not set.\n`);
+        process.exit(1);
+      }
+    } else if (value === undefined) {
+      value = await readSecretFromInput(`Enter value for ${name}: `);
+    }
+    if (!value) {
+      process.stderr.write('Secret value cannot be empty.\n');
+      process.exit(1);
+    }
+    const allowFlag = optionalFlag('--allow');
+    const allow = allowFlag !== undefined
+      ? allowFlag.split(',').map(s => s.trim()).filter(Boolean)
+      : undefined;
+    try {
+      const meta = await sm.setSecret(name, value, { scope, allow });
+      const targets = meta.allow.length > 0 ? meta.allow.join(', ') : '(none — provider-only; pass --allow workspace.bash,mcp:<ns> to grant tools)';
+      process.stdout.write(`Saved secret ${meta.name} (${meta.scope}, ${meta.hint}, allow: ${targets})\n`);
+      process.exit(0);
+    } catch (err) {
+      process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
+      process.exit(1);
+    }
+  }
+
+  if (sub === 'unset' || sub === 'delete' || sub === 'rm') {
+    const name = pos[0];
+    if (!name) {
+      process.stderr.write('Usage: grantbound secret unset <NAME> [--global]\n');
+      process.exit(1);
+    }
+    try {
+      const deleted = await sm.deleteSecret(name, scope);
+      if (!deleted) {
+        process.stderr.write(`Secret ${name} not found in ${scope} scope.\n`);
+        process.exit(1);
+      }
+      process.stdout.write(`Deleted secret ${name} (${scope})\n`);
+      process.exit(0);
+    } catch (err) {
+      process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
+      process.exit(1);
+    }
+  }
+
+  if (sub === 'import') {
+    const filePath = pos[0];
+    if (!filePath) {
+      process.stderr.write('Usage: grantbound secret import <file.env> [--global] [--allow a,b]\n');
+      process.exit(1);
+    }
+    const allowFlag = optionalFlag('--allow');
+    const allow = allowFlag !== undefined
+      ? allowFlag.split(',').map(s => s.trim()).filter(Boolean)
+      : undefined;
+    try {
+      const raw = await readFile(resolve(filePath), 'utf8');
+      const entries = SecretManager.parseDotenv(raw);
+      for (const entry of entries) {
+        await sm.setSecret(entry.name, entry.value, { scope, allow });
+      }
+      process.stdout.write(`Imported ${entries.length} secret(s) into ${scope} encrypted vault: ${entries.map(e => e.name).join(', ') || '(none)'}\n`);
+      process.exit(0);
+    } catch (err) {
+      process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
+      process.exit(1);
+    }
+  }
+
+  process.stderr.write('Usage: grantbound secret <set|list|unset|import> [options]\n');
+  process.exit(1);
+}
+
+if (verb === 'var') {
+  const sub = args[1] ?? 'list';
+  const workspaceDir = resolve(flagValue('--workspace', flagValue('-C', process.cwd())));
+  const scope: SecretScope = hasFlag('--global') ? 'global' : 'workspace';
+  const sm = new SecretManager(workspaceDir);
+  const valueFlags = new Set(['--workspace', '-C']);
+  const pos = positionalArgs(args.slice(2), valueFlags);
+
+  if (sub === 'list') {
+    const items = sm.listVars();
+    if (hasFlag('--json')) {
+      process.stdout.write(`${JSON.stringify({ vars: items }, null, 2)}\n`);
+    } else if (items.length === 0) {
+      process.stdout.write('No variables stored.\n');
+    } else {
+      for (const item of items) {
+        process.stdout.write(`${item.name}=${item.value}\t(${item.scope})\n`);
+      }
+    }
+    process.exit(0);
+  }
+
+  if (sub === 'set') {
+    const name = pos[0];
+    const value = pos[1];
+    if (!name || value === undefined) {
+      process.stderr.write('Usage: grantbound var set <NAME> <VALUE> [--global]\n');
+      process.exit(1);
+    }
+    try {
+      await sm.setVar(name, value, scope);
+      process.stdout.write(`Saved variable ${name} (${scope})\n`);
+      process.exit(0);
+    } catch (err) {
+      process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
+      process.exit(1);
+    }
+  }
+
+  if (sub === 'unset' || sub === 'delete' || sub === 'rm') {
+    const name = pos[0];
+    if (!name) {
+      process.stderr.write('Usage: grantbound var unset <NAME> [--global]\n');
+      process.exit(1);
+    }
+    try {
+      const deleted = await sm.deleteVar(name, scope);
+      if (!deleted) {
+        process.stderr.write(`Variable ${name} not found in ${scope} scope.\n`);
+        process.exit(1);
+      }
+      process.stdout.write(`Deleted variable ${name} (${scope})\n`);
+      process.exit(0);
+    } catch (err) {
+      process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
+      process.exit(1);
+    }
+  }
+
+  process.stderr.write('Usage: grantbound var <set|list|unset> [options]\n');
+  process.exit(1);
+}
+
+if (verb === 'login') {
+  let provider = optionalFlag('--provider') as UserConfig['provider'];
+  let apiKey = optionalFlag('--api-key');
+  let baseUrl = optionalFlag('--base-url');
+  let model = optionalFlag('--model');
+  const approvalMode = optionalFlag('--mode') as ApprovalMode | undefined;
+
+  if (!apiKey && process.stdin.isTTY) {
+    const rl = createInterface({ input: process.stdin, output: process.stdout });
+    try {
+      const pAns = (await rl.question('Provider (openai / anthropic) [openai]: ')).trim().toLowerCase();
+      provider = pAns === 'anthropic' ? 'anthropic' : 'openai';
+      apiKey = (await rl.question(`API Key (${provider}): `)).trim();
+      const bAns = (await rl.question('Custom Base URL (leave blank for default): ')).trim();
+      if (bAns) baseUrl = bAns;
+      const mAns = (await rl.question('Default Model (leave blank for default): ')).trim();
+      if (mAns) model = mAns;
+    } finally {
+      rl.close();
+    }
+  }
+  if (!apiKey) {
+    process.stderr.write('No API key provided. Pass --api-key <key> or run interactively in a TTY.\n');
+    process.exit(1);
+  }
+  const { path } = await saveUserConfig({
+    provider: provider ?? 'openai',
+    apiKey,
+    ...(baseUrl ? { baseUrl } : {}),
+    ...(model ? { model } : {}),
+    ...(approvalMode ? { approvalMode } : {}),
+  });
+  process.stdout.write(`Saved credentials (chmod 600) to ${path}\n`);
+  process.exit(0);
+}
+
+if (verb === 'config') {
+  const sub = args[1] ?? 'show';
+  if (sub === 'path') {
+    process.stdout.write(`${userConfigPath()}\n`);
+    process.exit(0);
+  }
+  if (sub === 'set') {
+    const key = args[2];
+    const value = args[3];
+    if (!key || value === undefined) {
+      process.stderr.write('Usage: grantbound config set <provider|apiKey|baseUrl|model|approvalMode|osSandbox|defaultPort> <value>\n');
+      process.exit(1);
+    }
+    const patch: Record<string, unknown> = {
+      [key]: key === 'defaultPort' ? Number(value) : value,
+    };
+    const { path, config } = await saveUserConfig(patch as Partial<UserConfig>);
+    process.stdout.write(`Updated ${path}\n${JSON.stringify(redactUserConfig(config), null, 2)}\n`);
+    process.exit(0);
+  }
+  const cfg = await loadUserConfig();
+  process.stdout.write(`${JSON.stringify({ path: userConfigPath(), ...redactUserConfig(cfg) }, null, 2)}\n`);
+  process.exit(0);
+}
+
+if (verb === 'daemon') {
+  const action = args[1] ?? 'status';
+  const workspaceDir = resolve(flagValue('--workspace', flagValue('-C', process.cwd())));
   const port = Number(flagValue('--port', '4110'));
   const mode = flagValue('--mode', 'ask') as ApprovalMode;
-  const controller = await HarnessSessionController.create({ workspaceDir, approvalMode: mode });
-  const srv = await startHarnessServer(controller, { port });
-  process.stdout.write(`Grantbound Agent Harness server listening on ${srv.url}\n  MCP: ${srv.url}/mcp\n  Workspace: ${controller.workspace.root}\n  Mode: ${controller.getMode()}\n`);
+  const binPath = fileURLToPath(import.meta.url);
+  const spec = generateDaemonSpec({ binPath, workspaceDir, port, mode });
+
+  if (action === 'print') {
+    process.stdout.write(spec.content);
+    process.exit(0);
+  }
+  if (action === 'status') {
+    const installed = existsSync(spec.unitPath);
+    process.stdout.write(`Daemon (${spec.platform}): ${installed ? 'installed' : 'not installed'}\n  unit: ${spec.unitPath}\n`);
+    process.exit(0);
+  }
+  if (action === 'install') {
+    await mkdir(dirname(spec.unitPath), { recursive: true });
+    await writeFile(spec.unitPath, spec.content, 'utf8');
+    process.stdout.write(`Wrote daemon unit to ${spec.unitPath}\nActivate with:\n  ${spec.installHint}\n`);
+    process.exit(0);
+  }
+  if (action === 'uninstall') {
+    await unlink(spec.unitPath).catch(() => {});
+    process.stdout.write(`Removed ${spec.unitPath}\nIf running, stop with:\n  ${spec.uninstallHint}\n`);
+    process.exit(0);
+  }
+  process.stderr.write('Usage: grantbound daemon <install|uninstall|status|print>\n');
+  process.exit(1);
+}
+
+if (verb === 'serve' || verb === 'ui') {
+  const userCfg = await loadUserConfig();
+  const workspaceDir = flagValue('--workspace', flagValue('-C', process.cwd()));
+  const port = Number(flagValue('--port', String(userCfg.defaultPort ?? 4110)));
+  const mode = flagValue('--mode', userCfg.approvalMode ?? 'ask') as ApprovalMode;
+  const noAuth = hasFlag('--no-auth');
+  const authToken = noAuth
+    ? undefined
+    : (optionalFlag('--token') ?? process.env.GRANTBOUND_SERVER_TOKEN ?? (verb === 'ui' ? randomBytes(24).toString('hex') : undefined));
+  const staticDir = resolveGuiDistDir();
+
+  const controller = await HarnessSessionController.create({
+    workspaceDir,
+    approvalMode: mode,
+    osSandbox: userCfg.osSandbox ?? 'off',
+  });
+  const srv = await startHarnessServer(controller, { port, authToken, staticDir });
+  const launchUrl = authToken ? `${srv.url}/?token=${authToken}` : srv.url;
+  process.stdout.write(`Grantbound Studio server listening on ${srv.url}\n`);
+  if (staticDir) process.stdout.write(`  Studio UI: ${launchUrl}\n`);
+  process.stdout.write(`  MCP:       ${srv.url}/mcp\n`);
+  process.stdout.write(`  Workspace: ${controller.workspace.root}\n`);
+  process.stdout.write(`  Mode:      ${controller.getMode()}\n`);
+  process.stdout.write(`  Auth:      ${authToken ? 'enabled (Bearer / HttpOnly cookie)' : 'disabled (localhost-origin only)'}\n`);
+  if (verb === 'ui' && !hasFlag('--no-open')) {
+    openBrowser(launchUrl);
+  }
   process.on('SIGINT', async () => {
     await srv.close();
     controller.close();
     process.exit(0);
   });
-} else if (verb === 'tui') {
+} else if (verb === 'tui' || (!verb && process.stdin.isTTY)) {
+  const userCfg = await loadUserConfig();
   const workspaceDir = flagValue('--workspace', flagValue('-C', process.cwd()));
-  const mode = flagValue('--mode', 'ask') as ApprovalMode;
+  const mode = flagValue('--mode', userCfg.approvalMode ?? 'ask') as ApprovalMode;
   await runHarnessTui({ workspaceDir, approvalMode: mode });
   process.exit(0);
+} else if (verb === '-p' || verb === '--print') {
+  const prompt = args[1] ?? '';
+  const remaining = args.slice(2);
+  const code = await runCli(['run', prompt, ...remaining]);
+  process.exit(code);
 } else {
   const code = await runCli(args);
   process.exit(code);

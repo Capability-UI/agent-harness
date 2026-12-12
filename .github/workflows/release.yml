@@ -1,0 +1,98 @@
+name: Release Grantbound CLI & Studio Desktop
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-cli-sea:
+    name: CLI SEA (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            target: darwin-arm64
+          - os: macos-13
+            target: darwin-x64
+          - os: ubuntu-24.04
+            target: linux-x64
+          - os: windows-latest
+            target: win32-x64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm install --allow-git=all
+      - run: npm run build:all
+      - run: npm test
+      - run: npm run bundle:cli
+      - run: npm run build:sea
+      - name: Package archive (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          mkdir -p dist/release
+          cp -r dist/bundle/gui dist/sea/gui
+          tar -czf "dist/release/grantbound-${{ matrix.target }}.tar.gz" -C dist/sea grantbound gui
+      - name: Package archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/release | Out-Null
+          Copy-Item -Recurse dist/bundle/gui dist/sea/gui
+          Compress-Archive -Path dist/sea/grantbound.exe,dist/sea/gui -DestinationPath "dist/release/grantbound-${{ matrix.target }}.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.target }}
+          path: dist/release/*
+
+  build-desktop:
+    name: Studio Desktop (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, ubuntu-24.04, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm install --allow-git=all
+      - run: npm run build:all
+      - run: npm install --no-save -w @grantbound/harness-desktop electron@^35.0.0 electron-builder@^25.1.8
+      - run: npm run dist -w @grantbound/harness-desktop
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.os }}
+          path: |
+            packages/desktop/release/*.dmg
+            packages/desktop/release/*.exe
+            packages/desktop/release/*.AppImage
+            packages/desktop/release/*.deb
+            packages/desktop/release/*.zip
+          if-no-files-found: ignore
+
+  publish-release:
+    needs: [build-cli-sea, build-desktop]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Generate SHA-256 checksums
+        run: |
+          cd artifacts
+          sha256sum * > checksums.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*

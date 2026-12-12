@@ -1,0 +1,55 @@
+// Minimal ambient Electron type declarations so packages/desktop compiles & type-checks
+// without requiring the ~100MB Electron binary in headless/CI environments.
+declare module 'electron' {
+  export interface App {
+    isPackaged: boolean;
+    whenReady(): Promise<void>;
+    quit(): void;
+    on(event: string, listener: (...args: unknown[]) => void): this;
+  }
+  export interface BrowserWindowOptions {
+    width?: number;
+    height?: number;
+    minWidth?: number;
+    minHeight?: number;
+    title?: string;
+    backgroundColor?: string;
+    webPreferences?: {
+      preload?: string;
+      contextIsolation?: boolean;
+      nodeIntegration?: boolean;
+      sandbox?: boolean;
+    };
+  }
+  export class BrowserWindow {
+    constructor(options?: BrowserWindowOptions);
+    loadURL(url: string): Promise<void>;
+    isFocused(): boolean;
+    focus(): void;
+    on(event: string, listener: (...args: unknown[]) => void): this;
+    static getAllWindows(): BrowserWindow[];
+  }
+  export interface OpenDialogResult {
+    canceled: boolean;
+    filePaths: string[];
+  }
+  export const dialog: {
+    showOpenDialog(window: BrowserWindow, options: { properties: string[]; title?: string }): Promise<OpenDialogResult>;
+  };
+  export const ipcMain: {
+    handle(channel: string, listener: (...args: unknown[]) => Promise<unknown> | unknown): void;
+  };
+  export const ipcRenderer: {
+    invoke(channel: string, ...args: unknown[]): Promise<unknown>;
+  };
+  export const contextBridge: {
+    exposeInMainWorld(apiKey: string, api: unknown): void;
+  };
+  export class Notification {
+    constructor(options: { title: string; body: string });
+    show(): void;
+    on(event: string, listener: () => void): this;
+    static isSupported(): boolean;
+  }
+  export const app: App;
+}

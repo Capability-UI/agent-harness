@@ -188,9 +188,9 @@ export async function runCli(argv: string[], write: (text: string) => void = tex
     apiKey: options.apiKey,
     baseUrl: options.baseUrl,
     model: options.model,
-  });
+  }, workspace.root);
   if (!model) {
-    write('An API key is required for run (OPENAI_API_KEY or --api-key).\n');
+    write('An API key is required for run (OPENAI_API_KEY, `grantbound secret set OPENAI_API_KEY`, or --api-key).\n');
     return 1;
   }
   await ensureHarnessLayout(workspace);
@@ -209,6 +209,7 @@ export async function runCli(argv: string[], write: (text: string) => void = tex
       goal: options.prompt,
       maxTurns: options.maxTurns,
       session,
+      secrets: runtime.secrets,
     });
     write(`${stripReasoning(result.text)}\n\n[stop=${result.stopReason} turns=${result.turns} session=${result.sessionId}]\n`);
     return 0;

@@ -16,7 +16,7 @@
     "check": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@grantbound/core": "git+https://github.com/Capability-UI/Capability-UI.git#e79224260d39c71c65a713726284477b5556d9e1",
+    "@grantbound/core": "git+https://github.com/Capability-UI/Capability-UI.git#333de4f32cfd3b48a70a86b32fbc9770f1c05a9c",
     "@grantbound/harness-engine": "*",
     "@grantbound/harness-server": "*",
     "ink": "^5.1.0",

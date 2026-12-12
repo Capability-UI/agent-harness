@@ -1,0 +1,249 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
+import type { ApprovalMode } from './grants.js';
+import { detectOsSandbox, type OsSandboxKind } from './sandbox.js';
+
+export interface UserConfig {
+  provider?: 'openai' | 'anthropic';
+  apiKey?: string;
+  baseUrl?: string;
+  model?: string;
+  approvalMode?: ApprovalMode;
+  osSandbox?: 'auto' | 'off';
+  defaultPort?: number;
+}
+
+export function userConfigDir(env: NodeJS.ProcessEnv = process.env): string {
+  if (env.GRANTBOUND_CONFIG_DIR) return env.GRANTBOUND_CONFIG_DIR;
+  if (env.XDG_CONFIG_HOME) return join(env.XDG_CONFIG_HOME, 'grantbound');
+  return join(homedir(), '.config', 'grantbound');
+}
+
+export function userConfigPath(env: NodeJS.ProcessEnv = process.env): string {
+  return join(userConfigDir(env), 'config.json');
+}
+
+export function loadUserConfigSync(env: NodeJS.ProcessEnv = process.env): UserConfig {
+  const path = userConfigPath(env);
+  if (!existsSync(path)) return {};
+  try {
+    const parsed = JSON.parse(readFileSync(path, 'utf8')) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    return parsed as UserConfig;
+  } catch {
+    return {};
+  }
+}
+
+export async function loadUserConfig(env: NodeJS.ProcessEnv = process.env): Promise<UserConfig> {
+  const path = userConfigPath(env);
+  try {
+    const raw = await readFile(path, 'utf8');
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    return parsed as UserConfig;
+  } catch {
+    return {};
+  }
+}
+
+export async function saveUserConfig(patch: Partial<UserConfig>, env: NodeJS.ProcessEnv = process.env): Promise<{ path: string; config: UserConfig }> {
+  const path = userConfigPath(env);
+  const existing = await loadUserConfig(env);
+  const next: UserConfig = { ...existing, ...patch };
+  for (const [k, v] of Object.entries(next)) {
+    if (v === undefined || v === '') {
+      delete (next as Record<string, unknown>)[k];
+    }
+  }
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  await writeFile(path, `${JSON.stringify(next, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+  try {
+    await chmod(path, 0o600);
+  } catch {
+    // Ignore on filesystems that do not support POSIX chmod
+  }
+  return { path, config: next };
+}
+
+export function redactUserConfig(config: UserConfig): Record<string, unknown> {
+  return {
+    ...config,
+    ...(config.apiKey
+      ? { apiKey: config.apiKey.length > 8 ? `${config.apiKey.slice(0, 4)}...${config.apiKey.slice(-4)}` : '****' }
+      : {}),
+  };
+}
+
+export interface DoctorReport {
+  ok: boolean;
+  nodeVersion: string;
+  nodeOk: boolean;
+  sqliteOk: boolean;
+  osSandbox: OsSandboxKind;
+  configPath: string;
+  configExists: boolean;
+  providerConfigured: boolean;
+  providerSource: 'env' | 'config' | 'vault' | 'none';
+  secretsCount: number;
+  varsCount: number;
+  guiBundleFound: boolean;
+  warnings: string[];
+}
+
+export async function runDoctor(options: { guiDistDir?: string; env?: NodeJS.ProcessEnv; workspaceRoot?: string } = {}): Promise<DoctorReport> {
+  const env = options.env ?? process.env;
+  const warnings: string[] = [];
+  const nodeVersion = process.versions.node;
+  const [major, minor] = nodeVersion.split('.').map(Number);
+  const nodeOk = (major ?? 0) > 22 || ((major ?? 0) === 22 && (minor ?? 0) >= 5);
+  if (!nodeOk) warnings.push(`Node.js >= 22.5 required for built-in node:sqlite (found ${nodeVersion})`);
+
+  let sqliteOk = false;
+  try {
+    await import('node:sqlite');
+    sqliteOk = true;
+  } catch {
+    warnings.push('node:sqlite module unavailable');
+  }
+
+  const osSandbox = detectOsSandbox();
+  if (osSandbox === 'none') {
+    warnings.push('No OS-level sandbox detected (install bubblewrap/bwrap on Linux for --sandbox auto)');
+  }
+
+  const configPath = userConfigPath(env);
+  const configExists = existsSync(configPath);
+  const userCfg = loadUserConfigSync(env);
+  const { SecretManager } = await import('./secrets.js');
+  const sm = new SecretManager(options.workspaceRoot, env);
+  const secretsCount = sm.listSecrets().length;
+  const varsCount = sm.listVars().length;
+  const hasEnvKey = Boolean(env.OPENAI_API_KEY || env.ANTHROPIC_API_KEY);
+  const hasCfgKey = Boolean(userCfg.apiKey);
+  const hasVaultKey = Boolean(
+    sm.getSecretForTarget('OPENAI_API_KEY', 'internal:provider')
+    || sm.getSecretForTarget('ANTHROPIC_API_KEY', 'internal:provider'),
+  );
+  const providerConfigured = hasEnvKey || hasCfgKey || hasVaultKey;
+  const providerSource: DoctorReport['providerSource'] = hasEnvKey
+    ? 'env'
+    : hasCfgKey
+      ? 'config'
+      : hasVaultKey
+        ? 'vault'
+        : 'none';
+  if (!providerConfigured) {
+    warnings.push('No API key configured. Run `grantbound login`, `grantbound secret set OPENAI_API_KEY`, or set OPENAI_API_KEY / ANTHROPIC_API_KEY.');
+  }
+
+  const guiBundleFound = options.guiDistDir ? existsSync(join(options.guiDistDir, 'index.html')) : false;
+  if (options.guiDistDir && !guiBundleFound) {
+    warnings.push(`GUI bundle not built at ${options.guiDistDir} (run npm run build:all)`);
+  }
+
+  return {
+    ok: nodeOk && sqliteOk,
+    nodeVersion,
+    nodeOk,
+    sqliteOk,
+    osSandbox,
+    configPath,
+    configExists,
+    providerConfigured,
+    providerSource,
+    secretsCount,
+    varsCount,
+    guiBundleFound,
+    warnings,
+  };
+}
+
+export interface DaemonSpec {
+  platform: 'darwin' | 'linux';
+  unitPath: string;
+  content: string;
+  installHint: string;
+  uninstallHint: string;
+}
+
+export function generateDaemonSpec(options: {
+  platform?: NodeJS.Platform;
+  nodePath?: string;
+  binPath: string;
+  workspaceDir: string;
+  port?: number;
+  mode?: ApprovalMode;
+  homeDir?: string;
+}): DaemonSpec {
+  const platform = options.platform === 'darwin' ? 'darwin' : 'linux';
+  const home = options.homeDir ?? homedir();
+  const nodePath = options.nodePath ?? process.execPath;
+  const port = options.port ?? 4110;
+  const mode = options.mode ?? 'ask';
+
+  if (platform === 'darwin') {
+    const unitPath = join(home, 'Library', 'LaunchAgents', 'dev.grantbound.studio.plist');
+    const content = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.grantbound.studio</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${nodePath}</string>
+    <string>--no-warnings=ExperimentalWarning</string>
+    <string>${options.binPath}</string>
+    <string>serve</string>
+    <string>--workspace</string>
+    <string>${options.workspaceDir}</string>
+    <string>--port</string>
+    <string>${port}</string>
+    <string>--mode</string>
+    <string>${mode}</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>${join(home, 'Library', 'Logs', 'grantbound-studio.log')}</string>
+  <key>StandardErrorPath</key>
+  <string>${join(home, 'Library', 'Logs', 'grantbound-studio.err.log')}</string>
+</dict>
+</plist>
+`;
+    return {
+      platform,
+      unitPath,
+      content,
+      installHint: `launchctl load -w "${unitPath}"`,
+      uninstallHint: `launchctl unload -w "${unitPath}" && rm -f "${unitPath}"`,
+    };
+  }
+
+  const unitPath = join(home, '.config', 'systemd', 'user', 'grantbound-studio.service');
+  const content = `[Unit]
+Description=Grantbound Studio Background Server
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=${nodePath} --no-warnings=ExperimentalWarning ${options.binPath} serve --workspace ${options.workspaceDir} --port ${port} --mode ${mode}
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+`;
+  return {
+    platform,
+    unitPath,
+    content,
+    installHint: 'systemctl --user daemon-reload && systemctl --user enable --now grantbound-studio.service',
+    uninstallHint: `systemctl --user disable --now grantbound-studio.service && rm -f "${unitPath}"`,
+  };
+}

@@ -10,6 +10,7 @@ import {
   type ApprovalMode,
 } from './grants.js';
 import type { HarnessRuntime } from './runtime.js';
+import { SecretManager } from './secrets.js';
 import { subagentRunCapability } from './subagent-tool.js';
 import { codingCapabilities } from './tools.js';
 import type { Workspace } from './workspace.js';
@@ -38,6 +39,7 @@ export function humanSubject(id = HUMAN_ID, workspaceId?: string): Subject {
 export interface CreateHarnessCupOptions {
   receipts?: ReceiptSink;
   store?: GrantboundStore;
+  secrets?: SecretManager;
   approvalMode?: ApprovalMode;
   confirmationKey?: string;
   osSandbox?: 'auto' | 'off';
@@ -57,11 +59,13 @@ export function createHarnessCup(
   const receipts = opts.receipts ?? store?.receiptSink;
   const confirmationKey = opts.confirmationKey ?? randomBytes(32).toString('hex');
   const checkpoints = new CheckpointManager(store);
+  const secrets = opts.secrets ?? new SecretManager(workspace.root);
   const approvalMode = opts.approvalMode ?? 'autonomous';
 
   const runtime: HarnessRuntime = {
     store,
     checkpoints,
+    secrets,
     approvalMode,
     osSandbox: opts.osSandbox ?? 'off',
   };
@@ -88,6 +92,7 @@ export function createHarnessCup(
   allowCapabilitiesFor(grantbound, coder.id, capabilities.map(c => c.id), { allowDelegate: true });
   installDefaultResourcePolicies(grantbound, coder.id, human.id);
   applyApprovalMode(grantbound, approvalMode, coder.id);
+  secrets.registerSecretResources(grantbound);
 
   if (store) {
     store.attachCup(grantbound);

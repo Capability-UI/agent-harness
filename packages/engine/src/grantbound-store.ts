@@ -127,10 +127,22 @@ export function openGrantboundStore(workspace: Workspace): GrantboundStore {
   const handle = openNodeSqlite(workspace.join('.harness', 'grantbound.db'));
   handle.exec(GRANTBOUND_SQLITE_SCHEMA);
   handle.exec(APP_SCHEMA);
+  // Idempotently ensure v0.4 provenance/delegation columns exist on pre-existing DBs synchronously
+  for (const ddl of [
+    'alter table gb_receipts add column on_behalf_of text',
+    'alter table gb_receipts add column delegation_chain text',
+    'alter table gb_receipts add column approved_by text',
+    'alter table gb_receipts add column taint text',
+    'alter table gb_receipts add column reversible_by text',
+    'alter table gb_delegation_grants add column parent_grant_id text',
+    'alter table gb_delegation_grants add column max_depth integer not null default 0',
+  ]) {
+    try { handle.exec(ddl); } catch { /* column already exists */ }
+  }
   const client = handle.client;
   const persistence = new SqliteGrantboundPersistence(client);
   const { sink, hydrate } = createPersistentReceiptSink(persistence);
-  const ready = hydrate();
+  const ready = hydrate().catch(() => {});
   let attachedCup: Grantbound | undefined;
 
   async function readMemoryRow(subject: string, kind: string): Promise<string | undefined> {
@@ -237,14 +249,10 @@ export function openGrantboundStore(workspace: Workspace): GrantboundStore {
     },
 
     async appendSessionEvent(subject: string, runId: string, event: unknown): Promise<void> {
-      const { rows } = await client.query<{ next: number | null }>(
-        'select max(seq) as next from harness_sessions where subject = ? and run_id = ?',
-        [subject, runId],
-      );
-      const seq = (rows[0]?.next ?? 0) + 1;
       await client.query(
-        'insert into harness_sessions(subject, run_id, seq, event, at) values(?, ?, ?, ?, ?)',
-        [subject, runId, seq, JSON.stringify(event), nowIso()],
+        `insert into harness_sessions(subject, run_id, seq, event, at)
+         values(?, ?, coalesce((select max(seq) from harness_sessions where subject = ? and run_id = ?), 0) + 1, ?, ?)`,
+        [subject, runId, subject, runId, JSON.stringify(event), nowIso()],
       );
       if (attachedCup && !attachedCup.getResource(sessionResourceId(subject, runId))) {
         registerSessionResource(attachedCup, store, subject, runId);

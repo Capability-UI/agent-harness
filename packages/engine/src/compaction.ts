@@ -54,19 +54,35 @@ export async function compactMessages(
 
   // Stage 2: fold middle messages between [system, initialGoal] and recent tail
   const head = masked.slice(0, 2);
-  const tail = masked.slice(-keepRecent);
-  const middle = masked.slice(2, masked.length - keepRecent);
+  let splitIdx = Math.max(2, masked.length - keepRecent);
+  // Never start `tail` on a `tool` message (which would orphan its parent assistant toolCalls)
+  while (splitIdx > 2 && masked[splitIdx]?.role === 'tool') {
+    splitIdx--;
+  }
+  // If backing up landed on index 2, try advancing forward past any leading tool block instead
+  if (splitIdx <= 2) {
+    splitIdx = Math.max(2, masked.length - keepRecent);
+    while (splitIdx < masked.length && masked[splitIdx]?.role === 'tool') {
+      splitIdx++;
+    }
+  }
+  const middle = masked.slice(2, splitIdx);
+  const tail = masked.slice(splitIdx);
+  if (middle.length === 0) {
+    return { messages: masked, compacted: false, estimatedTokens: est1, droppedCount: 0 };
+  }
 
   const summaryText = options.summarize
     ? await options.summarize(middle)
     : deterministicFold(middle);
 
+  const summaryBlock = `[Compacted history: ${middle.length} earlier messages summarized]\n${summaryText}`;
+  // Preserve head[0] (system) and head[1] (initial goal) verbatim for prompt-cache prefix stability,
+  // and emit the summary as assistant when head[1] is user so user messages never repeat back-to-back.
+  const summaryRole: ChatMessage['role'] = head[1]?.role === 'user' ? 'assistant' : 'user';
   const folded: ChatMessage[] = [
     ...head,
-    {
-      role: 'user',
-      content: `[Compacted history: ${middle.length} earlier messages summarized]\n${summaryText}`,
-    },
+    { role: summaryRole, content: summaryBlock },
     ...tail,
   ];
   return {

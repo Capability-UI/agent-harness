@@ -47,17 +47,19 @@ export class AnthropicModel implements LanguageModel {
       ? [{ type: 'text', text: systemParts.join('\n\n'), cache_control: { type: 'ephemeral' } }]
       : undefined;
 
-    const nonSystem: Array<{ role: 'user' | 'assistant'; content: unknown }> = [];
+    const nonSystem: Array<{ role: 'user' | 'assistant'; content: unknown[] }> = [];
+    const pushBlocks = (role: 'user' | 'assistant', blocks: unknown[]) => {
+      const prev = nonSystem[nonSystem.length - 1];
+      if (prev && prev.role === role) {
+        prev.content.push(...blocks);
+      } else {
+        nonSystem.push({ role, content: [...blocks] });
+      }
+    };
     for (const msg of messages) {
       if (msg.role === 'system') continue;
       if (msg.role === 'tool') {
-        const block = { type: 'tool_result', tool_use_id: msg.toolCallId ?? 'unknown', content: msg.content };
-        const prev = nonSystem[nonSystem.length - 1];
-        if (prev && prev.role === 'user' && Array.isArray(prev.content)) {
-          (prev.content as unknown[]).push(block);
-        } else {
-          nonSystem.push({ role: 'user', content: [block] });
-        }
+        pushBlocks('user', [{ type: 'tool_result', tool_use_id: msg.toolCallId ?? 'unknown', content: msg.content }]);
       } else if (msg.role === 'assistant') {
         const blocks: unknown[] = [];
         if (msg.content) blocks.push({ type: 'text', text: msg.content });
@@ -66,9 +68,9 @@ export class AnthropicModel implements LanguageModel {
           try { parsed = JSON.parse(tc.arguments); } catch { parsed = {}; }
           blocks.push({ type: 'tool_use', id: tc.id, name: codec.toWire(tc.name), input: parsed });
         }
-        nonSystem.push({ role: 'assistant', content: blocks.length ? blocks : [{ type: 'text', text: '' }] });
+        pushBlocks('assistant', blocks.length ? blocks : [{ type: 'text', text: '' }]);
       } else {
-        nonSystem.push({ role: 'user', content: msg.content });
+        pushBlocks('user', [{ type: 'text', text: msg.content }]);
       }
     }
 

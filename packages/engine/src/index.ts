@@ -72,3 +72,24 @@ export { compactMessages, estimateTokens, type CompactionOptions, type Compactio
 export { createDefaultHooks, type DefaultHooksOptions } from './hooks.js';
 export { runEvaluatorSubagent, EVALUATOR_NAME } from './evaluator.js';
 export { createHttpMcpClient, loadAndMountWorkspaceMcp, type McpConfigFile, type McpServerConfig } from './mcp-loader.js';
+export {
+  userConfigDir,
+  userConfigPath,
+  loadUserConfig,
+  loadUserConfigSync,
+  saveUserConfig,
+  redactUserConfig,
+  runDoctor,
+  generateDaemonSpec,
+  type UserConfig,
+  type DoctorReport,
+  type DaemonSpec,
+} from './user-config.js';
+export {
+  SecretManager,
+  secretVaultPath,
+  varStorePath,
+  assertValidVarName,
+  type SecretScope,
+  type SecretMetadata,
+} from './secrets.js';

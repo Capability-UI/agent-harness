@@ -1,288 +1,296 @@
-# agent-harness
+# Grantbound Agent Harness
 
-A coding-agent CLI in the same family as Claude Code, Codex, Pi, and Prime Agent.
-The [Grantbound](../Capability-UI) is the kernel for tool
-definitions, authorization, and receipts; **this** repo owns the agent loop,
-context assembly, session log, and the workspace jail.
+A capability-governed coding agent and multi-surface studio in the family of Claude Code, Codex, and Pi—built with [`@grantbound/core`](https://github.com/Capability-UI/Capability-UI) as its sole operating model.
 
-- **Model-agnostic**: any OpenAI-compatible chat-completions endpoint (OpenAI, OpenRouter, local servers).
-- **Capability-governed tools**: every tool call goes through Grantbound's deny-by-default policy and produces a receipt.
-- **Jailed workspace**: all file and shell operations are confined to a single workspace root.
-- **SQLite-backed state**: agent memory, sessions, and Grantbound receipts persist in a per-workspace SQLite database at `.harness/grantbound.db`, with an ownership-based access model.
-- **Reusable subagents**: define a named subagent with its own saved system prompt, subject identity, subagent-specific memory, and a Grantbound-scoped capability set, then launch it as a session (`harness subagent run`).
-- **Built-in autoresearch**: a Karpathy-style git-ratchet loop plus real benchmarks (HumanEval, HumanEval+, MultiPL-E TS) for improving the harness itself.
+Every file read, write, edit, shell execution, memory entry, session log, external MCP tool, subagent delegation, generative UI card, and secret handle is governed by Grantbound's deny-by-default policy engine, cryptographically bound confirmations, and durable reversible receipts.
+
+- **Installable CLI (`grantbound` / `gb`)**: Interactive Ink TUI, one-shot headless mode (`-p`), configuration (`login`, `config`, `doctor`), encrypted secret vault (`secret`, `var`), and background daemon (`launchd` / `systemd`).
+- **Installable Studio App (PWA + Electron Desktop)**: Local HTTP/SSE/MCP server with per-boot `authToken` (`HttpOnly; SameSite=Strict` cookie / Bearer auth), live `AuthorizedView` & receipt inspector, one-click approval/undo cards, Secrets & Vars vault UI, installable PWA, and native Electron desktop wrapper.
+- **Model-agnostic**: Native Anthropic Messages API (`ANTHROPIC_API_KEY`) and any OpenAI-compatible `/chat/completions` endpoint (OpenAI, OpenRouter, Ollama, vLLM).
+- **Approval modes purely as policies**: `ask`, `allowlist`, `autonomous`, and `turbo` compile into Grantbound policies below a priority-50 taint guardrail—never hard-coded `if` checks.
+- **Hardened workspace jail & process sandbox**: Symlink-safe canonical writes, shell-free `workspace.exec`, detached process-group timeouts, optional OS sandboxing (`bwrap` / `sandbox-exec`), and 33-pattern ambient env scrubbing.
+- **Capability-scoped encrypted secrets**: AES-256-GCM vault stored outside git (`~/.config/grantbound/`, `0600`), per-target `--allow` gating (`workspace.bash`, `mcp:github`), fail-closed `${secret:NAME}` interpolation, and automatic output redaction.
+- **Durable SQLite state & cross-restart undo**: Memory, sessions, policies, delegations, receipts, and pre-write file checkpoints persist in `.harness/grantbound.db` via Node's built-in `node:sqlite`.
+- **Technical Paper**: Full formal operational semantics, 7 security theorems, 26-case adversarial audit, and microbenchmarks at [grantbound.com/paper](https://grantbound.com/paper/).
 
 ---
 
 ## Requirements
 
-- Node.js **>= 20** (developed on Node 22).
-- For `harness run`: an API key for an OpenAI-compatible endpoint.
+- **Node.js >= 22.5** (uses built-in `node:sqlite` with zero native database dependencies).
+- An API key for an OpenAI-compatible or Anthropic provider (via `grantbound login`, `grantbound secret set OPENAI_API_KEY --global`, env var, or `--api-key`).
 
-No sibling checkout is required. The Grantbound kernel (`@grantbound/core`) is consumed
-directly from the public [`Capability-UI`](https://github.com/Capability-UI/Capability-UI)
-repository as a **pinned git dependency** (`git+https://github.com/Capability-UI/Capability-UI.git#<commit>`).
-On install, npm clones that commit and runs Grantbound's `prepare` script to build it, so
-`npm install` resolves the package with no sibling and no registry auth.
+---
 
-## Install & build
+## Install & Build
 
-The harness builds standalone — no `../Capability-UI` needed:
+### From Source (Monorepo)
 
 ```bash
+git clone https://github.com/Capability-UI/agent-harness.git
 cd agent-harness
-npm install        # clones + builds the pinned @grantbound/core commit
-npm run build
+npm install          # resolves pinned @grantbound/core dependency
+npm run build:all    # builds engine -> server -> tui -> gui -> desktop -> root CLI
+npm link             # installs `grantbound`, `gb`, and `harness` onto PATH
 ```
 
-The CLI binary is `dist/src/bin.js` (exposed as `harness`). Re-run `npm run build`
-after a clean install or any source change. For a no-build dev loop use
-`npm run harness -- <args>` (runs `src/cli.ts` through `tsx`).
+> **Note:** On npm 12+, if installing git dependencies directly, pass `--allow-git=all`. If your environment lacks GitHub SSH access, map SSH to HTTPS via `git config --global url."https://github.com/".insteadOf ssh://git@github.com/`.
 
-### Updating the pinned Grantbound version
+### Standalone Distributions
 
-Bump the commit SHA in the `@grantbound/core` dependency in `package.json`, then
-`rm -rf node_modules package-lock.json && npm install` to re-pin.
+- **One-line installer**: `scripts/install.sh` (installs the bundled CLI + Studio GUI under `~/.local/share/grantbound` and symlinks `grantbound` / `gb` into `~/.local/bin`).
+- **Homebrew**: Formula at [packaging/homebrew/grantbound.rb](packaging/homebrew/grantbound.rb).
+- **Single-file ESM CLI bundle**: `npm run bundle:cli` emits a standalone `dist/bundle/grantbound.mjs` (~898 KB) plus `dist/bundle/gui/`.
+- **Node 22 Single Executable App (SEA)**: `npm run build:sea` compiles a native `dist/sea/grantbound` binary.
+- **Native Desktop App (`.dmg` / `.exe` / `.AppImage`)**: See [packages/desktop/README.md](packages/desktop/README.md).
 
-> **Note:** npm records the lockfile `resolved` URL for GitHub git dependencies in
-> `git+ssh://` form. If your environment lacks GitHub SSH access, force HTTPS with:
-> `git config --global url."https://github.com/".insteadOf ssh://git@github.com/`
+---
 
 ## Quickstart
 
 ```bash
-# scaffold .harness/ state in a target workspace
-npx harness init --workspace .
+# 1. Configure your LLM provider (or store the key encrypted in the vault)
+grantbound login
+# OR: grantbound secret set OPENAI_API_KEY --global --from-env
 
-# list the Grantbound-authorized tools available to the coder agent
-npx harness tools --workspace .
+# 2. Verify environment (Node >= 22.5, node:sqlite, OS sandbox, credentials, GUI bundle)
+grantbound doctor
 
-# run the agent against a goal (requires an API key)
-OPENAI_API_KEY=... npx harness run "fix the failing test" --workspace .
+# 3. Launch the interactive Ink TUI in any repository
+grantbound
+
+# 4. Run a one-shot headless coding task
+grantbound -p "fix the failing unit test and summarize the root cause"
+
+# 5. Launch Grantbound Studio (Web GUI + installable PWA)
+grantbound ui
 ```
 
-## Providers & configuration
+---
 
-The harness talks to any OpenAI-compatible `/chat/completions` endpoint. Configure
-it with environment variables or CLI flags (**flags override env**):
+## Grantbound Studio (PWA & Native Desktop)
 
-| Env var | Flag | Purpose | Default |
-| --- | --- | --- | --- |
-| `OPENAI_API_KEY` | `--api-key` | API key (required for `run`) | — |
-| `OPENAI_BASE_URL` | `--base-url` | API root, e.g. an OpenRouter or local URL | `https://api.openai.com/v1` |
-| `OPENAI_MODEL` | `--model` | Model id | `gpt-4.1-mini` |
+1. **Web Studio & Installable PWA**:
+   ```bash
+   grantbound ui                  # starts localhost server with per-boot authToken & opens Studio
+   grantbound daemon install      # installs launchd (macOS) / systemd --user (Linux) service
+   ```
+   Open Studio in Chrome, Edge, Arc, or Safari and click **Install App** to pin Grantbound Studio to your Dock or Start Menu.
+2. **Native Desktop App**:
+   ```bash
+   npm run build:all
+   npm start -w @grantbound/harness-desktop
+   ```
+   Runs `HarnessSessionController` in-process on `127.0.0.1:0` with a per-boot `authToken`, native folder picker, and OS notifications for pending approvals.
 
-Example against OpenRouter (or any compatible gateway):
+---
+
+## Providers & Configuration
+
+Resolution order (highest priority first): **CLI flags** → **Environment variables** → **`~/.config/grantbound/config.json`** → **Encrypted Secrets Vault (`OPENAI_API_KEY` / `ANTHROPIC_API_KEY`)**.
+
+| Env Var | CLI Flag | Purpose | Default |
+|---|---|---|---|
+| `OPENAI_API_KEY` | `--api-key` | OpenAI-compatible API key | — |
+| `OPENAI_BASE_URL` | `--base-url` | OpenAI-compatible base URL (OpenAI, OpenRouter, Ollama) | `https://api.openai.com/v1` |
+| `OPENAI_MODEL` | `--model` | Model ID | `gpt-4.1-mini` |
+| `ANTHROPIC_API_KEY` | `--api-key` | Native Anthropic Messages API key | — |
+| `ANTHROPIC_BASE_URL` | `--base-url` | Anthropic API root | `https://api.anthropic.com` |
+| `ANTHROPIC_MODEL` | `--model` | Anthropic model ID | `claude-sonnet-4-20250514` |
+
+Manage global preferences (`~/.config/grantbound/config.json`, `0600`):
 
 ```bash
-export OPENAI_API_KEY="$OPENROUTER_API_KEY"
-export OPENAI_BASE_URL="$YOUR_OPENAI_COMPATIBLE_BASE_URL"   # e.g. OpenRouter's /api/v1 root
-export OPENAI_MODEL="anthropic/claude-sonnet-4"
-npx harness run "make the tests pass" --workspace .
+grantbound login                          # interactive setup
+grantbound config show                    # prints redacted config
+grantbound config set approvalMode ask    # default approval mode
+grantbound config set osSandbox auto      # enable bwrap (Linux) / sandbox-exec (macOS)
 ```
 
-The provider layer (`src/provider.ts`) also handles real-world endpoint quirks:
-it sanitizes Grantbound tool ids (which contain dots) into the OpenAI function-name
-grammar and maps them back, retries transient/5xx errors with backoff, flattens
-array-form message content, and strips reasoning-model `<think>` chain-of-thought
-from the final answer.
+---
 
-## CLI reference
+## Secrets & Variables
 
+Grantbound strictly separates **encrypted secrets** from **plain variables** so credentials are never committed to `.harness/` or leaked into LLM context:
+
+- **Encrypted Secrets** (AES-256-GCM under `~/.config/grantbound/`, `0600` permissions, 256-bit key in `~/.config/grantbound/master.key` or `GRANTBOUND_MASTER_KEY`):
+  - **Scope**: Workspace (`~/.config/grantbound/workspaces/<sha256(root)>/secrets.enc.json`) or `--global` (`~/.config/grantbound/secrets.enc.json`)—**never** inside the git workspace.
+  - **Per-target capability allow-lists**: Specify `--allow` targets such as `workspace.bash`, `workspace.exec`, `mcp:github`, `mcp:*`, or `*`. Secrets without a matching target are never injected.
+  - **Grantbound resources & auto-redaction**: Registered as `restricted` resources (`secret:<NAME>`) and scrubbed to `[REDACTED:SECRET:<NAME>]` across sandbox `stdout`/`stderr`, streamed progress chunks, tool observations, and `SessionLog`.
+  - **Vault LLM keys**: Storing `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` in the vault automatically authenticates the model provider (`internal:provider`) without keeping plaintext keys in `config.json`.
+- **Plain Variables** (`~/.config/grantbound/vars.json` for `--global`, `.harness/vars.json` for workspace): Non-secret environment values injected into sandboxed commands and `.harness/mcp.json` templates.
+
+```bash
+# Masked TTY prompt or piped stdin (never echoed to stdout)
+grantbound secret set GITHUB_TOKEN --allow mcp:github
+printf '%s' "$NPM_TOKEN" | grantbound secret set NPM_TOKEN --allow workspace.bash
+grantbound secret set OPENAI_API_KEY --global --from-env
+grantbound secret import .env.local --allow workspace.bash
+grantbound secret list          # metadata & allow-lists only (never raw values)
+grantbound secret unset GITHUB_TOKEN
+
+# Plain variables
+grantbound var set NODE_ENV staging
+grantbound var list
+grantbound var unset NODE_ENV
 ```
-harness <run|init|tools|subagent> [prompt] [options]
+
+### Interpolating Secrets & Variables in `.harness/mcp.json`
+
+Reference secrets and variables safely in `.harness/mcp.json` without hard-coding credentials. If a `${secret:NAME}` does not explicitly allow `mcp:<namespace>` (or `mcp:*` / `*`), mounting fails closed with `SECRET_NOT_AUTHORIZED`:
+
+```json
+{
+  "servers": {
+    "github": {
+      "url": "https://api.githubcopilot.com/mcp/",
+      "headers": {
+        "Authorization": "Bearer ${secret:GITHUB_TOKEN}",
+        "X-Environment": "${var:NODE_ENV}"
+      },
+      "allow": ["list_issues", "get_pull_request"],
+      "defaultConfirmation": "explicit"
+    }
+  }
+}
 ```
+
+You can also manage secrets and variables in **Grantbound Studio** under the **Secrets & Vars** tab (`/api/secrets` is write-only and never returns plaintext values).
+
+---
+
+## CLI Reference
 
 | Command | Description |
-| --- | --- |
-| `run <prompt>` | Run the agent loop toward a goal as `agent:coder` (needs an API key). First-token verbs other than `run`, `init`, `tools`, and `subagent` are unknown commands (usage + exit 1), not a run prompt. |
-| `init` | Create the `.harness/` layout in the workspace. |
-| `tools` | List the Grantbound-authorized tools for `agent:coder`. |
-| `subagent create <name> --prompt <file> [--allow a,b,c]` | Save a reusable, Grantbound-scoped subagent (own subject + memory). |
-| `subagent list` | List saved subagents and their allowed capabilities. |
-| `subagent run <name> <goal>` | Run a saved subagent as its own subject (needs an API key). |
+|---|---|
+| `grantbound` | Launch interactive Ink TUI (when attached to a TTY) |
+| `grantbound -p "<prompt>"` | One-shot headless coding loop as `agent:coder` |
+| `grantbound run <prompt>` | Run one-shot coding loop with full options |
+| `grantbound ui [options]` | Start Grantbound Studio server (with per-boot auth token) & open browser |
+| `grantbound serve [options]` | Start headless HTTP/SSE + `/mcp` + Studio server |
+| `grantbound tui [options]` | Launch interactive Ink TUI explicitly |
+| `grantbound login [options]` | Configure provider & API key in `~/.config/grantbound/config.json` |
+| `grantbound config [show\|path\|set]` | Inspect or update global CLI configuration |
+| `grantbound secret <set\|list\|unset\|import>` | Manage AES-256-GCM encrypted, capability-scoped secrets |
+| `grantbound var <set\|list\|unset>` | Manage plain global or workspace variables |
+| `grantbound doctor [--json]` | Check Node.js, `node:sqlite`, OS sandbox, provider, secrets, and GUI bundle |
+| `grantbound daemon <install\|uninstall\|status\|print>` | Install or inspect background Studio daemon (`launchd` / `systemd --user`) |
+| `grantbound init` | Initialize `.harness/` layout and `.harness/grantbound.db` |
+| `grantbound tools` | Print Grantbound-authorized capabilities for `agent:coder` |
+| `grantbound subagent <create\|list\|run>` | Create, list, and run Grantbound-scoped subagents |
 
-| Option | Description | Default |
-| --- | --- | --- |
-| `--workspace <dir>`, `-C` | Workspace root (the jail) | cwd |
-| `--max-turns <n>` | Turn budget for the loop | 40 |
-| `--api-key <key>` | Override `OPENAI_API_KEY` | — |
-| `--base-url <url>` | Override `OPENAI_BASE_URL` | — |
-| `--model <id>` | Override `OPENAI_MODEL` | — |
-| `--prompt <file>` | System-prompt file for `subagent create` | — |
-| `--allow a,b,c` | Capability ids a subagent may use (`subagent create`) | read-mostly set |
-| `--help`, `-h` | Show usage | — |
+Common flags: `--workspace, -C <dir>`, `--mode <ask|allowlist|autonomous|turbo>`, `--port <n>` (default `4110`), `--token <secret>`, `--no-auth`, `--no-open`, `--max-turns <n>`, `--version`, `--help`.
 
-## Tools (Grantbound capabilities)
+---
 
-Tools are registered as Grantbound capabilities and authorized for the `agent:coder`
-subject. Each carries a risk tier, side-effect metadata, and an argument schema
-that is surfaced to the model as a function description.
+## Approval Modes & Security Invariants
 
-| Capability | Risk | What it does |
-| --- | --- | --- |
-| `workspace.read` | low | Read a text file from the workspace. |
-| `workspace.write` | medium | Create/overwrite a file. |
-| `workspace.edit` | medium | Replace one exact, unique occurrence of a string. |
-| `workspace.glob` | low | List files matching a glob. `*.md` is workspace-root only; `**/*.md` matches any depth including root. |
-| `workspace.grep` | low | Search file contents by JavaScript regex. |
-| `workspace.bash` | high | Run a shell command from the workspace root. |
-| `harness.memory.read` | low | Read AGENTS.md, progress, skills, and features. |
-| `harness.memory.append_progress` | low | Append a durable progress note. |
-| `harness.memory.write_json` | medium | Persist a structured JSON memory value. |
-| `harness.skill.read` | low | Load a named skill body from the catalog. |
-| `harness.subagent.run` | high | Run a saved named subagent in-process (coder only). Prefer this over nesting `harness subagent run` in `workspace.bash`. |
+Approval modes are compiled purely into Grantbound policies ([`applyApprovalMode`](packages/engine/src/grants.ts)):
 
-## How the loop works
+| Mode | Behavior | Policy Priority |
+|---|---|---:|
+| `ask` | Read-only tools run freely; writes, edits, shell, and subagents require HMAC-bound human approval (`preview` / `explicit`) | 20 |
+| `allowlist` | Like `ask`, plus per-session or persisted workspace allowlist rules (e.g. command prefix rules) created via *Always Allow* | 20 / 25 |
+| `autonomous` | Base agent capabilities run without per-call prompts; taint guardrails remain enforced | 10 |
+| `turbo` | Fast-path execution strictly scoped to `GUARDED_CAPABILITIES` (never `resource: '**'`) | 30 |
+| **Taint Guard** | Once any untrusted external resource/MCP tool taints the session, `workspace.bash`, `workspace.exec`, and `harness.subagent.run` escalate to mandatory `human_review` transitively across all subagents | **50** |
 
-`src/loop.ts` implements a ReAct-style loop:
+---
 
-1. Project a Grantbound **authorized view** for `agent:coder` to get the tool set.
-2. Build the system prompt from harness state (`src/context.ts`).
-3. Ask the model for the next assistant turn (text + tool calls).
-4. Dispatch each tool call through `grantbound.execute` — Grantbound authorizes it, runs the
-   handler, and returns a **receipt**; the observation is fed back to the model.
-5. Stop when the model emits no tool calls (`model_halt`) or the turn budget is hit (`max_turns`).
+## Tools (Grantbound Capabilities)
 
-To keep context bounded, only the last `KEEP_LAST_FULL_OBSERVATIONS` (5) tool
-outputs are kept verbatim; older ones are masked. Large observations are capped at
-`OBSERVATION_CHAR_CAP` (32 KB) and spilled to a workspace artifact path. Shell
-commands time out after `BASH_TIMEOUT_MS` (30 s). A timeout returns
-`timedOut=true`, `reason=BASH_TIMEOUT`, and `exitCode` 124 (not a thrown
-error). Nested `harness subagent run` inside `workspace.bash` is still bounded
-by that timer. Prefer `harness.subagent.run` for in-process child sessions.
-See `src/constants.ts` and the
-[complex-suite improvement plan](docs/plans/complex-suite-improvement-plan.md).
+| Capability | Risk | Purpose |
+|---|---|---|
+| `workspace.read` | low | Read a workspace-confined file |
+| `workspace.write` | medium | Symlink-safe create/overwrite with SQLite checkpoint (reversible via `grantbound.reverse()`) |
+| `workspace.edit` | medium | Exact unique string replacement (`OLD_STRING_NOT_UNIQUE` on ambiguity) with checkpoint |
+| `workspace.revert` | low | Restore a file from a persisted checkpoint via `receiptId` or `requestId` |
+| `workspace.glob` | low | Workspace glob search (safely skips broken/escaping symlinks) |
+| `workspace.grep` | low | Regex search across workspace files |
+| `workspace.bash` | high | Sandboxed shell command with detached process-group timeout, env scrubbing, secret allow-list & redaction |
+| `workspace.exec` | high | Shell-free `execve(2)` runner (`node`, `python3`, `bash`) on workspace scripts (immune to `$(...)` injection) |
+| `harness.memory.read` | low | Read `AGENTS.md`, progress, skills, and feature state |
+| `harness.memory.append_progress` | low | Append durable progress notes to SQLite (`grantbound.db`) |
+| `harness.memory.write_json` | medium | Persist structured JSON memory keyed by subject |
+| `harness.skill.read` | low | Load a named skill body from `.harness/skills/` |
+| `harness.subagent.run` | high | Run a named subagent in-process under attenuated, time-boxed, revocable delegation grants |
+| `harness.ui.render` | low | Emit a declarative `GenerativeViewCard` bound to human `AuthorizedView` `actionToken`s in Studio |
 
-## Harness state (`.harness/`)
-
-State is split between **files** (config the agent reads) and a **SQLite database**
-(`grantbound.db`, the durable Grantbound model + memory + sessions + receipts). `harness init`
-writes the file tree **and** creates `.harness/grantbound.db`. `harness tools` still
-uses in-memory Grantbound and does not require the DB. Init still scaffolds leftover
-`memory.json`, `progress.md`, and `sessions/`; those files are **not**
-authoritative once SQLite exists:
-
-| Path | Role | Storage |
-| --- | --- | --- |
-| `prompt.md` | Base system prompt (config) | file |
-| `feature_list.json` | Feature pass/fail tracking | file |
-| `skills/` | Skill bodies loaded via `harness.skill.read` | files |
-| `agents/<name>/` | Subagent definitions (`spec.json` + `prompt.md`) | files |
-| `artifacts/*.txt` | Spilled large tool outputs (>32 KB) | files |
-| **Agent memory** (progress + JSON) | keyed by subject | **`grantbound.db`** (`harness_memory`) |
-| **Sessions** (per-run event log) | keyed by subject | **`grantbound.db`** (`harness_sessions`) |
-| **Receipts** (authorization audit) | every `grantbound.execute` | **`grantbound.db`** (via `SqliteGrantboundPersistence`) |
-
-Memory and sessions are keyed by **subject** and read-guarded: a subject reads its
-own, and the main `agent:coder` may read any subject's (so it can inspect a
-subagent's memory), enforced in `src/grantbound-store.ts` (`openGrantboundStore`). The SQLite
-backend is Grantbound's `SqliteGrantboundPersistence` over Node's built-in `node:sqlite`.
+---
 
 ## Subagents
 
-A **subagent** is a reusable, Grantbound-scoped agent persona: a saved system prompt, its
-own subject `agent:sub:<name>`, its own memory/sessions in `grantbound.db`, and a
-capability set granted by Grantbound policy (deny-by-default gives it nothing else).
+A subagent is a reusable persona (`agent:sub:<name>`) persisted under `.harness/agents/<name>/` with isolated SQLite memory, strictly attenuated delegation grants (`maxDepth: 0`, revoked immediately on completion), and transitive taint propagation:
 
 ```bash
-# define a reviewer that may only read/search (no write/edit/bash)
-harness subagent create reviewer --prompt ./reviewer-prompt.md \
+grantbound subagent create reviewer --prompt ./reviewer-prompt.md \
   --allow workspace.read,workspace.glob,workspace.grep
 
-harness subagent list
-
-# launch it as its own session (uses its saved prompt + its own memory)
-OPENAI_API_KEY=... harness subagent run reviewer "review src/ for missing error handling"
+grantbound subagent list
+grantbound subagent run reviewer "audit src/ for missing error handling"
 ```
 
-- **Reusable across sessions:** the spec + prompt persist under
-  `.harness/agents/<name>/`, and the subagent's memory accumulates in `grantbound.db`
-  keyed by `agent:sub:<name>`, so each `subagent run` resumes the same persona.
-- **Grantbound-scoped capabilities:** `--allow` (default: a read-mostly set) becomes the
-  subagent's grant; Grantbound `project` lists only those execute-allowed tools. The
-  harness also surfaces other workspace tools as **not granted** so a call is
-  `denied` with a Grantbound receipt (the file is not written). The coder can launch a
-  saved subagent in-process with `harness.subagent.run`.
-- **Memory isolation:** a subagent reads only its own memory/sessions; the main
-  agent can read a subagent's (labeled by owner). See the design in
-  [docs/subagents.md](docs/subagents.md).
+---
 
-## Grantbound integration
+## HTTP / SSE & MCP Server API
 
-`src/host.ts` builds a deny-by-default Grantbound instance and registers the coding
-capabilities from `src/tools.ts`, granting `agent:coder` `discover`/`inspect`/
-`execute` on each. Because authorization is explicit, the agent cannot invent
-tools it was not granted, and every execution yields an auditable receipt. Tool
-descriptions authored here flow through Grantbound's `AuthorizedCapability.description`
-into the function specs the model sees.
+`grantbound serve` / `grantbound ui` exposes:
 
-## Autoresearch & benchmarks
+- `GET /api/health` — Public workspace, mode, and `policyVersion` status
+- `GET /api/view[?subject=coder|human]` — Live Grantbound `AuthorizedView` projection with scoped `actionToken`s
+- `GET /api/events` & `GET /api/sessions/:id/events` — Real-time SSE stream (`text_delta`, `tool_start`, `tool_progress`, `tool_end`, `approval_required`, `view_emitted`, `view_invalidated`)
+- `GET / POST /api/sessions`, `POST /api/sessions/:id/{message,cancel,fork}` — Multi-turn session management
+- `GET /api/approvals`, `POST /api/approvals/:requestId` — Resolve pending confirmations (with optional `alwaysAllow: 'session' | 'workspace'`)
+- `GET / POST / DELETE /api/policies`, `POST /api/policies/mode` — Live policy inspection, mutation, and mode switching
+- `GET /api/receipts`, `POST /api/receipts/:id/reverse` — Audit log and cross-restart file undo
+- `GET /api/resources`, `GET / DELETE /api/delegations`, `GET /api/subagents`, `GET /api/views`, `POST /api/actions`
+- `GET / POST / DELETE /api/secrets` (write-only, metadata only) & `GET / POST / DELETE /api/vars`
+- `POST /mcp` — Standard MCP JSON-RPC endpoint backed by Grantbound
 
-`research/` contains a self-improvement harness modeled on Karpathy's autoresearch
-ratchet: propose one change → build → run unit tests → run a fixed evaluator →
-keep the change only if it strictly improves `(passes, -totalTurns)`, otherwise
-`git checkout` reverts it.
+All non-health routes enforce localhost-only CORS origin checks and optional Bearer / `HttpOnly; SameSite=Strict` cookie authentication (`--token` / auto-generated on `grantbound ui`).
+
+---
+
+## Monorepo Layout
+
+| Path | Package / Role |
+|---|---|
+| `src/bin.ts` | Unified `grantbound` / `gb` / `harness` CLI entry point |
+| `packages/engine` | `@grantbound/harness-engine`: Grantbound wiring, tools, jail, sandbox, `SecretManager`, ReAct loop, compaction, checkpoints, SQLite store, providers, subagents, MCP loader, user config/doctor/daemon |
+| `packages/server` | `@grantbound/harness-server`: Transport-agnostic `HarnessSessionController` + hardened HTTP/SSE/MCP/static GUI server |
+| `packages/tui` | `@grantbound/harness-tui`: Interactive Ink terminal UI |
+| `packages/gui` | `@grantbound/harness-gui`: React + Vite Grantbound Studio (PWA with service worker, approval cards, policy/receipt/secret control plane) |
+| `packages/desktop` | `@grantbound/harness-desktop`: Native Electron wrapper (`.dmg` / `.exe` / `.AppImage`) |
+| `scripts/` | `bundle-cli.mjs` (esbuild single-file CLI), `build-sea.mjs` (Node 22 SEA), `install.sh` |
+| `packaging/homebrew/` | Homebrew formula (`grantbound.rb`) |
+| `.github/workflows/` | Automated multi-platform release workflow (`release.yml`) |
+| `research/` | Karpathy-style autoresearch ratchet loop & benchmark batteries (HumanEval, HumanEval+, MultiPL-E TS) |
+
+---
+
+## Testing & Verification
 
 ```bash
-# score the harness on a benchmark (uses OPENAI_* env for the solver model)
-EVAL_BATTERY=humaneval HUMANEVAL_N=10 node research/eval/run.mjs
+npm run build:all   # topological build across all 5 packages + root CLI
+npm run check       # strict TypeScript check (tsc --noEmit) across workspaces
+npm test            # runs engine (65 tests) and server (4 tests) suites
+npm run bundle:cli  # builds standalone dist/bundle/grantbound.mjs + GUI assets
+```
 
-# run the ratchet loop (researcher + solver = OPENAI_MODEL)
+### Autoresearch & Benchmarks
+
+```bash
+EVAL_BATTERY=humaneval HUMANEVAL_N=10 node research/eval/run.mjs
 EVAL_BATTERY=multiplts RESEARCH_ITERATIONS=4 node research/loop.mjs
 ```
 
-Batteries (select with `EVAL_BATTERY`):
+---
 
-| Battery | Source | Grader | Notes |
-| --- | --- | --- | --- |
-| `battery` | synthetic | `node` | quick smoke tasks (default) |
-| `hard` | synthetic | `node` | tight-budget tasks: edit-uniqueness, large-file, multi-file refactors, masking recall |
-| `humaneval` | `openai/openai_humaneval` | `python3` | real HumanEval, official hidden tests |
-| `humanevalplus` | `evalplus/humanevalplus` | `python3` + numpy | HumanEval with stricter EvalPlus tests |
-| `multiplts` | `nuprl/MultiPL-E` (`humaneval-ts`) | `tsx` | HumanEval translated to TypeScript (native) |
+## Documentation & Paper
 
-Real benchmark data is fetched from the HuggingFace datasets-server and cached
-under `research/eval/data/` for reproducibility (`research/eval/fetch-benchmark.mjs`,
-`fetch-humaneval.mjs`). See `research/program.md` for the research brief and
-`research/results*.tsv` for recorded ratchet runs.
-
-## Project layout
-
-| Path | Role |
-| --- | --- |
-| `src/cli.ts` | Argument parsing and command dispatch. |
-| `src/bin.ts` | CLI entry: re-exec with sqlite ExperimentalWarning disabled. |
-| `src/host.ts` | Deny-by-default Grantbound, `agent:coder` subject. |
-| `src/tools.ts` | Coding capabilities (the ACI tool set). |
-| `src/loop.ts` | ReAct loop over `grantbound.execute`. |
-| `src/context.ts` | System prompt, skill index, observation masking. |
-| `src/provider.ts` | OpenAI-compatible client (tool-name codec, retries, normalization). |
-| `src/fs-tools.ts` | glob / grep / bash primitives. |
-| `src/workspace.ts` | Workspace jail (path confinement). |
-| `src/harness-state.ts` | `.harness/` layout and state loading (memory from `grantbound.db`). |
-| `src/grantbound-store.ts` | SQLite store: `.harness/grantbound.db` memory/sessions + persisted receipt sink + access model. |
-| `src/subagent.ts` | Subagent specs (`agent:sub:<name>`), create/load/list, Grantbound scoping. |
-| `src/session.ts` | Session logging into `grantbound.db` (per subject). |
-| `src/observations.ts` | Observation capping / artifact spill. |
-| `research/` | Autoresearch loop, evaluators, and benchmark batteries. |
-
-## Testing
-
-```bash
-npm run build   # emit dist/
-npm test        # build + node --test dist/test/*.test.js
-npm run check   # type-check only (tsc --noEmit)
-```
-
-## Docs
-
-- Worked example (how the agent works & evolves, with diagrams): [docs/agent-via-grantbound.md](docs/agent-via-grantbound.md)
-- Subagents (design, memory model, Grantbound scoping, with diagrams): [docs/subagents.md](docs/subagents.md)
-- Developer overview: [docs/developer/overview.md](docs/developer/overview.md)
-- Research synthesis: [docs/llm-agent-harness-research.md](docs/llm-agent-harness-research.md)
-- Plans: [complex-suite improvement plan](docs/plans/complex-suite-improvement-plan.md) · [Grantbound as the operating model](docs/plans/2026-09-15-001-plan-grantbound-agent-operating-model.md) · [initial harness plan](docs/plans/2026-09-07-001-plan-grantbound-harness.md)
-- Box eval notes (2026-09-18): [docs/eval/box-complex-suite-2026-09-18.md](docs/eval/box-complex-suite-2026-09-18.md)
+- **Technical Paper (Protocol + Harness)**: [grantbound.com/paper](https://grantbound.com/paper/)
+- **Grantbound Core Protocol**: [Capability-UI/Capability-UI](https://github.com/Capability-UI/Capability-UI)
+- **Worked example & design docs**: [docs/agent-via-cup.md](docs/agent-via-cup.md) · [docs/subagents.md](docs/subagents.md) · [docs/developer/overview.md](docs/developer/overview.md) · [docs/llm-agent-harness-research.md](docs/llm-agent-harness-research.md)
 
 ## License
 

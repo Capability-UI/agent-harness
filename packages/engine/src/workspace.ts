@@ -1,4 +1,4 @@
-import { mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 export class Workspace {
@@ -19,19 +19,59 @@ export class Workspace {
     return abs;
   }
 
-  assertInside(abs: string): void {
-    const rel = relative(this.root, abs);
+  assertInside(abs: string, baseRoot = this.root): void {
+    const rel = relative(baseRoot, abs);
     if (rel === '') return;
     if (isAbsolute(rel) || rel.split(sep)[0] === '..') {
       throw new Error('PATH_OUTSIDE_WORKSPACE');
     }
   }
 
+  private async canonicalRoot(): Promise<string> {
+    return realpath(this.root).catch(() => this.root);
+  }
+
   async resolveExisting(input: string): Promise<string> {
     const abs = this.resolvePath(input);
+    const rootReal = await this.canonicalRoot();
     const real = await realpath(abs);
-    this.assertInside(real);
+    this.assertInside(real, rootReal);
     return real;
+  }
+
+  /** Verify every existing ancestor of `abs` and `abs` itself (if symlink) stay inside canonical workspace root. */
+  private async assertWriteTargetInside(abs: string): Promise<void> {
+    const rootReal = await this.canonicalRoot();
+    // Walk up until we find an existing ancestor and verify its realpath is inside rootReal
+    let probe = dirname(abs);
+    while (true) {
+      try {
+        const realParent = await realpath(probe);
+        this.assertInside(realParent, rootReal);
+        break;
+      } catch {
+        const parent = dirname(probe);
+        if (parent === probe) throw new Error('PATH_OUTSIDE_WORKSPACE');
+        probe = parent;
+      }
+    }
+    // Check if the target itself already exists as a symlink
+    try {
+      const linkInfo = await lstat(abs);
+      if (linkInfo.isSymbolicLink()) {
+        let targetReal: string;
+        try {
+          targetReal = await realpath(abs);
+        } catch {
+          // Broken symlink: do not allow writing through an unresolved symlink
+          throw new Error('PATH_OUTSIDE_WORKSPACE');
+        }
+        this.assertInside(targetReal, rootReal);
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message === 'PATH_OUTSIDE_WORKSPACE') throw err;
+      // ENOENT is normal when creating a new file
+    }
   }
 
   async readText(input: string): Promise<string> {
@@ -43,7 +83,12 @@ export class Workspace {
 
   async writeText(input: string, content: string): Promise<{ path: string; bytes: number }> {
     const abs = this.resolvePath(input);
+    await this.assertWriteTargetInside(abs);
     await mkdir(dirname(abs), { recursive: true });
+    // Re-verify parent realpath after mkdir
+    const rootReal = await this.canonicalRoot();
+    const realParent = await realpath(dirname(abs));
+    this.assertInside(realParent, rootReal);
     await writeFile(abs, content, 'utf8');
     return { path: relative(this.root, abs) || '.', bytes: Buffer.byteLength(content) };
   }
@@ -54,6 +99,7 @@ export class Workspace {
     const parts = current.split(oldString);
     const replacements = parts.length - 1;
     if (replacements === 0) throw new Error('OLD_STRING_NOT_FOUND');
+    if (replacements > 1) throw new Error(`OLD_STRING_NOT_UNIQUE:${replacements}`);
     await this.writeText(input, parts.join(newString));
     return { path: input, replacements };
   }

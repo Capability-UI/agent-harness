@@ -151,8 +151,18 @@ export function codingCapabilities(workspace: Workspace, store?: GrantboundStore
       },
       handler: async (input: unknown) => {
         if (!runtime?.checkpoints) throw new Error('CHECKPOINTS_NOT_ENABLED');
-        const receiptId = str(asRecord(input), 'receiptId');
-        return runtime.checkpoints.revert(workspace, receiptId);
+        const rec = asRecord(input);
+        const receiptId = str(rec, 'receiptId');
+        const original = asRecord(rec.original);
+        const fallbackRequestId = str(original, 'requestId');
+        try {
+          return await runtime.checkpoints.revert(workspace, receiptId);
+        } catch (err) {
+          if (fallbackRequestId && fallbackRequestId !== receiptId) {
+            return runtime.checkpoints.revert(workspace, fallbackRequestId);
+          }
+          throw err;
+        }
       },
     }),
     capabilityBase('workspace.glob', {
@@ -204,9 +214,14 @@ export function codingCapabilities(workspace: Workspace, store?: GrantboundStore
         properties: { command: { type: 'string', description: 'Shell command to execute, e.g. "npm test".' } },
       },
       handler: async (input: unknown, context: ExecutionContext) => {
+        const extraEnv = runtime?.secrets
+          ? { ...runtime.secrets.resolveVars(), ...runtime.secrets.resolveSecretsForTarget('workspace.bash') }
+          : undefined;
         const result = await runSandboxedCommand({
           workspace,
           command: str(asRecord(input), 'command'),
+          extraEnv,
+          redact: runtime?.secrets ? text => runtime.secrets!.redactText(text) : undefined,
           signal: context.signal,
           onProgress: context.onProgress,
           osSandbox: runtime?.osSandbox ?? 'off',
@@ -233,17 +248,24 @@ export function codingCapabilities(workspace: Workspace, store?: GrantboundStore
       handler: async (input: unknown, context: ExecutionContext) => {
         const rec = asRecord(input);
         const relPath = str(rec, 'path');
+        const abs = await workspace.resolveExisting(relPath);
         const runner = str(rec, 'runner') || (relPath.endsWith('.py') ? 'python3' : relPath.endsWith('.sh') ? 'bash' : 'node');
-        const args = Array.isArray(rec.args) ? (rec.args as unknown[]).map(a => JSON.stringify(String(a))).join(' ') : '';
-        const abs = workspace.join(relPath);
+        if (!['node', 'python3', 'bash'].includes(runner)) {
+          throw new Error(`INVALID_RUNNER:${runner}`);
+        }
+        const rawArgs = Array.isArray(rec.args) ? (rec.args as unknown[]).map(a => String(a)) : [];
         if (runtime?.grantbound && !runtime.grantbound.getResource(artifactResourceId(relPath))) {
           const content = await workspace.readText(relPath).catch(() => '');
           registerFileArtifact(runtime.grantbound, workspace, relPath, { owner: actingSubject(context), content, executable: true });
         }
-        const cmd = `${runner} ${JSON.stringify(abs)}${args ? ` ${args}` : ''}`;
+        const extraEnv = runtime?.secrets
+          ? { ...runtime.secrets.resolveVars(), ...runtime.secrets.resolveSecretsForTarget('workspace.exec') }
+          : undefined;
         const result = await runSandboxedCommand({
           workspace,
-          command: cmd,
+          argv: [runner, [abs, ...rawArgs]],
+          extraEnv,
+          redact: runtime?.secrets ? text => runtime.secrets!.redactText(text) : undefined,
           signal: context.signal,
           onProgress: context.onProgress,
           osSandbox: runtime?.osSandbox ?? 'auto',
