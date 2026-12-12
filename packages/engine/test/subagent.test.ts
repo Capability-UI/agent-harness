@@ -133,7 +133,7 @@ test('memory isolation: coder can read a subagent, another subagent cannot', asy
     // The subagent may read its own progress.
     assert.match(await store.readProgress(reviewer, reviewer), /looked at the diff/);
     // A different subagent may not read it.
-    await assert.rejects(() => store.readProgress(other, reviewer), /CUP_FORBIDDEN/);
+    await assert.rejects(() => store.readProgress(other, reviewer), /CUP_NOT_AUTHORIZED/);
   } finally {
     store.close();
   }

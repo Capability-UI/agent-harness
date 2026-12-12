@@ -114,9 +114,9 @@ test('access model: coder may read a sub-agent, sub-agent may not read coder', a
     assert.match(await store.readProgress(REVIEWER, REVIEWER), /reviewer progress/);
 
     // A sub-agent may not read the coder's memory or sessions.
-    await assert.rejects(() => store.readProgress(REVIEWER, CODER), /CUP_FORBIDDEN/);
-    await assert.rejects(() => store.readMemoryJson(REVIEWER, CODER), /CUP_FORBIDDEN/);
-    await assert.rejects(() => store.readSession(REVIEWER, CODER, 'run-y'), /CUP_FORBIDDEN/);
+    await assert.rejects(() => store.readProgress(REVIEWER, CODER), /CUP_NOT_AUTHORIZED/);
+    await assert.rejects(() => store.readMemoryJson(REVIEWER, CODER), /CUP_NOT_AUTHORIZED/);
+    await assert.rejects(() => store.readSession(REVIEWER, CODER, 'run-y'), /CUP_NOT_AUTHORIZED/);
   } finally {
     store.close();
   }

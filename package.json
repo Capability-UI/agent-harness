@@ -1,8 +1,11 @@
 {
   "name": "@capability-ui/agent-harness",
-  "version": "0.1.0",
-  "description": "Coding agent CLI harness with Capability UI as the tool and policy kernel.",
+  "version": "0.2.0",
+  "description": "Coding agent harness with Capability UI Protocol as the operating model, headless server, Ink TUI, and React/Vite Web GUI.",
   "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
   "main": "dist/src/index.js",
   "types": "dist/src/index.d.ts",
   "exports": {
@@ -19,9 +22,10 @@
     "README.md"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.json",
-    "check": "tsc -p tsconfig.json --noEmit",
-    "test": "npm run build && node --test dist/test/*.test.js",
+    "build": "npm run build -w @capability-ui/harness-engine && npm run build -w @capability-ui/harness-server && npm run build -w @capability-ui/harness-tui && tsc -p tsconfig.json",
+    "build:all": "npm run build --workspaces --if-present && tsc -p tsconfig.json",
+    "check": "npm run check --workspaces --if-present && tsc -p tsconfig.json --noEmit",
+    "test": "npm run test --workspaces --if-present",
     "harness": "tsx src/bin.ts"
   },
   "repository": {
@@ -29,11 +33,14 @@
     "url": "git+https://github.com/Capability-UI/agent-harness.git"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22.5"
   },
   "license": "MIT",
   "dependencies": {
-    "@capability-ui/core": "git+https://github.com/Capability-UI/Capability-UI.git#530f8815ba3637c8115061f6102347c4b3aa0dd3"
+    "@capability-ui/core": "git+https://github.com/Capability-UI/Capability-UI.git#02eb142d9920f2ddc2101da3d4af092be02b9f68",
+    "@capability-ui/harness-engine": "*",
+    "@capability-ui/harness-server": "*",
+    "@capability-ui/harness-tui": "*"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

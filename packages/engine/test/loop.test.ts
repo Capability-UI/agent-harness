@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { openCupStore } from '../src/cup-store.js';
 import { createHarnessCup } from '../src/host.js';
 import { ensureHarnessLayout, loadHarnessState } from '../src/harness-state.js';
-import { runAgentLoop, unauthorizedToolSpecs } from '../src/loop.js';
+import { runAgentLoop } from '../src/loop.js';
 import type { LanguageModel } from '../src/provider.js';
 import { runNamedSubagent } from '../src/run-subagent.js';
 import { SessionLog } from '../src/session.js';
@@ -85,13 +85,12 @@ test('scoped subagent write is denied with a receipt and does not create the fil
   const store = openCupStore(workspace);
   try {
     const { cup } = createHarnessCup(workspace, store.receiptSink, store);
-    const extraTools = unauthorizedToolSpecs(codingCapabilities(workspace, store), ['workspace.read', 'workspace.glob']);
-    assert.ok(extraTools.some(tool => tool.name === 'workspace.write'));
     let calls = 0;
     const model: LanguageModel = {
       async complete(_messages, tools) {
         calls += 1;
-        assert.ok(tools.some(tool => tool.name === 'workspace.write'));
+        assert.ok(!tools.some(tool => tool.name === 'workspace.write'));
+        assert.ok(tools.some(tool => tool.name === 'workspace.read'));
         if (calls === 1) {
           return {
             text: '',
@@ -112,9 +111,9 @@ test('scoped subagent write is denied with a receipt and does not create the fil
       cup,
       model,
       store,
-      extraTools,
       maxTurns: 4,
     });
+    assert.equal(cup.listDelegations('agent:sub:notes-readonly').length, 0);
     assert.equal(result.stopReason, 'model_halt');
     await assert.rejects(() => workspace.readText('SHOULD_NOT_EXIST.txt'));
     const denied = store.receiptSink.all().filter(receipt =>

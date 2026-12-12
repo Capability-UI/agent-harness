@@ -1,0 +1,28 @@
+{
+  "name": "@capability-ui/harness-tui",
+  "version": "0.2.0",
+  "description": "Ink (React) Terminal UI for agent-harness powered by Capability UI Protocol AuthorizedViews.",
+  "type": "module",
+  "main": "dist/src/index.js",
+  "types": "dist/src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "import": "./dist/src/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "check": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@capability-ui/core": "git+https://github.com/Capability-UI/Capability-UI.git#02eb142d9920f2ddc2101da3d4af092be02b9f68",
+    "@capability-ui/harness-engine": "*",
+    "@capability-ui/harness-server": "*",
+    "ink": "^5.1.0",
+    "react": "^18.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.12"
+  }
+}

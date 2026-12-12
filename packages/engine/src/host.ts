@@ -1,0 +1,97 @@
+import './sqlite-warning.js';
+import { randomBytes } from 'node:crypto';
+import { denyByDefault, subject, type CapabilityUI, type ReceiptSink, type Subject } from '@capability-ui/core';
+import { CheckpointManager } from './checkpoints.js';
+import type { CupStore } from './cup-store.js';
+import {
+  allowCapabilitiesFor,
+  applyApprovalMode,
+  installDefaultResourcePolicies,
+  type ApprovalMode,
+} from './grants.js';
+import type { HarnessRuntime } from './runtime.js';
+import { subagentRunCapability } from './subagent-tool.js';
+import { codingCapabilities } from './tools.js';
+import type { Workspace } from './workspace.js';
+
+export type { HarnessRuntime } from './runtime.js';
+export {
+  allowCapabilitiesFor,
+  applyApprovalMode,
+  addAllowlistRule,
+  installDefaultResourcePolicies,
+  installSubagentResourcePolicies,
+  type ApprovalMode,
+} from './grants.js';
+
+export const CODER_ID = 'agent:coder';
+export const HUMAN_ID = 'user:local';
+
+export function coderSubject(workspaceId: string): Subject {
+  return subject(CODER_ID, { role: 'coder', workspaceId }, true);
+}
+
+export function humanSubject(id = HUMAN_ID, workspaceId?: string): Subject {
+  return subject(id, { role: 'owner', ...(workspaceId ? { workspaceId } : {}) }, true);
+}
+
+export interface CreateHarnessCupOptions {
+  receipts?: ReceiptSink;
+  store?: CupStore;
+  approvalMode?: ApprovalMode;
+  confirmationKey?: string;
+  osSandbox?: 'auto' | 'off';
+}
+
+export function createHarnessCup(
+  workspace: Workspace,
+  receiptsOrOptions?: ReceiptSink | CreateHarnessCupOptions,
+  legacyStore?: CupStore,
+): { cup: CapabilityUI; coder: Subject; human: Subject; runtime: HarnessRuntime } {
+  const opts: CreateHarnessCupOptions =
+    receiptsOrOptions && 'append' in receiptsOrOptions
+      ? { receipts: receiptsOrOptions, store: legacyStore }
+      : (receiptsOrOptions ?? { store: legacyStore });
+
+  const store = opts.store ?? legacyStore;
+  const receipts = opts.receipts ?? store?.receiptSink;
+  const confirmationKey = opts.confirmationKey ?? randomBytes(32).toString('hex');
+  const checkpoints = new CheckpointManager(store);
+  const approvalMode = opts.approvalMode ?? 'autonomous';
+
+  const runtime: HarnessRuntime = {
+    store,
+    checkpoints,
+    approvalMode,
+    osSandbox: opts.osSandbox ?? 'off',
+  };
+
+  const cup = denyByDefault({
+    receipts,
+    persistence: store?.persistence,
+    confirmationKey,
+    strictDelegation: true,
+  });
+
+  const coder = coderSubject(workspace.root);
+  const human = humanSubject(HUMAN_ID, workspace.root);
+  runtime.cup = cup;
+
+  const capabilities = [
+    ...codingCapabilities(workspace, store, runtime),
+    subagentRunCapability(workspace, runtime),
+  ];
+  for (const capability of capabilities) {
+    cup.register(capability);
+  }
+
+  allowCapabilitiesFor(cup, coder.id, capabilities.map(c => c.id), { allowDelegate: true });
+  installDefaultResourcePolicies(cup, coder.id, human.id);
+  applyApprovalMode(cup, approvalMode, coder.id);
+
+  if (store) {
+    store.attachCup(cup);
+  }
+
+  return { cup, coder, human, runtime };
+}
