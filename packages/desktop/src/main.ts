@@ -84,7 +84,7 @@ async function createMainWindow(initialWorkspace: string): Promise<void> {
     title: 'Grantbound Studio',
     backgroundColor: '#0d1117',
     webPreferences: {
-      preload: resolve(here, './preload.js'),
+      preload: resolve(here, './preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
@@ -107,8 +107,19 @@ ipcMain.handle('grantbound:open-workspace', async () => {
   await mainWindow.loadURL(launchUrl);
 });
 
+function resolveInitialWorkspace(): string {
+  if (process.env.GRANTBOUND_WORKSPACE) return process.env.GRANTBOUND_WORKSPACE;
+  const cwd = process.cwd();
+  const isUnusableRoot =
+    !cwd
+    || cwd === '/'
+    || cwd.startsWith('/Applications')
+    || /^[A-Za-z]:\\(Windows|Program Files)/i.test(cwd);
+  return isUnusableRoot ? homedir() : cwd;
+}
+
 app.whenReady().then(async () => {
-  const initialWorkspace = process.env.GRANTBOUND_WORKSPACE || process.cwd() || homedir();
+  const initialWorkspace = resolveInitialWorkspace();
   await createMainWindow(initialWorkspace);
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {

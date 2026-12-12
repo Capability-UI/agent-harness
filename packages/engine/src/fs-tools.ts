@@ -57,7 +57,7 @@ export async function globWorkspace(workspace: Workspace, pattern: string): Prom
   const files = await walkFiles(workspace.root);
   const hits: string[] = [];
   for (const abs of files) {
-    const rel = relative(workspace.root, abs);
+    const rel = relative(workspace.root, abs).replace(/\\/g, '/');
     if (matchGlob(rel, pattern)) hits.push(rel);
   }
   return hits.slice(0, 200);
@@ -72,9 +72,10 @@ export async function grepWorkspace(workspace: Workspace, pattern: string, pathP
   }
   const files = await walkFiles(workspace.root);
   const lines: string[] = [];
+  const normalizedPrefix = pathPrefix?.replace(/\\/g, '/').replace(/^\.\//, '');
   for (const abs of files) {
-    const rel = relative(workspace.root, abs);
-    if (pathPrefix && !rel.startsWith(pathPrefix.replace(/^\.\//, ''))) continue;
+    const rel = relative(workspace.root, abs).replace(/\\/g, '/');
+    if (normalizedPrefix && !rel.startsWith(normalizedPrefix)) continue;
     let text: string;
     try {
       text = await workspace.readText(rel);

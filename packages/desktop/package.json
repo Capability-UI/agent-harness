@@ -3,21 +3,23 @@
   "version": "0.2.0",
   "author": "Grantbound <team@grantbound.com>",
   "description": "Installable desktop app (macOS/Windows/Linux) for Grantbound Studio running HarnessSessionController in-process.",
+  "author": "Grantbound <hello@grantbound.com>",
+  "homepage": "https://grantbound.com",
+  "license": "MIT",
   "type": "module",
   "private": true,
-  "main": "dist/src/main.js",
+  "main": "dist/main.mjs",
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json --noEmit && node scripts/bundle.mjs",
     "check": "tsc -p tsconfig.json --noEmit",
-    "start": "npm run build && electron dist/src/main.js",
-    "pack": "npm run build && electron-builder --dir --publish never",
-    "dist": "npm run build && electron-builder --publish never"
+    "start": "npm run build && electron dist/main.mjs",
+    "pack": "npm run build && node scripts/run-builder.mjs --dir",
+    "dist": "npm run build && node scripts/run-builder.mjs"
   },
-  "dependencies": {
-    "@grantbound/harness-engine": "*",
-    "@grantbound/harness-server": "*"
-  },
+  "dependencies": {},
   "devDependencies": {
+    "@grantbound/harness-engine": "*",
+    "@grantbound/harness-server": "*",
     "@types/node": "^22.0.0",
     "typescript": "^5.7.0"
   },
@@ -25,12 +27,13 @@
   "build": {
     "appId": "dev.grantbound.studio",
     "productName": "Grantbound Studio",
-    "electronVersion": "35.0.0",
+    "npmRebuild": false,
     "directories": {
       "output": "release"
     },
     "files": [
-      "dist/**/*",
+      "dist/main.mjs",
+      "dist/preload.cjs",
       "package.json"
     ],
     "extraResources": [
@@ -41,21 +44,56 @@
     ],
     "mac": {
       "category": "public.app-category.developer-tools",
+      "artifactName": "grantbound-studio-macos-${arch}.${ext}",
       "target": [
-        "dmg",
-        "zip"
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64",
+            "x64"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "arm64",
+            "x64"
+          ]
+        }
       ]
     },
     "win": {
+      "artifactName": "grantbound-studio-win-${arch}.${ext}",
       "target": [
-        "nsis"
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
       ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
     },
     "linux": {
       "category": "Development",
+      "maintainer": "Grantbound <hello@grantbound.com>",
+      "artifactName": "grantbound-studio-linux-${arch}.${ext}",
       "target": [
-        "AppImage",
-        "deb"
+        {
+          "target": "AppImage",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "deb",
+          "arch": [
+            "x64"
+          ]
+        }
       ]
     }
   }

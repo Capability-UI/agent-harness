@@ -19,6 +19,8 @@ jobs:
         include:
           - os: macos-15
             target: darwin-arm64
+          - os: macos-15-intel
+            target: darwin-x64
           - os: ubuntu-24.04
             target: linux-x64
           - os: windows-latest
@@ -38,23 +40,45 @@ jobs:
         run: npm run check
       - run: npm run bundle:cli
       - run: npm run build:sea
+      - name: Stage GUI & smoke-test SEA binary (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          cp -r dist/bundle/gui dist/sea/gui
+          ./dist/sea/grantbound --version
+          ./dist/sea/grantbound doctor --json | node -e "const r=JSON.parse(require('fs').readFileSync(0,'utf8')); if(!r.ok||!r.nodeOk||!r.sqliteOk||!r.guiBundleFound){console.error(r);process.exit(1);}"
+      - name: Stage GUI & smoke-test SEA binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Copy-Item -Recurse dist/bundle/gui dist/sea/gui
+          .\dist\sea\grantbound.exe --version
+          $json = .\dist\sea\grantbound.exe doctor --json | Out-String
+          $r = $json | ConvertFrom-Json
+          if (-not ($r.ok -and $r.nodeOk -and $r.sqliteOk -and $r.guiBundleFound)) {
+            Write-Error "Doctor smoke test failed: $json"
+            exit 1
+          }
       - name: Package archive (Unix)
         if: runner.os != 'Windows'
         run: |
           mkdir -p dist/release
-          cp -r dist/bundle/gui dist/sea/gui
           tar -czf "dist/release/grantbound-${{ matrix.target }}.tar.gz" -C dist/sea grantbound gui
+      - name: Package universal JS bundle (linux-x64)
+        if: matrix.target == 'linux-x64'
+        run: |
+          VER="$(node -p "require('./package.json').version")"
+          tar -czf "dist/release/grantbound-cli-v${VER}.tar.gz" -C dist/bundle grantbound grantbound.cmd grantbound.mjs gui
       - name: Package archive (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist/release | Out-Null
-          Copy-Item -Recurse dist/bundle/gui dist/sea/gui
           Compress-Archive -Path dist/sea/grantbound.exe,dist/sea/gui -DestinationPath "dist/release/grantbound-${{ matrix.target }}.zip"
       - uses: actions/upload-artifact@v4
         with:
           name: cli-${{ matrix.target }}
           path: dist/release/*
+          if-no-files-found: error
 
   build-desktop:
     name: Studio Desktop (${{ matrix.os }})
@@ -70,7 +94,7 @@ jobs:
           node-version: '22'
       - run: npm install --allow-git=all
       - run: npm run build:all
-      - run: npm install --no-save -w @grantbound/harness-desktop electron@35.0.0 electron-builder@^25.1.8
+      - run: npm install --no-save electron@^35.0.0 electron-builder@^25.1.8
       - run: npm run dist -w @grantbound/harness-desktop
       - uses: actions/upload-artifact@v4
         with:
@@ -81,7 +105,7 @@ jobs:
             packages/desktop/release/*.AppImage
             packages/desktop/release/*.deb
             packages/desktop/release/*.zip
-          if-no-files-found: ignore
+          if-no-files-found: error
 
   publish-release:
     needs: [build-cli-sea, build-desktop]
@@ -95,7 +119,9 @@ jobs:
       - name: Generate SHA-256 checksums
         run: |
           cd artifacts
+          ls -la
           sha256sum * > checksums.txt
       - uses: softprops/action-gh-release@v2
         with:
+          generate_release_notes: true
           files: artifacts/*

@@ -32,8 +32,10 @@ test('user config persists with 0600 permissions, redacts secrets, and feeds res
       approvalMode: 'ask',
     });
 
-    const info = await stat(path);
-    assert.equal(info.mode & 0o777, 0o600);
+    if (process.platform !== 'win32') {
+      const info = await stat(path);
+      assert.equal(info.mode & 0o777, 0o600);
+    }
 
     const loaded = await loadUserConfig();
     assert.equal(loaded.provider, 'anthropic');

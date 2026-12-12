@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, posix } from 'node:path';
 import type { ApprovalMode } from './grants.js';
 import { detectOsSandbox, type OsSandboxKind } from './sandbox.js';
 
@@ -173,19 +173,23 @@ export function generateDaemonSpec(options: {
   platform?: NodeJS.Platform;
   nodePath?: string;
   binPath: string;
+  standaloneBin?: boolean;
   workspaceDir: string;
   port?: number;
   mode?: ApprovalMode;
   homeDir?: string;
 }): DaemonSpec {
   const platform = options.platform === 'darwin' ? 'darwin' : 'linux';
-  const home = options.homeDir ?? homedir();
+  const home = (options.homeDir ?? homedir()).replace(/\\/g, '/');
   const nodePath = options.nodePath ?? process.execPath;
   const port = options.port ?? 4110;
   const mode = options.mode ?? 'ask';
 
   if (platform === 'darwin') {
-    const unitPath = join(home, 'Library', 'LaunchAgents', 'dev.grantbound.studio.plist');
+    const unitPath = posix.join(home, 'Library', 'LaunchAgents', 'dev.grantbound.studio.plist');
+    const progArgs = options.standaloneBin
+      ? `    <string>${options.binPath}</string>`
+      : `    <string>${nodePath}</string>\n    <string>--no-warnings=ExperimentalWarning</string>\n    <string>${options.binPath}</string>`;
     const content = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -194,9 +198,7 @@ export function generateDaemonSpec(options: {
   <string>dev.grantbound.studio</string>
   <key>ProgramArguments</key>
   <array>
-    <string>${nodePath}</string>
-    <string>--no-warnings=ExperimentalWarning</string>
-    <string>${options.binPath}</string>
+${progArgs}
     <string>serve</string>
     <string>--workspace</string>
     <string>${options.workspaceDir}</string>
@@ -210,9 +212,9 @@ export function generateDaemonSpec(options: {
   <key>KeepAlive</key>
   <true/>
   <key>StandardOutPath</key>
-  <string>${join(home, 'Library', 'Logs', 'grantbound-studio.log')}</string>
+  <string>${posix.join(home, 'Library', 'Logs', 'grantbound-studio.log')}</string>
   <key>StandardErrorPath</key>
-  <string>${join(home, 'Library', 'Logs', 'grantbound-studio.err.log')}</string>
+  <string>${posix.join(home, 'Library', 'Logs', 'grantbound-studio.err.log')}</string>
 </dict>
 </plist>
 `;
@@ -225,14 +227,17 @@ export function generateDaemonSpec(options: {
     };
   }
 
-  const unitPath = join(home, '.config', 'systemd', 'user', 'grantbound-studio.service');
+  const unitPath = posix.join(home, '.config', 'systemd', 'user', 'grantbound-studio.service');
+  const execPrefix = options.standaloneBin
+    ? options.binPath
+    : `${nodePath} --no-warnings=ExperimentalWarning ${options.binPath}`;
   const content = `[Unit]
 Description=Grantbound Studio Background Server
 After=network.target
 
 [Service]
 Type=simple
-ExecStart=${nodePath} --no-warnings=ExperimentalWarning ${options.binPath} serve --workspace ${options.workspaceDir} --port ${port} --mode ${mode}
+ExecStart=${execPrefix} serve --workspace ${options.workspaceDir} --port ${port} --mode ${mode}
 Restart=on-failure
 RestartSec=3
 

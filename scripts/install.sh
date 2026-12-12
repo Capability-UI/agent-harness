@@ -42,12 +42,61 @@ verify_sha256() {
   fi
 }
 
+node_version_ok() {
+  CAND="$1"
+  [ -x "$CAND" ] || return 1
+  VER="$("$CAND" -p 'process.versions.node' 2>/dev/null || true)"
+  [ -n "$VER" ] || return 1
+  MAJ="$(printf '%s' "$VER" | cut -d. -f1)"
+  MIN="$(printf '%s' "$VER" | cut -d. -f2)"
+  case "$MAJ" in ''|*[!0-9]*) return 1 ;; esac
+  case "$MIN" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$MAJ" -gt 22 ] || { [ "$MAJ" -eq 22 ] && [ "$MIN" -ge 5 ]; }
+}
+
+find_compatible_node() {
+  if [ -n "${GRANTBOUND_NODE:-}" ] && node_version_ok "$GRANTBOUND_NODE"; then
+    printf '%s' "$GRANTBOUND_NODE"
+    return 0
+  fi
+  if command -v node >/dev/null 2>&1; then
+    SYS_NODE="$(command -v node)"
+    if node_version_ok "$SYS_NODE"; then
+      printf '%s' "$SYS_NODE"
+      return 0
+    fi
+  fi
+  for CAND in \
+    /opt/homebrew/opt/node@22/bin/node \
+    /opt/homebrew/opt/node/bin/node \
+    /usr/local/opt/node@22/bin/node \
+    /usr/local/opt/node/bin/node \
+    "$HOME"/.nvm/versions/node/v24.*/bin/node \
+    "$HOME"/.nvm/versions/node/v23.*/bin/node \
+    "$HOME"/.nvm/versions/node/v22.*/bin/node \
+    "$HOME"/.fnm/node-versions/v24.*/installation/bin/node \
+    "$HOME"/.fnm/node-versions/v23.*/installation/bin/node \
+    "$HOME"/.fnm/node-versions/v22.*/installation/bin/node \
+    "$HOME"/.volta/tools/image/node/24.*/bin/node \
+    "$HOME"/.volta/tools/image/node/23.*/bin/node \
+    "$HOME"/.volta/tools/image/node/22.*/bin/node \
+    "$HOME"/.local/share/mise/installs/node/24.*/bin/node \
+    "$HOME"/.local/share/mise/installs/node/23.*/bin/node \
+    "$HOME"/.local/share/mise/installs/node/22.*/bin/node; do
+    if node_version_ok "$CAND"; then
+      printf '%s' "$CAND"
+      return 0
+    fi
+  done
+  return 1
+}
+
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 INSTALLED_MODE=""
 
-# 1. Try prebuilt native Single Executable App (SEA) from GitHub Releases if available
+# 1. Try prebuilt native Single Executable App (SEA) from GitHub Releases (bundles Node 22+, zero system Node needed)
 if [ "$FORCE_BUNDLE" != "1" ]; then
   SEA_ASSET="grantbound-${OS}-${ARCH}.tar.gz"
   RELEASE_BASE="https://github.com/${REPO}/releases/latest/download"
@@ -61,18 +110,35 @@ if [ "$FORCE_BUNDLE" != "1" ]; then
     mkdir -p "$SHARE_DIR" "$BIN_DIR"
     tar -xzf "${TMP_DIR}/${SEA_ASSET}" -C "$SHARE_DIR"
     chmod +x "${SHARE_DIR}/grantbound"
+    if [ "$OS" = "darwin" ] && command -v xattr >/dev/null 2>&1; then
+      xattr -dr com.apple.quarantine "$SHARE_DIR" 2>/dev/null || true
+    fi
     ln -sf "${SHARE_DIR}/grantbound" "${BIN_DIR}/grantbound"
     ln -sf "${SHARE_DIR}/grantbound" "${BIN_DIR}/gb"
     INSTALLED_MODE="native"
   fi
 fi
 
-# 2. Fallback to zero-dependency standalone CLI + Studio bundle (requires Node.js >= 22.5)
+# 2. Fallback to zero-dependency standalone CLI + Studio JS bundle (requires Node.js >= 22.5)
 if [ -z "$INSTALLED_MODE" ]; then
-  if ! command -v node >/dev/null 2>&1; then
-    echo "Node.js >= 22.5 is required for the standalone bundle. Install Node 22+ from https://nodejs.org and re-run." >&2
+  NODE_BIN="$(find_compatible_node || true)"
+  if [ -z "$NODE_BIN" ]; then
+    FOUND_VER="$(node -v 2>/dev/null || echo 'not installed')"
+    echo "Error: Prebuilt native binary for ${OS}-${ARCH} could not be downloaded, and the JS bundle requires Node.js >= 22.5 (for built-in node:sqlite)." >&2
+    echo "  Detected node on PATH: ${FOUND_VER}" >&2
+    echo "" >&2
+    echo "Please install Node.js 22+ and re-run:" >&2
+    if [ "$OS" = "darwin" ]; then
+      echo "  brew install node@22" >&2
+    fi
+    echo "  nvm install 22 && nvm use 22" >&2
+    echo "  https://nodejs.org/" >&2
+    echo "" >&2
+    echo "Or download the native Desktop App (.dmg / .exe / .AppImage) from:" >&2
+    echo "  ${SITE_BASE}/download/" >&2
     exit 1
   fi
+
   BUNDLE_ASSET="grantbound-cli-v${VERSION}.tar.gz"
   BUNDLE_URL="${GRANTBOUND_BUNDLE_URL:-${SITE_BASE}/downloads/${BUNDLE_ASSET}}"
   SHA_URL="${GRANTBOUND_BUNDLE_SHA_URL:-${BUNDLE_URL}.sha256}"
@@ -88,13 +154,18 @@ if [ -z "$INSTALLED_MODE" ]; then
   mkdir -p "$SHARE_DIR" "$BIN_DIR"
   tar -xzf "${TMP_DIR}/${BUNDLE_ASSET}" -C "$SHARE_DIR"
   chmod +x "${SHARE_DIR}/grantbound"
+  printf '%s\n' "$NODE_BIN" > "${SHARE_DIR}/.node-path"
   ln -sf "${SHARE_DIR}/grantbound" "${BIN_DIR}/grantbound"
   ln -sf "${SHARE_DIR}/grantbound" "${BIN_DIR}/gb"
   INSTALLED_MODE="bundle"
 fi
 
 echo ""
-echo "Installed Grantbound v${VERSION} (${INSTALLED_MODE})!"
+if [ "$INSTALLED_MODE" = "native" ]; then
+  echo "Installed Grantbound v${VERSION} (native standalone binary — includes Node 22+ runtime)!"
+else
+  echo "Installed Grantbound v${VERSION} (JS bundle using ${NODE_BIN})!"
+fi
 echo "  Binary:   ${BIN_DIR}/grantbound (alias: gb)"
 echo "  Home:     ${SHARE_DIR}"
 case ":${PATH}:" in
@@ -107,7 +178,7 @@ case ":${PATH}:" in
 esac
 echo ""
 echo "Next steps:"
-echo "  grantbound doctor        # verify Node >= 22.5, node:sqlite, sandbox, and Studio GUI"
+echo "  grantbound doctor        # verify runtime, node:sqlite, sandbox, and Studio GUI"
 echo "  grantbound login         # configure OpenAI / Anthropic credentials"
 echo "  grantbound ui            # open Grantbound Studio (installable PWA)"
 echo "  grantbound               # launch interactive Ink TUI"

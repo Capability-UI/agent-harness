@@ -37,11 +37,13 @@ test('SecretManager encrypts at rest outside workspace with 0600 perms and enfor
     const relToWs = relative(wsDir, vaultPath);
     assert.ok(isAbsolute(relToWs) || relToWs.startsWith('..'), 'vault must never live inside git workspace');
 
-    // File permissions are 0600 and plaintext does not appear on disk
-    const vaultStat = await stat(vaultPath);
-    assert.equal(vaultStat.mode & 0o777, 0o600);
-    const keyStat = await stat(join(cfgDir, 'master.key'));
-    assert.equal(keyStat.mode & 0o777, 0o600);
+    // File permissions are 0600 (on POSIX) and plaintext does not appear on disk
+    if (process.platform !== 'win32') {
+      const vaultStat = await stat(vaultPath);
+      assert.equal(vaultStat.mode & 0o777, 0o600);
+      const keyStat = await stat(join(cfgDir, 'master.key'));
+      assert.equal(keyStat.mode & 0o777, 0o600);
+    }
     const rawVault = await readFile(vaultPath, 'utf8');
     assert.ok(!rawVault.includes(secretVal), 'plaintext secret must never be written to disk');
 

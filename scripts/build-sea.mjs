@@ -19,18 +19,44 @@ const seaDir = resolve(root, 'dist', 'sea');
 await mkdir(seaDir, { recursive: true });
 
 const seaConfigPath = resolve(seaDir, 'sea-config.json');
+const seaEntryPath = resolve(seaDir, 'sea-entry.cjs');
 const blobPath = resolve(seaDir, 'sea-prep.blob');
 const binName = process.platform === 'win32' ? 'grantbound.exe' : 'grantbound';
 const outBin = resolve(seaDir, binName);
 
+// Node 22 SEA executes a CJS entry point; load our ESM bundle from embedded SEA assets via a data: URL.
+const seaEntrySource = `'use strict';
+process.env.GRANTBOUND_SEA = '1';
+
+// Suppress experimental node:sqlite warning inside SEA before ESM loads
+const origEmitWarning = process.emitWarning.bind(process);
+process.emitWarning = (warning, ...args) => {
+  const msg = typeof warning === 'string' ? warning : (warning && warning.message) || '';
+  if (/sqlite/i.test(msg) && /experimental/i.test(String(args[0] || '') + ' ' + msg)) return;
+  return origEmitWarning(warning, ...args);
+};
+
+const sea = require('node:sea');
+const bundleSource = sea.getAsset('grantbound.mjs', 'utf8');
+const dataUrl = 'data:text/javascript;base64,' + Buffer.from(bundleSource, 'utf8').toString('base64');
+
+import(dataUrl).catch((err) => {
+  console.error(err && err.stack ? err.stack : String(err));
+  process.exit(1);
+});
+`;
+await writeFile(seaEntryPath, seaEntrySource, 'utf8');
+
 await writeFile(
   seaConfigPath,
   `${JSON.stringify({
-    main: bundleFile,
-    mainFormat: 'module',
+    main: seaEntryPath,
     output: blobPath,
     disableExperimentalSEAWarning: true,
     useCodeCache: false,
+    assets: {
+      'grantbound.mjs': bundleFile,
+    },
   }, null, 2)}\n`,
   'utf8',
 );
@@ -52,7 +78,10 @@ const postjectArgs = [
   'NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2',
   ...(process.platform === 'darwin' ? ['--macho-segment-name', 'NODE_SEA'] : []),
 ];
-const inject = spawnSync('npx', ['--yes', ...postjectArgs], { stdio: 'inherit' });
+const inject = spawnSync('npx', ['--yes', ...postjectArgs], {
+  stdio: 'inherit',
+  shell: process.platform === 'win32',
+});
 if (inject.status !== 0) {
   console.error('postject injection failed. Install postject (`npm i -g postject`) and re-run.');
   process.exit(inject.status ?? 1);

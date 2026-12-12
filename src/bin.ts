@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { mkdir, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
@@ -25,7 +25,8 @@ import { runHarnessTui } from '@grantbound/harness-tui';
 
 const CLI_VERSION = '0.2.0';
 const QUIET_FLAG = '--no-warnings=ExperimentalWarning';
-const hasQuietFlag = process.execArgv.includes(QUIET_FLAG);
+const isSeaRuntime = process.env.GRANTBOUND_SEA === '1';
+const hasQuietFlag = isSeaRuntime || process.execArgv.includes(QUIET_FLAG);
 
 if (!hasQuietFlag) {
   const result = spawnSync(
@@ -116,12 +117,34 @@ async function readSecretFromInput(promptLabel: string): Promise<string> {
   });
 }
 
+function resolveExecDir(): string {
+  try {
+    return dirname(realpathSync(process.execPath));
+  } catch {
+    return dirname(process.execPath);
+  }
+}
+
+function resolveHereDir(): string {
+  try {
+    if (import.meta.url.startsWith('file:')) {
+      return dirname(fileURLToPath(import.meta.url));
+    }
+  } catch {
+    // Non-file URL (e.g. embedded SEA data: URL module)
+  }
+  return resolveExecDir();
+}
+
 function resolveGuiDistDir(): string | undefined {
-  const here = dirname(fileURLToPath(import.meta.url));
+  const here = resolveHereDir();
+  const execDir = resolveExecDir();
   const candidates = [
+    resolve(execDir, './gui'),
+    resolve(execDir, '../libexec/gui'),
+    resolve(here, './gui'),
     resolve(here, '../../packages/gui/dist'),
     resolve(here, '../packages/gui/dist'),
-    resolve(here, './gui'),
     resolve(here, '../gui/dist'),
   ];
   return candidates.find(dir => existsSync(join(dir, 'index.html')));
@@ -448,8 +471,10 @@ if (verb === 'daemon') {
   const workspaceDir = resolve(flagValue('--workspace', flagValue('-C', process.cwd())));
   const port = Number(flagValue('--port', '4110'));
   const mode = flagValue('--mode', 'ask') as ApprovalMode;
-  const binPath = fileURLToPath(import.meta.url);
-  const spec = generateDaemonSpec({ binPath, workspaceDir, port, mode });
+  const binPath = isSeaRuntime
+    ? (existsSync(process.execPath) ? realpathSync(process.execPath) : process.execPath)
+    : fileURLToPath(import.meta.url);
+  const spec = generateDaemonSpec({ binPath, standaloneBin: isSeaRuntime, workspaceDir, port, mode });
 
   if (action === 'print') {
     process.stdout.write(spec.content);
