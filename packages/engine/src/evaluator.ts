@@ -1,5 +1,5 @@
-import type { CapabilityUI, Subject } from '@capability-ui/core';
-import type { CupStore } from './cup-store.js';
+import type { Grantbound, Subject } from '@grantbound/core';
+import type { GrantboundStore } from './grantbound-store.js';
 import type { LanguageModel } from './provider.js';
 import { runNamedSubagent, type RunNamedSubagentResult } from './run-subagent.js';
 import { createSubagent, loadSubagent } from './subagent.js';
@@ -13,12 +13,12 @@ You did NOT write the code. Your job is to objectively verify whether the goal a
 - Do not assume tests pass; inspect test results and edge cases skeptically.
 - End your response with a concise verdict starting with PASS or FAIL and concrete evidence.`;
 
-/** Ensure the built-in read-only Evaluator subagent exists and run it with attenuated CUP grants. */
+/** Ensure the built-in read-only Evaluator subagent exists and run it with attenuated Grantbound grants. */
 export async function runEvaluatorSubagent(options: {
   workspace: Workspace;
-  cup: CapabilityUI;
+  grantbound: Grantbound;
   model: LanguageModel;
-  store?: CupStore;
+  store?: GrantboundStore;
   parentSubject?: Subject;
   goal: string;
   allowBash?: boolean;
@@ -44,7 +44,7 @@ export async function runEvaluatorSubagent(options: {
     workspace: options.workspace,
     name: EVALUATOR_NAME,
     goal: `Verify the following goal independently:\n${options.goal}`,
-    cup: options.cup,
+    grantbound: options.grantbound,
     model: options.model,
     store: options.store,
     parentSubject: options.parentSubject,

@@ -44,7 +44,7 @@ test('provider retries retryable statuses, maps tool names, and normalizes field
     );
     assert.equal(calls, 2, 'should retry once after a 503');
     assert.equal(turn.text, 'hello world', 'array content parts should be flattened');
-    assert.equal(turn.toolCalls[0]?.name, 'workspace.read', 'wire tool name should map back to the CUP id');
+    assert.equal(turn.toolCalls[0]?.name, 'workspace.read', 'wire tool name should map back to the Grantbound id');
     assert.equal(turn.toolCalls[0]?.arguments, '{"path":"x"}', 'object arguments should be JSON-stringified');
   } finally {
     globalThis.fetch = originalFetch;
@@ -69,7 +69,7 @@ test('provider does not retry non-retryable statuses', async () => {
 
 const OPENAI_NAME_PATTERN = /^[a-zA-Z0-9_-]+$/;
 
-test('tool name codec maps CUP ids to wire-safe names and back', () => {
+test('tool name codec maps Grantbound ids to wire-safe names and back', () => {
   const ids = [
     'workspace.read',
     'workspace.bash',

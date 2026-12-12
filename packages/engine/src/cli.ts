@@ -3,7 +3,7 @@ import './sqlite-warning.js';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { DEFAULT_MAX_TURNS } from './constants.js';
-import { openCupStore } from './cup-store.js';
+import { openGrantboundStore } from './grantbound-store.js';
 import { createHarnessCup } from './host.js';
 import { ensureHarnessLayout, loadHarnessState } from './harness-state.js';
 import { runAgentLoop } from './loop.js';
@@ -104,14 +104,14 @@ export function parseHarnessArgv(argv: string[]): CliOptions {
 
 const USAGE = `Usage: harness <run|init|tools|subagent> [prompt] [options]
 
-Coding agent CLI. Tools and policy go through Capability UI. The loop, context, and session live here.
+Coding agent CLI. Tools and policy go through Grantbound. The loop, context, and session live here.
 
 Commands:
   run <prompt>    run the agent (requires an API key)
   init            create .harness layout in the workspace
-  tools           list CUP-authorized tools for agent:coder
+  tools           list Grantbound-authorized tools for agent:coder
   subagent create <name> --prompt <file> [--allow a,b,c]
-                  save a reusable, CUP-scoped subagent (own subject + memory)
+                  save a reusable, Grantbound-scoped subagent (own subject + memory)
   subagent list   list saved subagents and their allowed capabilities
   subagent run <name> <goal>
                   run a saved subagent as its own subject (requires an API key)
@@ -159,14 +159,14 @@ export async function runCli(argv: string[], write: (text: string) => void = tex
   await workspace.ensureRoot();
   if (options.command === 'init') {
     await ensureHarnessLayout(workspace);
-    const store = openCupStore(workspace);
+    const store = openGrantboundStore(workspace);
     store.close();
     write(`Initialized harness files under ${workspace.join('.harness')}\n`);
     return 0;
   }
   if (options.command === 'tools') {
-    const { cup, coder } = createHarnessCup(workspace);
-    const view = await cup.project({
+    const { grantbound, coder } = createHarnessCup(workspace);
+    const view = await grantbound.project({
       subject: coder,
       goal: options.prompt || 'list tools',
       context: { purpose: 'coding', channel: 'cli', workspace: workspace.root },
@@ -194,14 +194,14 @@ export async function runCli(argv: string[], write: (text: string) => void = tex
     return 1;
   }
   await ensureHarnessLayout(workspace);
-  const store = openCupStore(workspace);
+  const store = openGrantboundStore(workspace);
   try {
-    const { cup, coder, runtime } = createHarnessCup(workspace, store.receiptSink, store);
+    const { grantbound, coder, runtime } = createHarnessCup(workspace, store.receiptSink, store);
     runtime.model = model;
     const state = await loadHarnessState(workspace, store, coder.id);
     const session = new SessionLog(workspace, randomUUID(), store, coder.id);
     const result = await runAgentLoop({
-      cup,
+      grantbound,
       coder,
       workspace,
       state,
@@ -275,15 +275,15 @@ async function runSubagentCommand(
       write('An API key is required for run (OPENAI_API_KEY or --api-key).\n');
       return 1;
     }
-    const store = openCupStore(workspace);
+    const store = openGrantboundStore(workspace);
     try {
-      const { cup, runtime } = createHarnessCup(workspace, store.receiptSink, store);
+      const { grantbound, runtime } = createHarnessCup(workspace, store.receiptSink, store);
       runtime.model = model;
       const result = await runNamedSubagent({
         workspace,
         name: options.name,
         goal: options.prompt,
-        cup,
+        grantbound,
         model,
         store,
         maxTurns: options.maxTurns,

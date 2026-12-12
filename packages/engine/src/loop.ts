@@ -1,12 +1,12 @@
 import type {
   ActorType,
   AuthorizedCapability,
-  CapabilityUI,
+  Grantbound,
   Confirmation,
   ProgressChunk,
   Receipt,
   Subject,
-} from '@capability-ui/core';
+} from '@grantbound/core';
 import type { CheckpointManager } from './checkpoints.js';
 import { compactMessages } from './compaction.js';
 import type { ChatMessage, ToolCall } from './context.js';
@@ -109,7 +109,7 @@ function needsConfirmation(cap: AuthorizedCapability | undefined): boolean {
 }
 
 export async function runAgentLoop(options: {
-  cup: CapabilityUI;
+  grantbound: Grantbound;
   coder: Subject;
   workspace: Workspace;
   state: HarnessState;
@@ -128,7 +128,7 @@ export async function runAgentLoop(options: {
   tokenBudget?: number;
 }): Promise<LoopResult> {
   const {
-    cup,
+    grantbound,
     coder,
     workspace,
     state,
@@ -151,7 +151,7 @@ export async function runAgentLoop(options: {
 
   // Re-project AuthorizedView on demand so actionTokens and obligations always reflect live policies
   const projectView = async () => {
-    const view = await cup.project({
+    const view = await grantbound.project({
       subject: coder,
       goal,
       context: {
@@ -191,7 +191,7 @@ export async function runAgentLoop(options: {
     }
 
     // Re-project if policy version changed (e.g., user changed approval mode or added allowlist rule)
-    if (projectedView.view.policyVersion !== cup.policy.version()) {
+    if (projectedView.view.policyVersion !== grantbound.policy.version()) {
       projectedView = await projectView();
     }
 
@@ -237,7 +237,7 @@ export async function runAgentLoop(options: {
     for (const call of assistant.toolCalls) {
       if (signal?.aborted) break;
       const failed = await dispatchTool({
-        cup,
+        grantbound,
         coder,
         workspace,
         session,
@@ -278,7 +278,7 @@ export async function runAgentLoop(options: {
 }
 
 async function dispatchTool(options: {
-  cup: CapabilityUI;
+  grantbound: Grantbound;
   coder: Subject;
   workspace: Workspace;
   session: SessionLog;
@@ -294,7 +294,7 @@ async function dispatchTool(options: {
   hooks?: LifecycleHooks;
 }): Promise<boolean> {
   const {
-    cup,
+    grantbound,
     coder,
     workspace,
     session,
@@ -338,13 +338,13 @@ async function dispatchTool(options: {
     onBehalfOf,
   };
 
-  // Check if confirmation is required via CUP prepare() + human approval callback
+  // Check if confirmation is required via Grantbound prepare() + human approval callback
   let confirmation: Confirmation | undefined;
   let preparedRequestId: string | undefined;
 
   if (authorizedCap && needsConfirmation(authorizedCap) && callbacks?.onApprovalRequired) {
     try {
-      const prepared = await cup.prepare({
+      const prepared = await grantbound.prepare({
         subject: coder,
         capability: call.name,
         input,
@@ -368,11 +368,11 @@ async function dispatchTool(options: {
       }
       confirmation = approval.confirmation;
     } catch {
-      // Fall through to executeWithResult so CUP produces the authoritative denied receipt
+      // Fall through to executeWithResult so Grantbound produces the authoritative denied receipt
     }
   }
 
-  const { receipt, result } = await cup.executeWithResult({
+  const { receipt, result } = await grantbound.executeWithResult({
     requestId: preparedRequestId,
     subject: coder,
     capability: call.name,
@@ -386,13 +386,13 @@ async function dispatchTool(options: {
     context,
   });
 
-  // Bind checkpoint to receiptId so cup.reverse(receiptId) can restore the file
+  // Bind checkpoint to receiptId so grantbound.reverse(receiptId) can restore the file
   if (receipt.status === 'succeeded' && checkpoints) {
     checkpoints.bindReceipt(receipt.decision.requestId, receipt.id);
   }
 
   // Propagate any taint tags from external MCP or restricted capabilities
-  const capObj = cup.getResource(call.name);
+  const capObj = grantbound.getResource(call.name);
   if (capObj?.taintTags) {
     for (const tag of capObj.taintTags) sessionTaint.add(tag);
   }

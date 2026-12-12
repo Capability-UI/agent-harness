@@ -1,9 +1,9 @@
-# The agent via CUP: a worked example
+# The agent via Grantbound: a worked example
 
 This walkthrough shows **how the agent works on a single goal** and **how it evolves
 across sessions** as a user keeps working in the same workspace. Every tool call the
-model makes is mediated by the [Capability UI Protocol (CUP)](https://github.com/Capability-UI/Capability-UI):
-CUP decides *whether* a call is allowed, runs the handler, and emits a **receipt**.
+model makes is mediated by the [Grantbound](https://github.com/Capability-UI/Capability-UI):
+Grantbound decides *whether* a call is allowed, runs the handler, and emits a **receipt**.
 The harness owns the loop, the context it feeds the model, and the durable
 `.harness/` state that accumulates over time.
 
@@ -26,16 +26,16 @@ flowchart LR
 
   Prov <-->|"/chat/completions"| Model[["LLM<br/>(OpenAI-compatible)"]]
 
-  subgraph Kernel["Capability UI Protocol"]
-    CUP["CUP engine"]
+  subgraph Kernel["Grantbound"]
+    Grantbound["Grantbound engine"]
     Pol["Deny-by-default policy"]
     Rec[("Receipts")]
-    CUP --- Pol
-    CUP --> Rec
+    Grantbound --- Pol
+    Grantbound --> Rec
   end
 
-  Loop -->|"cup.execute(name, args)"| CUP
-  CUP -->|"authorized"| Tools
+  Loop -->|"grantbound.execute(name, args)"| Grantbound
+  Grantbound -->|"authorized"| Tools
 
   subgraph Tools["Capabilities (tools.ts)"]
     T1["workspace.read / write / edit"]
@@ -49,7 +49,7 @@ flowchart LR
 ```
 
 The model never touches the filesystem directly. It emits **tool calls**; the loop
-routes each one through `cup.execute`, and only capabilities the `agent:coder`
+routes each one through `grantbound.execute`, and only capabilities the `agent:coder`
 subject is authorized for can run.
 
 ---
@@ -68,37 +68,37 @@ sequenceDiagram
   participant CLI
   participant AL as Agent loop
   participant Model
-  participant CUP
+  participant Grantbound
   participant Tool as Capability handler
   participant WS as Workspace
 
   User->>CLI: harness run "make the failing test pass"
   CLI->>AL: runAgentLoop(goal)
-  AL->>CUP: project(agent:coder)
-  CUP-->>AL: authorized tool set (+ schemas + descriptions)
+  AL->>Grantbound: project(agent:coder)
+  Grantbound-->>AL: authorized tool set (+ schemas + descriptions)
   AL->>Model: system prompt + goal + tools
 
   Model-->>AL: tool_call workspace.bash {command: "npm test"}
-  AL->>CUP: execute(workspace.bash, {command})
-  CUP->>CUP: authorize (allow) + validate input schema
-  CUP->>Tool: handler({command})
+  AL->>Grantbound: execute(workspace.bash, {command})
+  Grantbound->>Grantbound: authorize (allow) + validate input schema
+  Grantbound->>Tool: handler({command})
   Tool->>WS: run "npm test"
   WS-->>Tool: stdout / stderr / exit code
-  Tool-->>CUP: result
-  CUP-->>AL: receipt(succeeded) + observation
+  Tool-->>Grantbound: result
+  Grantbound-->>AL: receipt(succeeded) + observation
   AL->>Model: tool result (observation)
 
   Model-->>AL: tool_call workspace.read {path: "src/math.js"}
-  AL->>CUP: execute(workspace.read, {path})
-  CUP-->>AL: receipt(succeeded) + file contents
+  AL->>Grantbound: execute(workspace.read, {path})
+  Grantbound-->>AL: receipt(succeeded) + file contents
 
   Model-->>AL: tool_call workspace.edit {path, oldString, newString}
-  AL->>CUP: execute(workspace.edit, {...})
-  CUP-->>AL: receipt(succeeded)
+  AL->>Grantbound: execute(workspace.edit, {...})
+  Grantbound-->>AL: receipt(succeeded)
 
   Model-->>AL: tool_call workspace.bash {command: "npm test"}
-  AL->>CUP: execute(...)
-  CUP-->>AL: receipt(succeeded) + "tests pass"
+  AL->>Grantbound: execute(...)
+  Grantbound-->>AL: receipt(succeeded) + "tests pass"
 
   Model-->>AL: assistant text, no tool calls
   AL-->>CLI: {text, stop: "model_halt", turns: N}
@@ -115,7 +115,7 @@ stateDiagram-v2
   AskModel --> Decide: assistant turn
   Decide --> Halt: no tool calls
   Decide --> Dispatch: has tool calls
-  Dispatch --> Observe: cup.execute -> receipt
+  Dispatch --> Observe: grantbound.execute -> receipt
   Observe --> AskModel: within turn budget
   Observe --> MaxTurns: turn == maxTurns
   Halt --> [*]: stop = model_halt
@@ -129,9 +129,9 @@ artifact path the agent can re-read.
 
 ---
 
-## 3. How CUP authorizes every tool call
+## 3. How Grantbound authorizes every tool call
 
-Each `cup.execute` is an authorization decision, not just a function call:
+Each `grantbound.execute` is an authorization decision, not just a function call:
 
 ```mermaid
 flowchart TD
@@ -247,10 +247,10 @@ What accumulates, and how:
 | `skills/` | user or agent (Markdown) | Listed in the prompt; bodies via `harness.skill.read` |
 | `feature_list.json` | the workflow | Consulted via `harness.features.read` before claiming success |
 | `sessions/*.jsonl` | the loop | Durable audit of every turn |
-| CUP receipts | `cup.execute` | Durable authorization/audit trail |
+| Grantbound receipts | `grantbound.execute` | Durable authorization/audit trail |
 
 The result is a **ratchet of context**: each session's progress notes, features,
-and skills make the following session better-informed — while CUP keeps every step
+and skills make the following session better-informed — while Grantbound keeps every step
 inside the same policy boundary and records it.
 
 ---

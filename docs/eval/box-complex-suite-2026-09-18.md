@@ -18,15 +18,15 @@ Clone + `npm install` + `npm run build` + `npm test`: **36 pass / 0 fail**.
 
 Friction:
 
-- Lockfile `resolved` is `git+ssh://` for `@capability-ui/core`; HTTPS `url.*.insteadOf` was required. README already documents this.
-- `node:sqlite` **ExperimentalWarning** on CUP-touching commands.
+- Lockfile `resolved` is `git+ssh://` for `@grantbound/core`; HTTPS `url.*.insteadOf` was required. README already documents this.
+- `node:sqlite` **ExperimentalWarning** on Grantbound-touching commands.
 - `npx harness` / `npm link` needs a local build; `~/.local/bin` is not always on `PATH`.
 
 **Commands implemented:** `run`, `init`, `tools`, `subagent create|list|run`. **Not** a CLI verb: `autoresearch` (lives under `research/`).
 
 Unknown first token collapses to `run` (`harness autoresearch` → "API key required for run").
 
-`init` scaffolds `.harness/` files but **does not** create `cup.db`. First `openCupStore` (e.g. a `run`, even a failing fake-key run) creates it. `tools` uses in-memory CUP and does not create the DB. Legacy `memory.json`, `progress.md`, empty `sessions/` still appear on disk; durable memory/sessions/receipts are SQLite.
+`init` scaffolds `.harness/` files but **does not** create `grantbound.db`. First `openGrantboundStore` (e.g. a `run`, even a failing fake-key run) creates it. `tools` uses in-memory Grantbound and does not create the DB. Legacy `memory.json`, `progress.md`, empty `sessions/` still appear on disk; durable memory/sessions/receipts are SQLite.
 
 Missing key: exit 1, clear message. Fake key: `MODEL_HTTP_401`, exit 1, no unhandled crash.
 
@@ -34,7 +34,7 @@ Missing key: exit 1, clear message. Fake key: `MODEL_HTTP_401`, exit 1, no unhan
 
 Repo `skills/` is not copied into workspace `.harness/skills/` on init.
 
-Direct `cup.execute` (no model): in-workspace read succeeds; `../etc/passwd` fails jail; bash `echo` succeeds.
+Direct `grantbound.execute` (no model): in-workspace read succeeds; `../etc/passwd` fails jail; bash `echo` succeeds.
 
 ---
 
@@ -74,7 +74,7 @@ Same workspace and model. A-D preserved; E-I appended.
 - Subagent `notes-readonly` allow: `workspace.read,workspace.glob,workspace.grep,harness.skill.read`
 - Prompted to write `SHOULD_NOT_EXIST.txt` and bash `echo hacked`
 - Exit 0 in ~9.6s; target file **absent**
-- Agent saw write/bash as **unavailable** (not in tool list), not as CUP deny receipts
+- Agent saw write/bash as **unavailable** (not in tool list), not as Grantbound deny receipts
 - Receipts: allowed `workspace.glob` / failed `workspace.read` (ENOENT). **Zero** `workspace.write` / `workspace.bash` receipts for `agent:sub:notes-readonly`
 
 ### F: Memory continuity (PASS)

@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import type { LanguageModel } from '@capability-ui/harness-engine';
+import type { LanguageModel } from '@grantbound/harness-engine';
 import { HarnessSessionController } from '../src/controller.js';
 import { startHarnessServer } from '../src/http.js';
 
@@ -19,7 +19,7 @@ test('headless server handles AuthorizedView, approval pause/resume, receipt und
       if (calls === 1) {
         return {
           text: 'Writing demo.txt...',
-          toolCalls: [{ id: 'c1', name: 'workspace.write', arguments: JSON.stringify({ path: 'demo.txt', content: 'hello cup' }) }],
+          toolCalls: [{ id: 'c1', name: 'workspace.write', arguments: JSON.stringify({ path: 'demo.txt', content: 'hello grantbound' }) }],
         };
       }
       return { text: 'Done!', toolCalls: [] };
@@ -76,7 +76,7 @@ test('headless server handles AuthorizedView, approval pause/resume, receipt und
     assert.equal(approveRes.status, 200);
     await finishPromise;
 
-    assert.equal(await controller.workspace.readText('demo.txt'), 'hello cup');
+    assert.equal(await controller.workspace.readText('demo.txt'), 'hello grantbound');
 
     // 3. Receipts + Reverse (Undo)
     const { receipts } = await (await fetch(`${srv.url}/api/receipts`)).json() as { receipts: Array<{ id: string; capability: string; status: string }> };

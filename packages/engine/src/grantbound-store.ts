@@ -1,16 +1,16 @@
 import './sqlite-warning.js';
 import {
-  CUP_SQLITE_SCHEMA,
-  SqliteCupPersistence,
+  GRANTBOUND_SQLITE_SCHEMA,
+  SqliteGrantboundPersistence,
   openNodeSqlite,
   subject as makeSubject,
-  type CapabilityUI,
-  type CupPersistence,
+  type Grantbound,
+  type GrantboundPersistence,
   type Receipt,
   type ReceiptQuery,
   type ReceiptSink,
   type SqlClient,
-} from '@capability-ui/core';
+} from '@grantbound/core';
 import type { FileCheckpoint } from './checkpoints.js';
 import { memoryResourceId, registerMemoryResource, registerSessionResource, sessionResourceId } from './resources.js';
 import type { Workspace } from './workspace.js';
@@ -52,17 +52,17 @@ export interface SessionSummary {
   lastAt: string;
 }
 
-export interface CupStore {
+export interface GrantboundStore {
   readonly client: SqlClient;
-  readonly persistence: CupPersistence;
+  readonly persistence: GrantboundPersistence;
   readonly receiptSink: ReceiptSink;
   readonly ready: Promise<void>;
-  attachCup(cup: CapabilityUI): void;
-  /** Raw storage reads used internally by CUP resource `read` handlers. */
+  attachCup(grantbound: Grantbound): void;
+  /** Raw storage reads used internally by Grantbound resource `read` handlers. */
   readProgressRaw(owner: string): Promise<string>;
   readMemoryJsonRaw(owner: string): Promise<unknown>;
   readSessionRaw(owner: string, runId: string): Promise<unknown[]>;
-  /** CUP-governed reads (route through cup.read when CUP is attached). */
+  /** Grantbound-governed reads (route through grantbound.read when Grantbound is attached). */
   readProgress(requester: string, owner: string): Promise<string>;
   appendProgress(subject: string, text: string): Promise<void>;
   readMemoryJson(requester: string, owner: string): Promise<unknown>;
@@ -81,9 +81,9 @@ function nowIso(): string {
   return new Date().toISOString();
 }
 
-/** A ReceiptSink that durably persists each receipt through CUP persistence and
+/** A ReceiptSink that durably persists each receipt through Grantbound persistence and
  * keeps an in-memory mirror so `all()`/`find()` stay synchronous. */
-function createPersistentReceiptSink(persistence: CupPersistence): {
+function createPersistentReceiptSink(persistence: GrantboundPersistence): {
   sink: ReceiptSink;
   hydrate(): Promise<void>;
 } {
@@ -121,17 +121,17 @@ function createPersistentReceiptSink(persistence: CupPersistence): {
   return { sink, hydrate };
 }
 
-/** Open (and lazily create) the harness CUP database at `.harness/cup.db`,
- * apply the CUP core schema plus the harness app schema, and return the store. */
-export function openCupStore(workspace: Workspace): CupStore {
-  const handle = openNodeSqlite(workspace.join('.harness', 'cup.db'));
-  handle.exec(CUP_SQLITE_SCHEMA);
+/** Open (and lazily create) the harness Grantbound database at `.harness/grantbound.db`,
+ * apply the Grantbound core schema plus the harness app schema, and return the store. */
+export function openGrantboundStore(workspace: Workspace): GrantboundStore {
+  const handle = openNodeSqlite(workspace.join('.harness', 'grantbound.db'));
+  handle.exec(GRANTBOUND_SQLITE_SCHEMA);
   handle.exec(APP_SCHEMA);
   const client = handle.client;
-  const persistence = new SqliteCupPersistence(client);
+  const persistence = new SqliteGrantboundPersistence(client);
   const { sink, hydrate } = createPersistentReceiptSink(persistence);
   const ready = hydrate();
-  let attachedCup: CapabilityUI | undefined;
+  let attachedCup: Grantbound | undefined;
 
   async function readMemoryRow(subject: string, kind: string): Promise<string | undefined> {
     const { rows } = await client.query<{ content: string }>(
@@ -149,15 +149,15 @@ export function openCupStore(workspace: Workspace): CupStore {
     );
   }
 
-  const store: CupStore = {
+  const store: GrantboundStore = {
     client,
     persistence,
     receiptSink: sink,
     ready,
 
-    attachCup(cup: CapabilityUI): void {
-      attachedCup = cup;
-      registerMemoryResource(cup, store, CODER_SUBJECT_ID);
+    attachCup(grantbound: Grantbound): void {
+      attachedCup = grantbound;
+      registerMemoryResource(grantbound, store, CODER_SUBJECT_ID);
     },
 
     async readProgressRaw(owner: string): Promise<string> {
@@ -196,7 +196,7 @@ export function openCupStore(workspace: Workspace): CupStore {
         return first?.progress ?? '';
       }
       if (requester !== owner && requester !== CODER_SUBJECT_ID) {
-        throw new Error('CUP_NOT_AUTHORIZED:NO_MATCHING_ALLOW');
+        throw new Error('GB_NOT_AUTHORIZED:NO_MATCHING_ALLOW');
       }
       return store.readProgressRaw(owner);
     },
@@ -224,7 +224,7 @@ export function openCupStore(workspace: Workspace): CupStore {
         return first?.memory;
       }
       if (requester !== owner && requester !== CODER_SUBJECT_ID) {
-        throw new Error('CUP_NOT_AUTHORIZED:NO_MATCHING_ALLOW');
+        throw new Error('GB_NOT_AUTHORIZED:NO_MATCHING_ALLOW');
       }
       return store.readMemoryJsonRaw(owner);
     },
@@ -265,7 +265,7 @@ export function openCupStore(workspace: Workspace): CupStore {
         return first?.events ?? [];
       }
       if (requester !== owner && requester !== CODER_SUBJECT_ID) {
-        throw new Error('CUP_NOT_AUTHORIZED:NO_MATCHING_ALLOW');
+        throw new Error('GB_NOT_AUTHORIZED:NO_MATCHING_ALLOW');
       }
       return store.readSessionRaw(owner, runId);
     },

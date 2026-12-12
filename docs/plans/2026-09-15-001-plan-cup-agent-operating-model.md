@@ -1,22 +1,22 @@
-# Plan: CUP as the operating model for the whole agent framework
+# Plan: Grantbound as the operating model for the whole agent framework
 
 **Status:** proposal · **Date:** 2026-09-15
 
-Make the [Capability UI Protocol (CUP)](https://github.com/Capability-UI/Capability-UI)
+Make the [Grantbound](https://github.com/Capability-UI/Capability-UI)
 the single data model, permission set, and audit trail for the entire harness:
 
-1. **Everything the agent creates becomes a CUP resource** with strict, deny-by-default policies.
-2. **Subagents become first-class, reusable principals** — saved system prompt, subagent-specific memory, and a CUP-scoped capability/resource set — spawnable now and re-launchable in later sessions.
-3. **CUP is the operating model** for granting subagents capabilities (via policy + least-privilege delegation) and for governing every action (via receipts).
+1. **Everything the agent creates becomes a Grantbound resource** with strict, deny-by-default policies.
+2. **Subagents become first-class, reusable principals** — saved system prompt, subagent-specific memory, and a Grantbound-scoped capability/resource set — spawnable now and re-launchable in later sessions.
+3. **Grantbound is the operating model** for granting subagents capabilities (via policy + least-privilege delegation) and for governing every action (via receipts).
 
 ---
 
 ## Implementation status
 
 **Landed on `main` (tested):**
-- **SQLite persistence in CUP core** — `CUP_SQLITE_SCHEMA`, `openNodeSqlite` (over Node's built-in `node:sqlite`, zero deps), and `SqliteCupPersistence` implementing `CupPersistence`. *(Capability-UI)*
-- **`.harness/cup.db`** — agent **memory** and **sessions** moved into SQLite keyed by subject, plus a persisted **receipt sink**; the read **access model** is enforced (`src/cup-store.ts`).
-- **Reusable subagents** — `harness subagent create | list | run`, saved prompt + subject-keyed memory, and **CUP-scoped capabilities** (`src/subagent.ts`, `allowCapabilitiesFor`). See [docs/subagents.md](../subagents.md).
+- **SQLite persistence in Grantbound core** — `GRANTBOUND_SQLITE_SCHEMA`, `openNodeSqlite` (over Node's built-in `node:sqlite`, zero deps), and `SqliteGrantboundPersistence` implementing `GrantboundPersistence`. *(Capability-UI)*
+- **`.harness/grantbound.db`** — agent **memory** and **sessions** moved into SQLite keyed by subject, plus a persisted **receipt sink**; the read **access model** is enforced (`src/grantbound-store.ts`).
+- **Reusable subagents** — `harness subagent create | list | run`, saved prompt + subject-keyed memory, and **Grantbound-scoped capabilities** (`src/subagent.ts`, `allowCapabilitiesFor`). See [docs/subagents.md](../subagents.md).
 
 **Planned (not yet implemented):**
 - Artifact **resource registry** + strict per-artifact policies (Part A.1–A.2).
@@ -32,32 +32,32 @@ the single data model, permission set, and audit trail for the entire harness:
 - **Executing saved code.** Yes — the agent can run whatever it writes. It writes e.g. `solve.py`, then calls `workspace.bash {command: "python3 solve.py"}`. `runBash` (`src/fs-tools.ts`) spawns **`bash -lc <command>` with `cwd = workspace.root`, the full inherited `process.env`, and a 30s timeout** (`BASH_TIMEOUT_MS`). This is the harness's Turing-complete escape hatch: build, run tests, execute generated programs.
 - **Important gap.** `workspace.bash` is **not** sandboxed the way the file tools are: it is a real login shell, so a command can read outside the workspace (`cat /etc/passwd`), and it **inherits the full environment, including secrets** like `OPENAI_API_KEY`. Only the *file* capabilities enforce the jail; execution does not. Locking this down is a core motivation for this plan.
 
-### How CUP is used by the agent protocol today
+### How Grantbound is used by the agent protocol today
 
 ```mermaid
 flowchart LR
-  Host["host.ts: denyByDefault()"] -->|"register + policy.allow<br/>(discover/inspect/execute)"| CUP["CUP engine"]
-  AL["loop.ts"] -->|"cup.project(agent:coder)"| CUP
-  CUP -->|"AuthorizedView: tool set"| AL
-  AL -->|"cup.execute(name, args)"| CUP
-  CUP -->|"authorize + validate schema + run handler"| H["capability handler (tools.ts)"]
-  CUP -->|"Receipt (succeeded/denied)"| AL
+  Host["host.ts: denyByDefault()"] -->|"register + policy.allow<br/>(discover/inspect/execute)"| Grantbound["Grantbound engine"]
+  AL["loop.ts"] -->|"grantbound.project(agent:coder)"| Grantbound
+  Grantbound -->|"AuthorizedView: tool set"| AL
+  AL -->|"grantbound.execute(name, args)"| Grantbound
+  Grantbound -->|"authorize + validate schema + run handler"| H["capability handler (tools.ts)"]
+  Grantbound -->|"Receipt (succeeded/denied)"| AL
 ```
 
-- `host.ts` builds a **deny-by-default** CUP, `register`s each coding capability, and `policy.allow`s `agent:coder` to `discover`/`inspect`/`execute` them.
-- `loop.ts` calls `cup.project()` to get the authorized tool set, then routes every tool call through `cup.execute()` — which authorizes, validates input against the capability's `inputSchema`, runs the handler, and emits a **receipt**.
-- **What CUP governs today:** only *capabilities* (tools). **What it does not:** the files/memory/skills/sessions the agent produces are plain workspace state with no resource identity, no per-artifact policy, and no receipts. This plan closes that gap.
+- `host.ts` builds a **deny-by-default** Grantbound, `register`s each coding capability, and `policy.allow`s `agent:coder` to `discover`/`inspect`/`execute` them.
+- `loop.ts` calls `grantbound.project()` to get the authorized tool set, then routes every tool call through `grantbound.execute()` — which authorizes, validates input against the capability's `inputSchema`, runs the handler, and emits a **receipt**.
+- **What Grantbound governs today:** only *capabilities* (tools). **What it does not:** the files/memory/skills/sessions the agent produces are plain workspace state with no resource identity, no per-artifact policy, and no receipts. This plan closes that gap.
 
 ### Where is the database today? (there isn't one)
 
 There is **no database** in the current system. Two layers of state, both non-DB:
 
-- **CUP runtime** is purely **in-memory**: `host.ts` calls `denyByDefault()`, whose engine keeps resources, policies, action tokens, delegations, and receipts (`MemoryReceiptSink`) in RAM. All of it is lost when the process exits.
+- **Grantbound runtime** is purely **in-memory**: `host.ts` calls `denyByDefault()`, whose engine keeps resources, policies, action tokens, delegations, and receipts (`MemoryReceiptSink`) in RAM. All of it is lost when the process exits.
 - **Harness state** is **flat files** under `.harness/` (`prompt.md`, `progress.md`, `memory.json`, `feature_list.json`, `sessions/*.jsonl`, `skills/`, `agents/`).
 
-CUP core *does* define a persistence seam — the `CupPersistence` and `SqlClient` interfaces in `persistence.ts` — but the only concrete implementation shipped is **Postgres** (`PostgresPersistence` + `CUP_POSTGRES_SCHEMA`, mirrored by `sql/001_cup_initial.sql`), and **nothing in the harness uses it**. So resources, policies, and receipts have nowhere durable to live.
+Grantbound core *does* define a persistence seam — the `GrantboundPersistence` and `SqlClient` interfaces in `persistence.ts` — but the only concrete implementation shipped is **Postgres** (`PostgresPersistence` + `GRANTBOUND_POSTGRES_SCHEMA`, mirrored by `sql/001_cup_initial.sql`), and **nothing in the harness uses it**. So resources, policies, and receipts have nowhere durable to live.
 
-**Decision: use SQLite, not Postgres.** This plan introduces a single **SQLite** database at `.harness/cup.db` as the durable store for the CUP model (resources, policies, delegations, receipts, subagent specs). SQLite fits a per-workspace, single-process agent far better than Postgres: no server, one file, trivial backup/versioning, and Node's built-in `node:sqlite` (`DatabaseSync`) means **zero new dependencies**. The `SqlClient`/`CupPersistence` interfaces are DB-agnostic, so this is an additive backend, not a rewrite.
+**Decision: use SQLite, not Postgres.** This plan introduces a single **SQLite** database at `.harness/grantbound.db` as the durable store for the Grantbound model (resources, policies, delegations, receipts, subagent specs). SQLite fits a per-workspace, single-process agent far better than Postgres: no server, one file, trivial backup/versioning, and Node's built-in `node:sqlite` (`DatabaseSync`) means **zero new dependencies**. The `SqlClient`/`GrantboundPersistence` interfaces are DB-agnostic, so this is an additive backend, not a rewrite.
 
 ---
 
@@ -67,7 +67,7 @@ The **`harness` CLI is installed once and lives outside any project** (build it,
 `npm link` / `npx` / global install). You point it at a project with `--workspace`
 (or by `cd`-ing into it). **Each workspace gets its own `.harness/`** — the *tool* is
 shared, but the per-project state (prompt, memory, sessions, and the planned
-`cup.db`) is **not** shared across workspaces. Exactly like one `git` binary managing
+`grantbound.db`) is **not** shared across workspaces. Exactly like one `git` binary managing
 many repos, each with its own `.git/`.
 
 ```mermaid
@@ -76,13 +76,13 @@ flowchart TB
   CLI -->|"--workspace ~/project-a"| A["project-a/ (workspace root)"]
   CLI -->|"--workspace ~/project-b"| B["project-b/ (workspace root)"]
   CLI -->|"--workspace ~/project-c"| C["project-c/ (workspace root)"]
-  A --> HA[".harness/<br/>project-a state + cup.db"]
-  B --> HB[".harness/<br/>project-b state + cup.db"]
-  C --> HC[".harness/<br/>project-c state + cup.db"]
+  A --> HA[".harness/<br/>project-a state + grantbound.db"]
+  B --> HB[".harness/<br/>project-b state + grantbound.db"]
+  C --> HC[".harness/<br/>project-c state + grantbound.db"]
 ```
 
 > One `harness` binary, N workspaces; **each workspace has its own `.harness/`**
-> (its own memory, sessions, and `cup.db`). The `.harness/` is per-project, never shared.
+> (its own memory, sessions, and `grantbound.db`). The `.harness/` is per-project, never shared.
 
 ---
 
@@ -91,7 +91,7 @@ flowchart TB
 **First, the two things people confuse — workspace root vs `.harness/`:**
 
 - **Workspace root** — the folder you point the agent at with `--workspace <dir>`. This is **your project**: the code the agent reads, writes, and runs. Every file tool (`workspace.read/write/edit/glob/grep`) is jailed to this folder. *You* own it.
-- **`.harness/`** — a **hidden folder the harness creates *inside* the workspace root** to keep **its own** operational state: the system prompt, the agent's memory/progress, session logs, skills, subagent definitions, spilled outputs, and (planned) the `cup.db` database. *The harness* owns it.
+- **`.harness/`** — a **hidden folder the harness creates *inside* the workspace root** to keep **its own** operational state: the system prompt, the agent's memory/progress, session logs, skills, subagent definitions, spilled outputs, and (planned) the `grantbound.db` database. *The harness* owns it.
 
 Think of it exactly like **`.git/` inside a repository**: your files sit in the project folder, and a single hidden control directory (`.git/` for Git, `.harness/` for the agent) lives inside it holding the tool's own bookkeeping.
 
@@ -111,8 +111,8 @@ Legend: **[now]** exists today · **[plan]** introduced by this plan.
     ├── feature_list.json              # [now] feature pass/fail
     ├── skills/                        # [now] harness-scoped skills (SKILL.md)
     ├── artifacts/<label>.txt          # [now] spilled tool outputs (>32 KB)
-    ├── progress.md · memory.json      # [now] → [plan] MOVE INTO cup.db (agent memory)
-    ├── sessions/<runId>.jsonl         # [now] → [plan] MOVE INTO cup.db (agent sessions)
+    ├── progress.md · memory.json      # [now] → [plan] MOVE INTO grantbound.db (agent memory)
+    ├── sessions/<runId>.jsonl         # [now] → [plan] MOVE INTO grantbound.db (agent sessions)
     ├── agents/                        # subagents
     │   └── <name>/
     │       ├── SKILL.md               # [now] read-only spec surfaced in the prompt
@@ -120,8 +120,8 @@ Legend: **[now]** exists today · **[plan]** introduced by this plan.
     │       ├── prompt.md              # [plan] saved subagent system prompt (reused)
     │       └── workspace/             # [plan, optional] jailed subdir for FS isolation
     │                                  #   NB: this subagent's memory + sessions live in
-    │                                  #   cup.db, owned by agent:sub:<name> — not on disk
-    └── cup.db                         # [plan] SQLite: CUP model + memory + sessions (per subject)
+    │                                  #   grantbound.db, owned by agent:sub:<name> — not on disk
+    └── grantbound.db                         # [plan] SQLite: Grantbound model + memory + sessions (per subject)
 ```
 
 ```mermaid
@@ -133,7 +133,7 @@ flowchart TB
   WS --> H[".harness/<br/>= agent's own state (like .git/)"]
   H --> CFG["prompt.md · feature_list.json<br/>skills/ · artifacts/"]
   H --> AGENTS["agents/&lt;name&gt;/<br/>spec.json · prompt.md (config)"]
-  H --> DB[("cup.db (SQLite)")]
+  H --> DB[("grantbound.db (SQLite)")]
   DB --> CORE["subjects · resources · policies<br/>delegations · receipts"]
   DB --> MEM["memory (per subject)<br/>main + each subagent"]
   DB --> SES["sessions (per subject)<br/>main + each subagent"]
@@ -143,19 +143,19 @@ flowchart TB
 
 | Thing | Where it lives | Status | Governed by |
 | --- | --- | --- | --- |
-| Project files the agent creates/edits | Workspace root (on disk) | now | jailed file tools; **[plan]** each also a CUP `artifact:file:<path>` resource |
+| Project files the agent creates/edits | Workspace root (on disk) | now | jailed file tools; **[plan]** each also a Grantbound `artifact:file:<path>` resource |
 | Base prompt / features (config) | `.harness/prompt.md`, `feature_list.json` | now | harness config → system prompt |
 | Skills | `skills/` (repo) and `.harness/skills/` | now | listed in prompt; loaded via `harness.skill.read` |
-| **Agent memory** (main + each subagent) | today `.harness/{progress.md,memory.json}` → **`cup.db`** `memory:<subject>` | now → plan | CUP resource, `owner = subject`; policies below |
-| **Agent sessions** (main + each subagent) | today `.harness/sessions/<runId>.jsonl` → **`cup.db`** `session:<subject>:<runId>` | now → plan | CUP resource, `owner = subject`; policies below |
+| **Agent memory** (main + each subagent) | today `.harness/{progress.md,memory.json}` → **`grantbound.db`** `memory:<subject>` | now → plan | Grantbound resource, `owner = subject`; policies below |
+| **Agent sessions** (main + each subagent) | today `.harness/sessions/<runId>.jsonl` → **`grantbound.db`** `session:<subject>:<runId>` | now → plan | Grantbound resource, `owner = subject`; policies below |
 | Spilled large outputs | `.harness/artifacts/<label>.txt` | now | referenced from observations |
-| CUP runtime (resources, policies, receipts, delegations, action tokens) | **in-memory (RAM)** | now | ephemeral; lost on exit |
-| **Durable CUP model** (subjects, resources, policies, delegations, receipts, prepared actions) | **`.harness/cup.db` (SQLite)** | plan | `SqliteCupPersistence`; rehydrated into the engine on boot |
+| Grantbound runtime (resources, policies, receipts, delegations, action tokens) | **in-memory (RAM)** | now | ephemeral; lost on exit |
+| **Durable Grantbound model** (subjects, resources, policies, delegations, receipts, prepared actions) | **`.harness/grantbound.db` (SQLite)** | plan | `SqliteGrantboundPersistence`; rehydrated into the engine on boot |
 | Subagent definition | `.harness/agents/<name>/spec.json` + `prompt.md` | plan | resource `subagent:<name>`; subject `agent:sub:<name>` |
 
-### Access model for memory & sessions (CUP-governed)
+### Access model for memory & sessions (Grantbound-governed)
 
-Memory and sessions are **CUP resources in `cup.db`**, one owner per subject, addressed
+Memory and sessions are **Grantbound resources in `grantbound.db`**, one owner per subject, addressed
 so that ownership is explicit:
 
 - `memory:<subjectId>` (e.g. `memory:agent:coder`, `memory:agent:sub:reviewer`)
@@ -176,7 +176,7 @@ Policies (deny-by-default; everything not allowed is denied):
 
 ```mermaid
 flowchart TB
-  subgraph DB["cup.db"]
+  subgraph DB["grantbound.db"]
     MM["memory:agent:coder"]
     MS["session:agent:coder:*"]
     RM["memory:agent:sub:reviewer"]
@@ -194,22 +194,22 @@ flowchart TB
 
 ### Two clarifications
 
-- **A governed artifact is split:** its **bytes stay on disk** in the workspace, while its **identity, owner, provenance, sensitivity, policy, and receipts live in `cup.db`**. The DB never duplicates file contents — it points at the path (plus a content hash for lineage) and the `read` handler streams the bytes through the jail.
-- **A subagent shares the project workspace by default**, but its **memory and sessions are its own CUP resources in `cup.db`** (`memory:agent:sub:<name>`, `session:agent:sub:<name>:*`), and it runs with a **restricted CUP view** (only the capabilities/resources it was granted or delegated). Per the access model above, the main agent can read a subagent's memory/sessions (labeled by owner) but the subagent cannot read anyone else's. For stronger filesystem isolation, a subagent can optionally be pinned to a jailed `workspace/` subdirectory under its home instead of the shared root.
+- **A governed artifact is split:** its **bytes stay on disk** in the workspace, while its **identity, owner, provenance, sensitivity, policy, and receipts live in `grantbound.db`**. The DB never duplicates file contents — it points at the path (plus a content hash for lineage) and the `read` handler streams the bytes through the jail.
+- **A subagent shares the project workspace by default**, but its **memory and sessions are its own Grantbound resources in `grantbound.db`** (`memory:agent:sub:<name>`, `session:agent:sub:<name>:*`), and it runs with a **restricted Grantbound view** (only the capabilities/resources it was granted or delegated). Per the access model above, the main agent can read a subagent's memory/sessions (labeled by owner) but the subagent cannot read anyone else's. For stronger filesystem isolation, a subagent can optionally be pinned to a jailed `workspace/` subdirectory under its home instead of the shared root.
 
 ---
 
 ## Scope — workspace-specific by default, shareable by design
 
 **Default: everything is workspace-specific.** Subagents, memory, and sessions all
-live in the per-workspace `.harness/cup.db`, so a subagent defined in `project-a`
+live in the per-workspace `.harness/grantbound.db`, so a subagent defined in `project-a`
 and its memories/sessions do **not** leak into `project-b`. That isolation is the
 safe default.
 
-**Optional shared/global scope (opt-in).** Because these are CUP *resources* with a
+**Optional shared/global scope (opt-in).** Because these are Grantbound *resources* with a
 `scope` attribute, sharing is just a storage-location + policy choice, not a rewrite.
 Add a user-level home `~/.harness/` (overridable via `$HARNESS_HOME`) with its own
-`cup.db` ("global store"). On boot, CUP loads **global + workspace** resources into
+`grantbound.db` ("global store"). On boot, Grantbound loads **global + workspace** resources into
 one engine; the access model still applies, and **workspace resources win on id
 conflicts** (project overrides global).
 
@@ -230,10 +230,10 @@ flowchart TB
     GSub["subagent:reviewer (global)<br/>+ optional global memory"]
     GMem["memory@global (cross-project prefs)"]
   end
-  subgraph WA["project-a/.harness/cup.db"]
+  subgraph WA["project-a/.harness/grantbound.db"]
     AMem["memory + sessions (workspace)"]
   end
-  subgraph WB["project-b/.harness/cup.db"]
+  subgraph WB["project-b/.harness/grantbound.db"]
     BMem["memory + sessions (workspace)"]
   end
   GSub -. "reused in" .-> WA
@@ -247,9 +247,9 @@ flowchart TB
 
 ---
 
-## 2. Target model: CUP everywhere
+## 2. Target model: Grantbound everywhere
 
-Model every first-class entity as a CUP **subject** or **resource**, governed by **policies**, audited by **receipts**, persisted across sessions.
+Model every first-class entity as a Grantbound **subject** or **resource**, governed by **policies**, audited by **receipts**, persisted across sessions.
 
 ```mermaid
 flowchart TB
@@ -266,7 +266,7 @@ flowchart TB
   end
   Pol["Policy store (deny-by-default)<br/>allow / deny / delegate + obligations"]
   Rec[("Receipts (durable audit)")]
-  Store[(".harness/cup.db (SQLite)")]
+  Store[(".harness/grantbound.db (SQLite)")]
 
   Subjects -->|"operations: discover/inspect/read/create/update/delete/execute/share/delegate"| Pol
   Pol --> Resources
@@ -276,28 +276,28 @@ flowchart TB
   Store -. "rehydrate" .-> Resources
 ```
 
-**Concept → CUP construct mapping:**
+**Concept → Grantbound construct mapping:**
 
-| Harness concept | CUP construct |
+| Harness concept | Grantbound construct |
 | --- | --- |
 | Tools | `Capability` resources + `execute` policies (today) |
 | Files / dirs the agent creates | `data` resources (`artifact:file:<path>`) with `read` handlers |
-| Agent memory (main + subagents) | `cup.db` `memory:<subject>` resources — owner-scoped (main reads all; subagent reads own) |
-| Sessions (main + subagents) | `cup.db` `session:<subject>:<runId>` resources — owner-scoped (same policy) |
+| Agent memory (main + subagents) | `grantbound.db` `memory:<subject>` resources — owner-scoped (main reads all; subagent reads own) |
+| Sessions (main + subagents) | `grantbound.db` `session:<subject>:<runId>` resources — owner-scoped (same policy) |
 | Skills / features | `data` resources (`skill:*`, `feature:*`) |
 | Subagents | subject `agent:sub:<name>` **and** resource `subagent:<name>` (its spec/prompt) |
 | "who may do what" | Policies (`allow`/`deny`, priorities, scope, obligations) |
 | Parent → child least-privilege | `delegate()` grants (purpose, operations, scope, expiry, revoke) |
 | Audit / provenance | Receipts (persisted `ReceiptSink`) |
 | Sensitive-field handling | Obligations: `redact`, `require_confirmation`, `human_review`, `write_receipt` |
-| Durable persistence | **SQLite** `.harness/cup.db` via `CupPersistence` (subjects, resources, policies, delegations, receipts) |
+| Durable persistence | **SQLite** `.harness/grantbound.db` via `GrantboundPersistence` (subjects, resources, policies, delegations, receipts) |
 
 ---
 
-## 3. Part A — Every artifact the agent creates is a CUP resource
+## 3. Part A — Every artifact the agent creates is a Grantbound resource
 
 ### A.1 Resource registry
-Add a `ResourceRegistry` (new `src/resources.ts`) that the write-path capabilities call after a successful mutation. For each created/updated artifact it `register`s (or version-bumps) a CUP `Resource`:
+Add a `ResourceRegistry` (new `src/resources.ts`) that the write-path capabilities call after a successful mutation. For each created/updated artifact it `register`s (or version-bumps) a Grantbound `Resource`:
 
 - **id:** `artifact:file:<relpath>` (path-addressed) — optionally also a content hash in metadata for lineage.
 - **type:** `data`; **version:** bumped on each update; **sensitivity:** classified (default `confidential`; raise to `restricted` when a secret-scan flags the content).
@@ -318,22 +318,22 @@ On registration, install least-privilege policies:
 flowchart LR
   W["workspace.write / edit"] --> OK{"write succeeded?"}
   OK -- "yes" --> Reg["ResourceRegistry.register/update"]
-  Reg --> R["CUP resource artifact:file:&lt;path&gt;<br/>owner + provenance + sensitivity"]
+  Reg --> R["Grantbound resource artifact:file:&lt;path&gt;<br/>owner + provenance + sensitivity"]
   Reg --> P["Install strict policy<br/>owner-only read/update/delete"]
   Reg --> Rec[("Receipt: created/updated")]
-  R -. "later access" .-> Gate{"cup.authorize(read/execute)?"}
+  R -. "later access" .-> Gate{"grantbound.authorize(read/execute)?"}
   Gate -- "deny" --> D["blocked + receipt"]
   Gate -- "allow (+obligations)" --> Use["read via handler / governed exec"]
 ```
 
-### A.3 Governed execution (bring `bash` under CUP)
+### A.3 Governed execution (bring `bash` under Grantbound)
 Introduce `workspace.exec { resourceId, args? }` that runs a **registered code artifact** under policy instead of an arbitrary string:
 
 - Authorizes `execute` on the artifact resource (deny-by-default; must be granted + marked executable).
 - Runs it in a **constrained sandbox**: dedicated cwd, **scrubbed env** (drop `OPENAI_*` and other secrets), no network unless a `net:*` resource is granted, CPU/mem/time limits, output capped like today.
 - Emits a receipt tying the run to the code resource.
 
-Keep raw `workspace.bash` only behind a high-risk capability with a `human_review`/`require_confirmation` obligation (or disable it entirely in "strict mode"). This directly answers "can it execute saved code?" — **yes, but as a governed CUP action with a sandbox**, not an unaudited shell inheriting secrets.
+Keep raw `workspace.bash` only behind a high-risk capability with a `human_review`/`require_confirmation` obligation (or disable it entirely in "strict mode"). This directly answers "can it execute saved code?" — **yes, but as a governed Grantbound action with a sandbox**, not an unaudited shell inheriting secrets.
 
 ---
 
@@ -344,40 +344,40 @@ Stored under `.harness/agents/<name>/`:
 
 - `spec.json` — `{ id: "agent:sub:<name>", displayName, model?, grants: [{capability, operations}], resourceScopes: [...], memoryNamespace, sensitivityCeiling, spawnableBy: [subjectIds], createdAt, updatedAt }`.
 - `prompt.md` — the subagent's **saved system prompt**, reused verbatim on every launch.
-- **Memory and sessions are not files here** — they live in `cup.db` as `memory:agent:sub:<name>` and `session:agent:sub:<name>:*`, owned by the subagent subject, so they are subagent-specific, accumulate across sessions, and are governed by the access model above (main reads all labeled by owner; the subagent reads only its own).
+- **Memory and sessions are not files here** — they live in `grantbound.db` as `memory:agent:sub:<name>` and `session:agent:sub:<name>:*`, owned by the subagent subject, so they are subagent-specific, accumulate across sessions, and are governed by the access model above (main reads all labeled by owner; the subagent reads only its own).
 
-### B.2 Each subagent is a CUP subject with its own capability set
+### B.2 Each subagent is a Grantbound subject with its own capability set
 - Register the subagent as subject `agent:sub:<name>` and as resource `subagent:<name>`.
-- Its capability set is **pure CUP policy**: `policy.allow(agent:sub:<name>, execute, <capability>)` for **only** the granted tools; deny-by-default gives it nothing else. → *CUP is the operating model for what a subagent can do.*
+- Its capability set is **pure Grantbound policy**: `policy.allow(agent:sub:<name>, execute, <capability>)` for **only** the granted tools; deny-by-default gives it nothing else. → *Grantbound is the operating model for what a subagent can do.*
 - Its resource access is likewise policy: `allow(agent:sub:<name>, [discover,inspect,read], <resource/scope>)` for only the artifacts/paths it may touch.
 
 ### B.3 Spawning as a governed, least-privilege operation
 New capability `harness.subagent.spawn { name, goal, delegate? }`:
 
 1. Authorize the **parent** to `execute` the `subagent:<name>` resource (so not every agent can spawn every subagent).
-2. Optionally **delegate** a scoped subset of the parent's own authority to the child: `cup.delegate({ from: parent, to: child, capability, operations, scope, purpose, expiresInMs })` — time-boxed, purpose-bound, and revocable via `revokeGrant`. This is least-privilege handoff.
-3. Launch a nested `runAgentLoop` with `subject = agent:sub:<name>`, `prompt = <saved subagent prompt>`, memory loaded from the subagent's `cup.db` resource (`memory:agent:sub:<name>`), and a CUP view restricted to the child's grants (+ delegated grants).
-4. The child's tool calls run through the same `cup.execute`, producing receipts **under the child subject**. The result returns to the parent as an observation + receipt; the delegation is revoked on completion/expiry.
+2. Optionally **delegate** a scoped subset of the parent's own authority to the child: `grantbound.delegate({ from: parent, to: child, capability, operations, scope, purpose, expiresInMs })` — time-boxed, purpose-bound, and revocable via `revokeGrant`. This is least-privilege handoff.
+3. Launch a nested `runAgentLoop` with `subject = agent:sub:<name>`, `prompt = <saved subagent prompt>`, memory loaded from the subagent's `grantbound.db` resource (`memory:agent:sub:<name>`), and a Grantbound view restricted to the child's grants (+ delegated grants).
+4. The child's tool calls run through the same `grantbound.execute`, producing receipts **under the child subject**. The result returns to the parent as an observation + receipt; the delegation is revoked on completion/expiry.
 
 ```mermaid
 sequenceDiagram
   actor Parent as agent:coder
-  participant CUP
+  participant Grantbound
   participant Child as agent:sub:reviewer
   participant Tool as capability handler
 
-  Parent->>CUP: execute(harness.subagent.spawn, {name:"reviewer", goal})
-  CUP->>CUP: authorize execute on subagent:reviewer (allow)
-  CUP->>CUP: delegate(parent→child, {read src/**}, purpose, TTL)
-  CUP-->>Parent: receipt(spawn accepted)
+  Parent->>Grantbound: execute(harness.subagent.spawn, {name:"reviewer", goal})
+  Grantbound->>Grantbound: authorize execute on subagent:reviewer (allow)
+  Grantbound->>Grantbound: delegate(parent→child, {read src/**}, purpose, TTL)
+  Grantbound-->>Parent: receipt(spawn accepted)
   Note over Child: runAgentLoop(subject=child, saved prompt, child memory)
-  Child->>CUP: execute(workspace.read, {path})
-  CUP->>CUP: authorize via child grants + delegation (allow)
-  CUP->>Tool: handler
-  Tool-->>CUP: result
-  CUP-->>Child: receipt(succeeded)
+  Child->>Grantbound: execute(workspace.read, {path})
+  Grantbound->>Grantbound: authorize via child grants + delegation (allow)
+  Grantbound->>Tool: handler
+  Tool-->>Grantbound: result
+  Grantbound-->>Child: receipt(succeeded)
   Child-->>Parent: summary (observation)
-  Parent->>CUP: revokeGrant(delegation)
+  Parent->>Grantbound: revokeGrant(delegation)
 ```
 
 ### B.4 Reuse across sessions
@@ -386,27 +386,27 @@ Because spec + prompt + memory persist, a later top-level session re-launches th
 - CLI: `harness subagent create <name> --prompt <file> [--allow cap1,cap2]`, `harness subagent run <name> "<goal>"`.
 - Programmatic: the parent agent calls `harness.subagent.spawn`.
 
-Isolation guarantees: the child's memory and sessions are its own `cup.db` resources; it **cannot** read the parent's or sibling subagents' memory/sessions or any ungranted artifact (deny-by-default), while the main agent **can** read the child's (labeled by owner). Its capability set is its own, and every action is receipted under its subject.
+Isolation guarantees: the child's memory and sessions are its own `grantbound.db` resources; it **cannot** read the parent's or sibling subagents' memory/sessions or any ungranted artifact (deny-by-default), while the main agent **can** read the child's (labeled by owner). Its capability set is its own, and every action is receipted under its subject.
 
 ---
 
-## 5. Part C — CUP as the operating model for capabilities
+## 5. Part C — Grantbound as the operating model for capabilities
 
-Parts A/B make CUP the substrate for authority everywhere:
+Parts A/B make Grantbound the substrate for authority everywhere:
 
 - **Granting a subagent capabilities** = adding `execute` policies for its subject (or delegating from a parent). Revoking = removing the policy / `revokeGrant`.
 - **Resource availability** = `read`/`inspect` policies + delegation scope; nothing is visible or usable without an explicit allow.
-- **Every action** (tool call, artifact read, code execution, spawn) = a `cup.execute`/`authorize` with a receipt.
+- **Every action** (tool call, artifact read, code execution, spawn) = a `grantbound.execute`/`authorize` with a receipt.
 - **Obligations** enforce guardrails uniformly: confirmation/human-review for destructive or `restricted` operations, redaction for sensitive reads, receipts always.
 
 ---
 
 ## 6. Cross-cutting concerns
 
-- **Persistence (SQLite).** CUP is in-memory today (`denyByDefault()`), so resources/policies/receipts vanish between runs. Introduce a single **SQLite** database at `.harness/cup.db` as the durable store:
-  - Implement a SQLite `SqlClient` over Node's built-in **`node:sqlite`** (`DatabaseSync`, zero deps; `better-sqlite3` is a drop-in alternative if a compiled driver is preferred), and a **`SqliteCupPersistence`** implementing the existing `CupPersistence` interface, plus a **`CUP_SQLITE_SCHEMA`** (SQLite DDL: `TEXT`/`INTEGER`, JSON stored as `TEXT`, ISO-8601 timestamps — no `jsonb`/`timestamptz`/`pgcrypto`). These land in CUP core alongside the Postgres versions; Postgres stays available for multi-host deployments.
-  - Back the `CapabilityUI` `ReceiptSink` with the same DB so every receipt is appended to `.harness/cup.db`.
-  - The schema also holds the **memory and session** content: `cup_memory` (per-subject memory blob/entries) and `cup_sessions` (append-only per-subject session events), each linked to its `memory:<subject>` / `session:<subject>:<runId>` **resource** row so CUP policies gate every read/write (see the access model). Reads always return the `owner` + `agentKind` so the main agent can tell main from subagent state.
+- **Persistence (SQLite).** Grantbound is in-memory today (`denyByDefault()`), so resources/policies/receipts vanish between runs. Introduce a single **SQLite** database at `.harness/grantbound.db` as the durable store:
+  - Implement a SQLite `SqlClient` over Node's built-in **`node:sqlite`** (`DatabaseSync`, zero deps; `better-sqlite3` is a drop-in alternative if a compiled driver is preferred), and a **`SqliteGrantboundPersistence`** implementing the existing `GrantboundPersistence` interface, plus a **`GRANTBOUND_SQLITE_SCHEMA`** (SQLite DDL: `TEXT`/`INTEGER`, JSON stored as `TEXT`, ISO-8601 timestamps — no `jsonb`/`timestamptz`/`pgcrypto`). These land in Grantbound core alongside the Postgres versions; Postgres stays available for multi-host deployments.
+  - Back the `Grantbound` `ReceiptSink` with the same DB so every receipt is appended to `.harness/grantbound.db`.
+  - The schema also holds the **memory and session** content: `cup_memory` (per-subject memory blob/entries) and `cup_sessions` (append-only per-subject session events), each linked to its `memory:<subject>` / `session:<subject>:<runId>` **resource** row so Grantbound policies gate every read/write (see the access model). Reads always return the `owner` + `agentKind` so the main agent can tell main from subagent state.
   - On boot, load subjects/resources/policies/delegations from SQLite into the in-memory engine (SQLite is the durable store; the in-memory engine remains the hot path). Use WAL mode and treat the single agent process as the sole writer; migrations are versioned SQL files applied at open.
 - **Backward compatibility.** Ship behind flags (`CUP_STRICT=1`, `CUP_GOVERNED_EXEC=1`). Phase 1 is audit-only (register resources + receipts without blocking) so nothing breaks; enforcement turns on later.
 - **Security hardening.** Sandbox governed exec (env scrub, fs/network limits, rlimits); classify sensitivity (secret scan) to drive obligations; keep action-token TTLs.
@@ -414,12 +414,12 @@ Parts A/B make CUP the substrate for authority everywhere:
 
 ## 7. Phases
 
-1. **Audit foundation (SQLite)** — add `SqliteCupPersistence` + `CUP_SQLITE_SCHEMA` and a SQLite-backed `ReceiptSink` writing to `.harness/cup.db`; add the `ResourceRegistry` and register artifacts on write (non-enforcing).
+1. **Audit foundation (SQLite)** — add `SqliteGrantboundPersistence` + `GRANTBOUND_SQLITE_SCHEMA` and a SQLite-backed `ReceiptSink` writing to `.harness/grantbound.db`; add the `ResourceRegistry` and register artifacts on write (non-enforcing).
 2. **Strict artifact policies** — owner-only defaults, sensitivity classification, obligations; enforce reads through resource `read` handlers.
 3. **Governed execution** — `workspace.exec` over registered code resources + sandbox; gate/disable raw `bash`.
 4. **Subagent persistence & subjects** — spec/prompt/memory layout; register subjects + capability policies; `harness subagent create|run`.
 5. **Spawn + delegation** — `harness.subagent.spawn`; least-privilege delegation with revoke; per-subagent memory across sessions.
-6. **CUP-everywhere** — model skills/sessions/features as resources in `.harness/cup.db`; consolidate all durable state in SQLite (Postgres remains an optional backend for multi-host).
+6. **Grantbound-everywhere** — model skills/sessions/features as resources in `.harness/grantbound.db`; consolidate all durable state in SQLite (Postgres remains an optional backend for multi-host).
 
 ## 8. Open questions / risks
 

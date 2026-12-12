@@ -7,9 +7,9 @@ import {
   type Capability,
   type ExecutionContext,
   type UiHints,
-} from '@capability-ui/core';
+} from '@grantbound/core';
 import { FEATURE_LIST_FILE, HARNESS_DIR, MEMORY_FILE, PROGRESS_FILE } from './constants.js';
-import { CODER_SUBJECT_ID, type CupStore } from './cup-store.js';
+import { CODER_SUBJECT_ID, type GrantboundStore } from './grantbound-store.js';
 import { globWorkspace, grepWorkspace, formatBashObservation } from './fs-tools.js';
 import { loadHarnessState } from './harness-state.js';
 import { capObservationSync } from './observations.js';
@@ -55,7 +55,7 @@ function capabilityBase(id: string, options: {
   });
 }
 
-export function codingCapabilities(workspace: Workspace, store?: CupStore, runtime?: HarnessRuntime): Capability[] {
+export function codingCapabilities(workspace: Workspace, store?: GrantboundStore, runtime?: HarnessRuntime): Capability[] {
   return [
     capabilityBase('workspace.read', {
       description: 'Read a UTF-8 text file from the workspace and return its contents. Use before editing to see exact text. Path must be relative to workspace root.',
@@ -71,8 +71,8 @@ export function codingCapabilities(workspace: Workspace, store?: CupStore, runti
       handler: async (input: unknown, context: ExecutionContext) => {
         const path = str(asRecord(input), 'path');
         const content = await workspace.readText(path);
-        if (runtime?.cup) {
-          registerFileArtifact(runtime.cup, workspace, path, { owner: actingSubject(context), content });
+        if (runtime?.grantbound) {
+          registerFileArtifact(runtime.grantbound, workspace, path, { owner: actingSubject(context), content });
         }
         return { path, content: await capObservationSync(content, workspace, `read-${context.requestId}`) };
       },
@@ -100,8 +100,8 @@ export function codingCapabilities(workspace: Workspace, store?: CupStore, runti
           await runtime.checkpoints.captureBeforeWrite(workspace, context.requestId, path);
         }
         const res = await workspace.writeText(path, content);
-        if (runtime?.cup) {
-          registerFileArtifact(runtime.cup, workspace, path, { owner: actingSubject(context), content });
+        if (runtime?.grantbound) {
+          registerFileArtifact(runtime.grantbound, workspace, path, { owner: actingSubject(context), content });
         }
         return { ...res, requestId: context.requestId };
       },
@@ -129,9 +129,9 @@ export function codingCapabilities(workspace: Workspace, store?: CupStore, runti
           await runtime.checkpoints.captureBeforeWrite(workspace, context.requestId, path);
         }
         const res = await workspace.editText(path, str(rec, 'oldString'), str(rec, 'newString'));
-        if (runtime?.cup) {
+        if (runtime?.grantbound) {
           const updated = await workspace.readText(path).catch(() => '');
-          registerFileArtifact(runtime.cup, workspace, path, { owner: actingSubject(context), content: updated });
+          registerFileArtifact(runtime.grantbound, workspace, path, { owner: actingSubject(context), content: updated });
         }
         return { ...res, requestId: context.requestId };
       },
@@ -236,9 +236,9 @@ export function codingCapabilities(workspace: Workspace, store?: CupStore, runti
         const runner = str(rec, 'runner') || (relPath.endsWith('.py') ? 'python3' : relPath.endsWith('.sh') ? 'bash' : 'node');
         const args = Array.isArray(rec.args) ? (rec.args as unknown[]).map(a => JSON.stringify(String(a))).join(' ') : '';
         const abs = workspace.join(relPath);
-        if (runtime?.cup && !runtime.cup.getResource(artifactResourceId(relPath))) {
+        if (runtime?.grantbound && !runtime.grantbound.getResource(artifactResourceId(relPath))) {
           const content = await workspace.readText(relPath).catch(() => '');
-          registerFileArtifact(runtime.cup, workspace, relPath, { owner: actingSubject(context), content, executable: true });
+          registerFileArtifact(runtime.grantbound, workspace, relPath, { owner: actingSubject(context), content, executable: true });
         }
         const cmd = `${runner} ${JSON.stringify(abs)}${args ? ` ${args}` : ''}`;
         const result = await runSandboxedCommand({
@@ -341,7 +341,7 @@ export function codingCapabilities(workspace: Workspace, store?: CupStore, runti
       },
     }),
     capabilityBase('harness.view.emit', {
-      description: 'Emit a structured CUP UI view (form, table, card, diff, or checklist) for the TUI/GUI to render from the AuthorizedView with actionTokens.',
+      description: 'Emit a structured Grantbound UI view (form, table, card, diff, or checklist) for the TUI/GUI to render from the AuthorizedView with actionTokens.',
       risk: 'low',
       sideEffects: ['ui_render'],
       reversibility: 'reversible',
@@ -369,8 +369,8 @@ export function codingCapabilities(workspace: Workspace, store?: CupStore, runti
           actions: Array.isArray(rec.actions) ? (rec.actions as AgentGeneratedView['actions']) : undefined,
           createdAt: new Date().toISOString(),
         };
-        if (runtime?.cup) {
-          registerViewResource(runtime.cup, view, actingSubject(context));
+        if (runtime?.grantbound) {
+          registerViewResource(runtime.grantbound, view, actingSubject(context));
         }
         runtime?.onViewEmitted?.(view);
         return { emitted: true, viewId: `view:${view.id}`, view };

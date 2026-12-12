@@ -1,4 +1,4 @@
-/** Mute Node's experimental `node:sqlite` warning. Import before CUP/sqlite. */
+/** Mute Node's experimental `node:sqlite` warning. Import before Grantbound/sqlite. */
 
 function isSqliteExperimental(warning: unknown, extra: unknown[]): boolean {
   const message =

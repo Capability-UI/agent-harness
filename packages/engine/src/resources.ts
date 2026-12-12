@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import type { CapabilityUI, Resource, Sensitivity } from '@capability-ui/core';
-import type { CupStore } from './cup-store.js';
+import type { Grantbound, Resource, Sensitivity } from '@grantbound/core';
+import type { GrantboundStore } from './grantbound-store.js';
 import { loadHarnessState } from './harness-state.js';
 import { listSubagents, loadSubagent } from './subagent.js';
 import type { Workspace } from './workspace.js';
@@ -48,15 +48,15 @@ export function viewResourceId(id: string): string {
   return `view:${id}`;
 }
 
-/** Register (or version-bump) a workspace file as a first-class CUP data resource. */
+/** Register (or version-bump) a workspace file as a first-class Grantbound data resource. */
 export function registerFileArtifact(
-  cup: CapabilityUI,
+  grantbound: Grantbound,
   workspace: Workspace,
   relPath: string,
   options: { owner: string; content?: string; executable?: boolean },
 ): Resource {
   const id = artifactResourceId(relPath);
-  const existing = cup.getResource(id);
+  const existing = grantbound.getResource(id);
   const nextVersion = existing ? String(Number(existing.version || '0') + 1) : '1';
   const contentHash = options.content !== undefined
     ? createHash('sha256').update(options.content).digest('hex').slice(0, 16)
@@ -83,12 +83,12 @@ export function registerFileArtifact(
       return [{ path: relPath, content, owner: options.owner, sensitivity }];
     },
   };
-  cup.register(res);
+  grantbound.register(res);
   return res;
 }
 
-/** Register a subject's memory (`memory:<subjectId>`) as a CUP resource backed by cup.db. */
-export function registerMemoryResource(cup: CapabilityUI, store: CupStore, ownerSubjectId: string): Resource {
+/** Register a subject's memory (`memory:<subjectId>`) as a Grantbound resource backed by grantbound.db. */
+export function registerMemoryResource(grantbound: Grantbound, store: GrantboundStore, ownerSubjectId: string): Resource {
   const id = memoryResourceId(ownerSubjectId);
   const agentKind = ownerSubjectId.startsWith('agent:sub:') ? 'subagent' : 'main';
   const res: Resource = {
@@ -106,12 +106,12 @@ export function registerMemoryResource(cup: CapabilityUI, store: CupStore, owner
       return [{ owner: ownerSubjectId, agentKind, progress, memory }];
     },
   };
-  cup.register(res);
+  grantbound.register(res);
   return res;
 }
 
-/** Register a session log (`session:<subjectId>:<runId>`) as a CUP resource backed by cup.db. */
-export function registerSessionResource(cup: CapabilityUI, store: CupStore, ownerSubjectId: string, runId: string): Resource {
+/** Register a session log (`session:<subjectId>:<runId>`) as a Grantbound resource backed by grantbound.db. */
+export function registerSessionResource(grantbound: Grantbound, store: GrantboundStore, ownerSubjectId: string, runId: string): Resource {
   const id = sessionResourceId(ownerSubjectId, runId);
   const agentKind = ownerSubjectId.startsWith('agent:sub:') ? 'subagent' : 'main';
   const res: Resource = {
@@ -128,15 +128,15 @@ export function registerSessionResource(cup: CapabilityUI, store: CupStore, owne
       return [{ owner: ownerSubjectId, agentKind, runId, events }];
     },
   };
-  cup.register(res);
+  grantbound.register(res);
   return res;
 }
 
-/** Register all workspace skills and saved subagents as CUP resources. */
-export async function registerWorkspaceResources(cup: CapabilityUI, workspace: Workspace, store?: CupStore): Promise<void> {
+/** Register all workspace skills and saved subagents as Grantbound resources. */
+export async function registerWorkspaceResources(grantbound: Grantbound, workspace: Workspace, store?: GrantboundStore): Promise<void> {
   const state = await loadHarnessState(workspace);
   for (const skill of state.skills) {
-    cup.register({
+    grantbound.register({
       id: skillResourceId(skill.name),
       type: 'data',
       version: '1',
@@ -150,7 +150,7 @@ export async function registerWorkspaceResources(cup: CapabilityUI, workspace: W
 
   const subagents = await listSubagents(workspace);
   for (const spec of subagents) {
-    cup.register({
+    grantbound.register({
       id: subagentResourceId(spec.name),
       type: 'agent',
       version: '1',
@@ -165,7 +165,7 @@ export async function registerWorkspaceResources(cup: CapabilityUI, workspace: W
       },
     });
     if (store) {
-      registerMemoryResource(cup, store, spec.id);
+      registerMemoryResource(grantbound, store, spec.id);
     }
   }
 }
@@ -181,8 +181,8 @@ export interface AgentGeneratedView {
   createdAt: string;
 }
 
-/** Register an agent-generated CUP `view` resource for TUI/GUI rendering via RendererAdapter. */
-export function registerViewResource(cup: CapabilityUI, view: AgentGeneratedView, owner: string): Resource {
+/** Register an agent-generated Grantbound `view` resource for TUI/GUI rendering via RendererAdapter. */
+export function registerViewResource(grantbound: Grantbound, view: AgentGeneratedView, owner: string): Resource {
   const id = viewResourceId(view.id);
   const res: Resource = {
     id,
@@ -195,6 +195,6 @@ export function registerViewResource(cup: CapabilityUI, view: AgentGeneratedView
     metadata: { ...view },
     read: async () => [view],
   };
-  cup.register(res);
+  grantbound.register(res);
   return res;
 }

@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process';
-import type { ProgressChunk } from '@capability-ui/core';
+import type { ProgressChunk } from '@grantbound/core';
 import { BASH_TIMEOUT_MS } from './constants.js';
 import type { Workspace } from './workspace.js';
 

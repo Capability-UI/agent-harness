@@ -36,7 +36,7 @@ export {
 export { Workspace } from './workspace.js';
 export { createUnimplementedRlm } from './repl.js';
 export { buildSystemPrompt, maskObservations, type ChatMessage, type ToolCall } from './context.js';
-export { openCupStore, type CupStore, type SessionSummary } from './cup-store.js';
+export { openGrantboundStore, type GrantboundStore, type SessionSummary } from './grantbound-store.js';
 export { SessionLog, nowIso, type SessionEvent } from './session.js';
 export { ensureHarnessLayout, loadHarnessState, skillCatalogText, type HarnessState } from './harness-state.js';
 export {

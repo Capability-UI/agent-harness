@@ -1,6 +1,6 @@
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { subject, type Subject } from '@capability-ui/core';
+import { subject, type Subject } from '@grantbound/core';
 import { AGENTS_DIR, HARNESS_DIR, PROMPT_FILE } from './constants.js';
 import type { Workspace } from './workspace.js';
 

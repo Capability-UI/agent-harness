@@ -1,10 +1,10 @@
 import React from 'react';
 import { Box, Text } from 'ink';
-import type { AuthorizedView, RendererAdapter } from '@capability-ui/core';
-import type { AgentGeneratedView } from '@capability-ui/harness-engine';
+import type { AuthorizedView, RendererAdapter } from '@grantbound/core';
+import type { AgentGeneratedView } from '@grantbound/harness-engine';
 
 /**
- * CUP RendererAdapter for Ink (Terminal UI): renders an AuthorizedView
+ * Grantbound RendererAdapter for Ink (Terminal UI): renders an AuthorizedView
  * (authorized capabilities, resources, and agent-generated `view` resources)
  * as terminal components.
  */
@@ -14,7 +14,7 @@ export const inkAuthorizedViewRenderer: RendererAdapter<{ compact?: boolean }> =
     return (
       <Box flexDirection="column" gap={1}>
         <Box justifyContent="space-between">
-          <Text bold color="cyan">CUP AuthorizedView ({view.subjectId})</Text>
+          <Text bold color="cyan">Grantbound AuthorizedView ({view.subjectId})</Text>
           <Text dimColor>policy={view.policyVersion}</Text>
         </Box>
 

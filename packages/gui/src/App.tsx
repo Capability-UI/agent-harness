@@ -3,7 +3,7 @@ import {
   GenerativeViewCard,
   type AgentViewDto,
   type AuthorizedViewDto,
-} from './cup-renderer';
+} from './grantbound-renderer';
 
 type ApprovalMode = 'ask' | 'allowlist' | 'turbo' | 'autonomous';
 type ControlTab = 'view' | 'resources' | 'policies' | 'receipts';
@@ -178,7 +178,7 @@ export function App() {
     <div className="app-shell">
       <header className="topbar">
         <div className="brand">
-          <span>CUP Agent Harness Studio</span>
+          <span>Grantbound Agent Harness Studio</span>
           {health && <span className="pill">{health.workspace}</span>}
           {health && <span className="pill">{health.policyVersion}</span>}
         </div>
@@ -238,7 +238,7 @@ export function App() {
           </form>
         </section>
 
-        {/* Right Pane: CUP Control Plane */}
+        {/* Right Pane: Grantbound Control Plane */}
         <section className="pane">
           <nav className="tabs">
             <button className={`tab ${tab === 'view' ? 'active' : ''}`} onClick={() => setTab('view')}>AuthorizedView ({view?.capabilities.length ?? 0})</button>

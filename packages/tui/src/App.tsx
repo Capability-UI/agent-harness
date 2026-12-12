@@ -1,8 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { Box, Text, useApp, useInput } from 'ink';
-import type { AuthorizedView, Receipt } from '@capability-ui/core';
-import type { ApprovalMode, ApprovalRequest } from '@capability-ui/harness-engine';
-import type { HarnessSessionController } from '@capability-ui/harness-server';
+import type { AuthorizedView, Receipt } from '@grantbound/core';
+import type { ApprovalMode, ApprovalRequest } from '@grantbound/harness-engine';
+import type { HarnessSessionController } from '@grantbound/harness-server';
 import { inkAuthorizedViewRenderer } from './renderer.js';
 
 interface FeedItem {
@@ -18,10 +18,10 @@ export interface TuiAppProps {
 export function TuiApp({ controller }: TuiAppProps) {
   const { exit } = useApp();
   const [mode, setMode] = useState<ApprovalMode>(controller.getMode());
-  const [policyVersion, setPolicyVersion] = useState(controller.cup.policy.version());
+  const [policyVersion, setPolicyVersion] = useState(controller.grantbound.policy.version());
   const [view, setView] = useState<AuthorizedView | null>(null);
   const [feed, setFeed] = useState<FeedItem[]>([
-    { id: 'welcome', kind: 'system', text: `Connected to workspace: ${controller.workspace.root}. Type a prompt and press Enter. Tab = CUP Inspector, Ctrl+C = Exit.` },
+    { id: 'welcome', kind: 'system', text: `Connected to workspace: ${controller.workspace.root}. Type a prompt and press Enter. Tab = Grantbound Inspector, Ctrl+C = Exit.` },
   ]);
   const [input, setInput] = useState('');
   const [streamingText, setStreamingText] = useState('');
@@ -33,7 +33,7 @@ export function TuiApp({ controller }: TuiAppProps) {
   const refreshView = async () => {
     const next = await controller.getAuthorizedView('coder');
     setView(next);
-    setPolicyVersion(controller.cup.policy.version());
+    setPolicyVersion(controller.grantbound.policy.version());
     setMode(controller.getMode());
     setReceipts(controller.listReceipts());
   };
@@ -76,7 +76,7 @@ export function TuiApp({ controller }: TuiAppProps) {
       return;
     }
 
-    // Handle active CUP approval modal
+    // Handle active Grantbound approval modal
     if (pendingApproval) {
       if (ch === 'y' || ch === 'Y') {
         void controller.resolveApproval(pendingApproval.requestId, { approved: true });
@@ -143,7 +143,7 @@ export function TuiApp({ controller }: TuiAppProps) {
     <Box flexDirection="column" padding={1} gap={1}>
       {/* Status Bar */}
       <Box borderStyle="single" borderColor="cyan" paddingX={1} justifyContent="space-between">
-        <Text bold color="cyan">CUP Agent Harness TUI</Text>
+        <Text bold color="cyan">Grantbound Agent Harness TUI</Text>
         <Box gap={2}>
           <Text color={mode === 'turbo' ? 'red' : mode === 'ask' ? 'yellow' : 'green'}>mode={mode}</Text>
           <Text dimColor>{policyVersion}</Text>
@@ -152,7 +152,7 @@ export function TuiApp({ controller }: TuiAppProps) {
         </Box>
       </Box>
 
-      {/* Main Content + Optional CUP Inspector */}
+      {/* Main Content + Optional Grantbound Inspector */}
       <Box gap={1}>
         <Box flexDirection="column" flexGrow={1} gap={1}>
           {feed.slice(-14).map(item => (
@@ -177,11 +177,11 @@ export function TuiApp({ controller }: TuiAppProps) {
         )}
       </Box>
 
-      {/* CUP Approval Modal */}
+      {/* Grantbound Approval Modal */}
       {pendingApproval && (
         <Box flexDirection="column" borderStyle="double" borderColor="yellow" padding={1} gap={1}>
           <Text bold color="yellow">
-            CUP Approval Required: {pendingApproval.capability.id} ({pendingApproval.preview.risk} risk)
+            Grantbound Approval Required: {pendingApproval.capability.id} ({pendingApproval.preview.risk} risk)
           </Text>
           <Text dimColor>
             Format: {pendingApproval.preview.uiHints?.previewFormat ?? 'json'} · Side effects: {pendingApproval.preview.sideEffects.join(', ') || 'none'}

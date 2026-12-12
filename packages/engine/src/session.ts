@@ -1,7 +1,7 @@
 import { appendFile, mkdir, readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { HARNESS_DIR, SESSIONS_DIR } from './constants.js';
-import { CODER_SUBJECT_ID, type CupStore } from './cup-store.js';
+import { CODER_SUBJECT_ID, type GrantboundStore } from './grantbound-store.js';
 import type { Workspace } from './workspace.js';
 
 export type SessionEvent =
@@ -34,10 +34,10 @@ export class SessionLog {
   readonly id: string;
   readonly path: string;
   readonly events: SessionEvent[] = [];
-  private readonly store?: CupStore;
+  private readonly store?: GrantboundStore;
   private readonly subject: string;
 
-  constructor(workspace: Workspace, id: string, store?: CupStore, subject?: string) {
+  constructor(workspace: Workspace, id: string, store?: GrantboundStore, subject?: string) {
     this.id = id;
     this.path = join(workspace.root, HARNESS_DIR, SESSIONS_DIR, `${id}.jsonl`);
     this.store = store;

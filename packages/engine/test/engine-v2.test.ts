@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { compactMessages } from '../src/compaction.js';
-import { openCupStore } from '../src/cup-store.js';
+import { openGrantboundStore } from '../src/grantbound-store.js';
 import { runEvaluatorSubagent } from '../src/evaluator.js';
 import { ensureHarnessLayout, loadHarnessState } from '../src/harness-state.js';
 import { createDefaultHooks } from '../src/hooks.js';
@@ -42,7 +42,7 @@ test('compactMessages preserves prefix (system + goal) and folds middle turns ab
 
 test('stop-hook blocks premature model_halt and preTool blocks dangerous bash', async () => {
   const workspace = await mkWorkspace();
-  const { cup, coder } = createHarnessCup(workspace);
+  const { grantbound, coder } = createHarnessCup(workspace);
   const state = await loadHarnessState(workspace);
   const session = new SessionLog(workspace, randomUUID());
   let calls = 0;
@@ -63,17 +63,17 @@ test('stop-hook blocks premature model_halt and preTool blocks dangerous bash', 
     if (stopChecks === 1) return { allowStop: false, feedback: 'Tests still failing!' };
     return { allowStop: true };
   };
-  const res = await runAgentLoop({ cup, coder, workspace, state, model, goal: 'fix bug', maxTurns: 5, session, hooks });
+  const res = await runAgentLoop({ grantbound, coder, workspace, state, model, goal: 'fix bug', maxTurns: 5, session, hooks });
   assert.equal(res.stopReason, 'model_halt');
   assert.equal(stopChecks, 2);
   assert.equal(res.text, 'fixed and verified');
 });
 
-test('runEvaluatorSubagent runs with read-only attenuated CUP delegation and revokes grants', async () => {
+test('runEvaluatorSubagent runs with read-only attenuated Grantbound delegation and revokes grants', async () => {
   const workspace = await mkWorkspace();
-  const store = openCupStore(workspace);
+  const store = openGrantboundStore(workspace);
   try {
-    const { cup } = createHarnessCup(workspace, { store });
+    const { grantbound } = createHarnessCup(workspace, { store });
     const model: LanguageModel = {
       async complete(_messages, tools) {
         assert.ok(tools.some(t => t.name === 'workspace.read'));
@@ -81,9 +81,9 @@ test('runEvaluatorSubagent runs with read-only attenuated CUP delegation and rev
         return { text: 'PASS — verified all files.', toolCalls: [] };
       },
     };
-    const res = await runEvaluatorSubagent({ workspace, cup, model, store, goal: 'check math.ts' });
+    const res = await runEvaluatorSubagent({ workspace, grantbound, model, store, goal: 'check math.ts' });
     assert.equal(res.passed, true);
-    assert.equal(cup.listDelegations('agent:sub:evaluator').length, 0);
+    assert.equal(grantbound.listDelegations('agent:sub:evaluator').length, 0);
   } finally {
     store.close();
   }

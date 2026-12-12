@@ -1,8 +1,8 @@
 import './sqlite-warning.js';
 import { randomBytes } from 'node:crypto';
-import { denyByDefault, subject, type CapabilityUI, type ReceiptSink, type Subject } from '@capability-ui/core';
+import { denyByDefault, subject, type Grantbound, type ReceiptSink, type Subject } from '@grantbound/core';
 import { CheckpointManager } from './checkpoints.js';
-import type { CupStore } from './cup-store.js';
+import type { GrantboundStore } from './grantbound-store.js';
 import {
   allowCapabilitiesFor,
   applyApprovalMode,
@@ -37,7 +37,7 @@ export function humanSubject(id = HUMAN_ID, workspaceId?: string): Subject {
 
 export interface CreateHarnessCupOptions {
   receipts?: ReceiptSink;
-  store?: CupStore;
+  store?: GrantboundStore;
   approvalMode?: ApprovalMode;
   confirmationKey?: string;
   osSandbox?: 'auto' | 'off';
@@ -46,8 +46,8 @@ export interface CreateHarnessCupOptions {
 export function createHarnessCup(
   workspace: Workspace,
   receiptsOrOptions?: ReceiptSink | CreateHarnessCupOptions,
-  legacyStore?: CupStore,
-): { cup: CapabilityUI; coder: Subject; human: Subject; runtime: HarnessRuntime } {
+  legacyStore?: GrantboundStore,
+): { grantbound: Grantbound; coder: Subject; human: Subject; runtime: HarnessRuntime } {
   const opts: CreateHarnessCupOptions =
     receiptsOrOptions && 'append' in receiptsOrOptions
       ? { receipts: receiptsOrOptions, store: legacyStore }
@@ -66,7 +66,7 @@ export function createHarnessCup(
     osSandbox: opts.osSandbox ?? 'off',
   };
 
-  const cup = denyByDefault({
+  const grantbound = denyByDefault({
     receipts,
     persistence: store?.persistence,
     confirmationKey,
@@ -75,23 +75,23 @@ export function createHarnessCup(
 
   const coder = coderSubject(workspace.root);
   const human = humanSubject(HUMAN_ID, workspace.root);
-  runtime.cup = cup;
+  runtime.grantbound = grantbound;
 
   const capabilities = [
     ...codingCapabilities(workspace, store, runtime),
     subagentRunCapability(workspace, runtime),
   ];
   for (const capability of capabilities) {
-    cup.register(capability);
+    grantbound.register(capability);
   }
 
-  allowCapabilitiesFor(cup, coder.id, capabilities.map(c => c.id), { allowDelegate: true });
-  installDefaultResourcePolicies(cup, coder.id, human.id);
-  applyApprovalMode(cup, approvalMode, coder.id);
+  allowCapabilitiesFor(grantbound, coder.id, capabilities.map(c => c.id), { allowDelegate: true });
+  installDefaultResourcePolicies(grantbound, coder.id, human.id);
+  applyApprovalMode(grantbound, approvalMode, coder.id);
 
   if (store) {
-    store.attachCup(cup);
+    store.attachCup(grantbound);
   }
 
-  return { cup, coder, human, runtime };
+  return { grantbound, coder, human, runtime };
 }

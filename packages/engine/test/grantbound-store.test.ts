@@ -4,8 +4,8 @@ import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import type { Receipt } from '@capability-ui/core';
-import { openCupStore } from '../src/cup-store.js';
+import type { Receipt } from '@grantbound/core';
+import { openGrantboundStore } from '../src/grantbound-store.js';
 import { Workspace } from '../src/workspace.js';
 
 const CODER = 'agent:coder';
@@ -15,7 +15,7 @@ async function setup() {
   const root = join(tmpdir(), `harness-${randomUUID()}`);
   await mkdir(join(root, '.harness'), { recursive: true });
   const workspace = new Workspace(root);
-  return { workspace, store: openCupStore(workspace) };
+  return { workspace, store: openGrantboundStore(workspace) };
 }
 
 function fakeReceipt(overrides: Partial<Receipt> = {}): Receipt {
@@ -114,9 +114,9 @@ test('access model: coder may read a sub-agent, sub-agent may not read coder', a
     assert.match(await store.readProgress(REVIEWER, REVIEWER), /reviewer progress/);
 
     // A sub-agent may not read the coder's memory or sessions.
-    await assert.rejects(() => store.readProgress(REVIEWER, CODER), /CUP_NOT_AUTHORIZED/);
-    await assert.rejects(() => store.readMemoryJson(REVIEWER, CODER), /CUP_NOT_AUTHORIZED/);
-    await assert.rejects(() => store.readSession(REVIEWER, CODER, 'run-y'), /CUP_NOT_AUTHORIZED/);
+    await assert.rejects(() => store.readProgress(REVIEWER, CODER), /GB_NOT_AUTHORIZED/);
+    await assert.rejects(() => store.readMemoryJson(REVIEWER, CODER), /GB_NOT_AUTHORIZED/);
+    await assert.rejects(() => store.readSession(REVIEWER, CODER, 'run-y'), /GB_NOT_AUTHORIZED/);
   } finally {
     store.close();
   }

@@ -41,7 +41,7 @@ export interface AgentViewDto {
 }
 
 /**
- * React CUP RendererAdapter: renders agent-generated `view` resources
+ * React Grantbound RendererAdapter: renders agent-generated `view` resources
  * and schema-driven capability actions bound to AuthorizedView `actionToken`s.
  */
 export function GenerativeViewCard({
@@ -95,7 +95,7 @@ export function GenerativeViewCard({
                 key={idx}
                 className="btn accent"
                 disabled={!authCap}
-                title={authCap ? `Authorized (${authCap.risk} risk)` : 'Not authorized in current CUP AuthorizedView'}
+                title={authCap ? `Authorized (${authCap.risk} risk)` : 'Not authorized in current Grantbound AuthorizedView'}
                 onClick={() => onRunAction(act.capabilityId, act.presetInput ?? {}, authCap?.actionToken)}
               >
                 {act.label} {authCap ? '' : '(Unauthorized)'}

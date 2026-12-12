@@ -53,7 +53,7 @@ function sanitizeToolName(name: string): string {
   return cleaned.length > 0 ? cleaned : 'tool';
 }
 
-// CUP capability ids (e.g. `workspace.read`) contain dots, but OpenAI-compatible
+// Grantbound capability ids (e.g. `workspace.read`) contain dots, but OpenAI-compatible
 // function-calling APIs require names matching `^[a-zA-Z0-9_-]+$`. Map ids to
 // wire-safe names and back through an explicit table, because reversing by string
 // substitution is ambiguous for ids like `harness.memory.append_progress`.

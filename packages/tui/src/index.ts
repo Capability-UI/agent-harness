@@ -1,7 +1,7 @@
 import React from 'react';
 import { render } from 'ink';
-import type { ApprovalMode } from '@capability-ui/harness-engine';
-import { HarnessSessionController } from '@capability-ui/harness-server';
+import type { ApprovalMode } from '@grantbound/harness-engine';
+import { HarnessSessionController } from '@grantbound/harness-server';
 import { TuiApp } from './App.js';
 
 export { TuiApp, type TuiAppProps } from './App.js';

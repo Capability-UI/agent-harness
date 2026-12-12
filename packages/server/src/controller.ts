@@ -2,14 +2,14 @@ import { randomUUID } from 'node:crypto';
 import {
   conditions,
   type AuthorizedView,
-  type CapabilityUI,
+  type Grantbound,
   type DelegationGrant,
   type Policy,
   type ProgressChunk,
   type Receipt,
   type Subject,
   type ViewInvalidationEvent,
-} from '@capability-ui/core';
+} from '@grantbound/core';
 import {
   addAllowlistRule,
   applyApprovalMode,
@@ -20,7 +20,7 @@ import {
   listSubagents,
   loadAndMountWorkspaceMcp,
   loadHarnessState,
-  openCupStore,
+  openGrantboundStore,
   registerWorkspaceResources,
   runAgentLoop,
   SessionLog,
@@ -29,12 +29,12 @@ import {
   type ApprovalMode,
   type ApprovalRequest,
   type ApprovalResponse,
-  type CupStore,
+  type GrantboundStore,
   type HarnessRuntime,
   type LanguageModel,
   type LoopResult,
   type SessionSummary,
-} from '@capability-ui/harness-engine';
+} from '@grantbound/harness-engine';
 
 export type HarnessStreamEvent =
   | { type: 'session_started'; sessionId: string; mode: ApprovalMode }
@@ -70,8 +70,8 @@ export interface ControllerOptions {
  */
 export class HarnessSessionController {
   readonly workspace: Workspace;
-  readonly store: CupStore;
-  readonly cup: CapabilityUI;
+  readonly store: GrantboundStore;
+  readonly grantbound: Grantbound;
   readonly coder: Subject;
   readonly human: Subject;
   readonly runtime: HarnessRuntime;
@@ -86,8 +86,8 @@ export class HarnessSessionController {
 
   private constructor(
     workspace: Workspace,
-    store: CupStore,
-    cup: CapabilityUI,
+    store: GrantboundStore,
+    grantbound: Grantbound,
     coder: Subject,
     human: Subject,
     runtime: HarnessRuntime,
@@ -98,7 +98,7 @@ export class HarnessSessionController {
   ) {
     this.workspace = workspace;
     this.store = store;
-    this.cup = cup;
+    this.grantbound = grantbound;
     this.coder = coder;
     this.human = human;
     this.runtime = runtime;
@@ -109,7 +109,7 @@ export class HarnessSessionController {
       this.views.push(view);
       this.emit({ type: 'view_emitted', view });
     };
-    this.unsubView = this.cup.subscribeView(event => {
+    this.unsubView = this.grantbound.subscribeView(event => {
       this.emit({ type: 'view_invalidated', event });
     });
   }
@@ -118,22 +118,22 @@ export class HarnessSessionController {
     const workspace = new Workspace(options.workspaceDir);
     await workspace.ensureRoot();
     await ensureHarnessLayout(workspace);
-    const store = openCupStore(workspace);
+    const store = openGrantboundStore(workspace);
     await store.ready;
     const mode = options.approvalMode ?? 'ask';
-    const { cup, coder, human, runtime } = createHarnessCup(workspace, {
+    const { grantbound, coder, human, runtime } = createHarnessCup(workspace, {
       store,
       approvalMode: mode,
       osSandbox: options.osSandbox ?? 'off',
     });
-    await cup.hydrate();
-    await registerWorkspaceResources(cup, workspace, store);
-    await loadAndMountWorkspaceMcp(workspace, cup, coder.id).catch(() => {});
+    await grantbound.hydrate();
+    await registerWorkspaceResources(grantbound, workspace, store);
+    await loadAndMountWorkspaceMcp(workspace, grantbound, coder.id).catch(() => {});
     const model = options.model ?? createModel();
     return new HarnessSessionController(
       workspace,
       store,
-      cup,
+      grantbound,
       coder,
       human,
       runtime,
@@ -162,12 +162,12 @@ export class HarnessSessionController {
   setMode(mode: ApprovalMode): void {
     this.approvalMode = mode;
     this.runtime.approvalMode = mode;
-    applyApprovalMode(this.cup, mode, this.coder.id);
+    applyApprovalMode(this.grantbound, mode, this.coder.id);
   }
 
   async getAuthorizedView(subjectKind: 'coder' | 'human' = 'coder', goal?: string): Promise<AuthorizedView> {
     const sub = subjectKind === 'human' ? this.human : this.coder;
-    return this.cup.project({
+    return this.grantbound.project({
       subject: sub,
       goal,
       context: { purpose: 'coding', channel: 'gui', workspace: this.workspace.root },
@@ -175,18 +175,18 @@ export class HarnessSessionController {
   }
 
   listPolicies(): Policy[] {
-    return this.cup.policy.list();
+    return this.grantbound.policy.list();
   }
 
   async addPolicy(policy: Policy, persist = false): Promise<void> {
-    this.cup.policy.replace(policy);
+    this.grantbound.policy.replace(policy);
     if (persist && this.store.persistence.savePolicy) {
       await this.store.persistence.savePolicy(policy);
     }
   }
 
   async removePolicy(policyId: string): Promise<boolean> {
-    const removed = this.cup.policy.remove(policyId);
+    const removed = this.grantbound.policy.remove(policyId);
     if (this.store.persistence.deletePolicy) {
       await this.store.persistence.deletePolicy(policyId);
     }
@@ -198,14 +198,14 @@ export class HarnessSessionController {
   }
 
   async reverseReceipt(receiptId: string): Promise<Receipt> {
-    return this.cup.reverse(receiptId, {
+    return this.grantbound.reverse(receiptId, {
       subject: this.human,
       context: { channel: 'gui', purpose: 'reverse' },
     });
   }
 
   listResources() {
-    return this.cup.listResources().map(r => ({
+    return this.grantbound.listResources().map(r => ({
       id: r.id,
       type: r.type,
       version: r.version,
@@ -217,11 +217,11 @@ export class HarnessSessionController {
   }
 
   listDelegations(): DelegationGrant[] {
-    return this.cup.listDelegations();
+    return this.grantbound.listDelegations();
   }
 
   revokeDelegation(grantId: string): void {
-    this.cup.revokeGrant(grantId);
+    this.grantbound.revokeGrant(grantId);
   }
 
   async listSubagents() {
@@ -246,9 +246,9 @@ export class HarnessSessionController {
     return { sessionId: newId, copiedEvents };
   }
 
-  /** Execute a capability directly from a CUP UI view using its actionToken (as the human owner). */
+  /** Execute a capability directly from a Grantbound UI view using its actionToken (as the human owner). */
   async executeAction(options: { capability: string; input: unknown; actionToken?: string; confirmation?: { inputHash: string } }) {
-    return this.cup.executeWithResult({
+    return this.grantbound.executeWithResult({
       subject: this.human,
       capability: options.capability,
       input: options.input,
@@ -279,14 +279,14 @@ export class HarnessSessionController {
       const condition = decision.commandPrefix
         ? conditions.inputPrefix('command', decision.commandPrefix)
         : undefined;
-      addAllowlistRule(this.cup, {
+      addAllowlistRule(this.grantbound, {
         id: ruleId,
         subjectId: this.coder.id,
         capabilityId: pending.request.capability.id,
         condition,
       });
       if (decision.alwaysAllow === 'workspace' && this.store.persistence.savePolicy) {
-        const added = this.cup.policy.list().find(p => p.id === ruleId);
+        const added = this.grantbound.policy.list().find(p => p.id === ruleId);
         if (added) await this.store.persistence.savePolicy(added);
       }
     }
@@ -335,7 +335,7 @@ export class HarnessSessionController {
         });
 
         const result = await runAgentLoop({
-          cup: this.cup,
+          grantbound: this.grantbound,
           coder: this.coder,
           workspace: this.workspace,
           state,

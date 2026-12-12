@@ -1,7 +1,7 @@
 {
-  "name": "@capability-ui/agent-harness",
+  "name": "@grantbound/agent-harness",
   "version": "0.2.0",
-  "description": "Coding agent harness with Capability UI Protocol as the operating model, headless server, Ink TUI, and React/Vite Web GUI.",
+  "description": "Coding agent harness with Grantbound as the operating model, headless server, Ink TUI, and React/Vite Web GUI.",
   "type": "module",
   "workspaces": [
     "packages/*"
@@ -22,7 +22,7 @@
     "README.md"
   ],
   "scripts": {
-    "build": "npm run build -w @capability-ui/harness-engine && npm run build -w @capability-ui/harness-server && npm run build -w @capability-ui/harness-tui && tsc -p tsconfig.json",
+    "build": "npm run build -w @grantbound/harness-engine && npm run build -w @grantbound/harness-server && npm run build -w @grantbound/harness-tui && tsc -p tsconfig.json",
     "build:all": "npm run build --workspaces --if-present && tsc -p tsconfig.json",
     "check": "npm run check --workspaces --if-present && tsc -p tsconfig.json --noEmit",
     "test": "npm run test --workspaces --if-present",
@@ -37,10 +37,10 @@
   },
   "license": "MIT",
   "dependencies": {
-    "@capability-ui/core": "git+https://github.com/Capability-UI/Capability-UI.git#02eb142d9920f2ddc2101da3d4af092be02b9f68",
-    "@capability-ui/harness-engine": "*",
-    "@capability-ui/harness-server": "*",
-    "@capability-ui/harness-tui": "*"
+    "@grantbound/core": "git+https://github.com/Capability-UI/Capability-UI.git#e79224260d39c71c65a713726284477b5556d9e1",
+    "@grantbound/harness-engine": "*",
+    "@grantbound/harness-server": "*",
+    "@grantbound/harness-tui": "*"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

@@ -2,9 +2,9 @@
 
 **Date:** 2026-09-07  
 **Repo:** agent-harness  
-**Purpose:** Distill late-2025 and 2026 research on LLM agent harnesses, then name what this repo should inherit versus invent. Implementation design lives in [plans/2026-09-07-001-plan-capability-ui-harness.md](plans/2026-09-07-001-plan-capability-ui-harness.md).
+**Purpose:** Distill late-2025 and 2026 research on LLM agent harnesses, then name what this repo should inherit versus invent. Implementation design lives in [plans/2026-09-07-001-plan-grantbound-harness.md](plans/2026-09-07-001-plan-grantbound-harness.md).
 
-This note treats the harness as a first-class runtime, not as a prompt wrapper. Capability UI Protocol (CUP) is the intended kernel for tools, authorization, and authorized views. CUP is not an agent loop. Two 2026 results change what that loop should look like:
+This note treats the harness as a first-class runtime, not as a prompt wrapper. Grantbound is the intended kernel for tools, authorization, and authorized views. Grantbound is not an agent loop. Two 2026 results change what that loop should look like:
 
 1. **Recursive Language Models (RLMs)** put the prompt *outside* the transformer and let the model program over it in a REPL, including recursive self-calls ([Zhang, Kraska, Khattab, arXiv:2512.24601](https://arxiv.org/abs/2512.24601); [Prime Intellect, *Recursive Language Models: the paradigm of 2026*](https://www.primeintellect.ai/blog/rlm)).
 2. **Continual Harness** treats the harness itself as editable state: system prompt, sub-agents, skills, and memory receive CRUD updates mid-episode from a Refiner reading recent failure signatures ([Karten et al., arXiv:2605.09998](https://arxiv.org/abs/2605.09998)).
@@ -24,7 +24,7 @@ Liu (*Engineering and Governing the Agent Harness*, UNU Macau, 2026) argues that
 
 A harness is the runtime around one or more LLMs that mediates output and external action, maintains state across invocations, constrains action selection, and externalizes memory, observation, and recovery. That is different from an **agent framework** (LangGraph, AutoGen, CrewAI): a framework is a kit of parts you assemble. A harness is a pre-wired loop you point at a task.
 
-CUP already occupies T and part of L: it registers agents as resources, assigns principal identities, and governs discover/read/execute/delegate. It does not plan, compact, recurse over context, or rewrite its own skill library. This repo is that missing runtime.
+Grantbound already occupies T and part of L: it registers agents as resources, assigns principal identities, and governs discover/read/execute/delegate. It does not plan, compact, recurse over context, or rewrite its own skill library. This repo is that missing runtime.
 
 ## Why the bottleneck moved to the harness
 
@@ -48,14 +48,14 @@ Evidence that **holding the model fixed and changing \(\mathcal{H}\)** moves out
 | Harness engineering | Closed-loop runtime (sandbox, checkpoint, verify, sub-agents) | Behavior still hand-specified |
 | Agent-native training and co-evolution | Model, harness, and traces together | Still early; capability floors apply |
 
-All four coexist. This repo starts in phase 3 with CUP as the permission kernel, and should leave hooks for phase-4 ideas (RLM training, Continual Harness refinement) without building a Pokémon-scale refiner on day one.
+All four coexist. This repo starts in phase 3 with Grantbound as the permission kernel, and should leave hooks for phase-4 ideas (RLM training, Continual Harness refinement) without building a Pokémon-scale refiner on day one.
 
 Two 2026 taxonomies are useful together:
 
 - Meng et al.: \(H = (E, T, C, S, L, V)\) (loop, tools, context, state, lifecycle, eval).
 - Li et al. *Agent Harness Engineering*: **ETCLOVG** (execution environment, tool interface, context, lifecycle, **observability**, verification, **governance**). Observability and governance are first-class, not buried in lifecycle.
 
-CUP is a strong G (governance) and T (tool interface). This harness must still own E, C, L, O, V, and a programmable C that can become RLM-shaped.
+Grantbound is a strong G (governance) and T (tool interface). This harness must still own E, C, L, O, V, and a programmable C that can become RLM-shaped.
 
 ## Late research that should shape v1
 
@@ -68,7 +68,7 @@ CUP is a strong G (governance) and T (tool interface). This harness must still o
 
 **Why this is a harness paper, not a model paper.** RLM is an inference-time scaffold around an unchanged \(\mathcal{M}\). It attacks context rot (Hong, Troynikov, Huber, Chroma, 2025) by never stuffing the haystack into L1. Compaction *forgets*. RLM *delegates*. Zhang et al. report median gains on GPT-5 vs compaction (~26%), vs CodeAct with sub-calls (~130%), vs Claude Code (~13%) on four long-context tasks, with comparable cost, and handling of 10M+ token inputs that do not fit the native window. They also post-train RLM-Qwen3-8B (+28% median vs base Qwen3-8B).
 
-**Prime Intellect flavor (important for a CUP-based harness):**
+**Prime Intellect flavor (important for a Grantbound-based harness):**
 
 - Extra input data is *only* available programmatically. REPL stdout shown to the root is capped (default 8192 chars), so the model is forced to filter in code or in sub-LLMs.
 - Tools that emit huge observations (search, `open` URL) are given to **sub-LLMs only**. The root never eats a 1.5M-token page.
@@ -87,13 +87,13 @@ CUP is a strong G (governance) and T (tool interface). This harness must still o
 | Anthropic code execution with MCP (2025-11-04) | Tools as files; filter in the sandbox | Intermediate results stay out of the model |
 | **RLM** | Prompt is a REPL variable; recursive self-calls | Root never holds the haystack |
 
-RLM is the Bitter Lesson version: do not hand-author folding policy; let the model write programs over context. Anthropic's code-execution-with-MCP post is the same *shape* for tools (filesystem of APIs, filter before the model). A CUP harness should treat **authorized views and large `read()` results the same way**: pointers and code, not blobs in the next prompt.
+RLM is the Bitter Lesson version: do not hand-author folding policy; let the model write programs over context. Anthropic's code-execution-with-MCP post is the same *shape* for tools (filesystem of APIs, filter before the model). A Grantbound harness should treat **authorized views and large `read()` results the same way**: pointers and code, not blobs in the next prompt.
 
 **Harness implications for this repo:**
 
-- v1 can stay ReAct, but the **context manager must not assume the prompt is the working set**. Large CUP reads, MCP payloads, and memory dumps go to files or a REPL variable.
-- Sub-calls need **attenuated CUP subjects**, not the parent's full grant (RLM sub-LLMs with tools is a privilege-escalation footgun if identity is shared).
-- Truncate REPL/tool stdout at the harness boundary. CUP redaction plus a char cap.
+- v1 can stay ReAct, but the **context manager must not assume the prompt is the working set**. Large Grantbound reads, MCP payloads, and memory dumps go to files or a REPL variable.
+- Sub-calls need **attenuated Grantbound subjects**, not the parent's full grant (RLM sub-LLMs with tools is a privilege-escalation footgun if identity is shared).
+- Truncate REPL/tool stdout at the harness boundary. Grantbound redaction plus a char cap.
 - Do not ship a full RLM on day one unless the first product is long-context aggregation. Do ship the **interface**: `context as object`, `execute_code`, `spawn_subagent(subject, grant)`.
 
 ### 2. Continual Harness: the harness as editable state
@@ -118,12 +118,12 @@ system prompt, sub-agents, skills, memory. Every \(F\) steps after warmup, a Ref
 
 Updates are **reset-free**: no episode restart (unlike GEPA-style prompt opt). Refinement quality compounds with episode length. Late-game failures are reachable. Gains scale with model capability: Pareto-dominant on Gemini 3 Pro, high-variance on Flash, **below the floor on Flash-Lite** (Continual Harness *hurt* the weakest model). Co-learning: open-source student + live-refining harness + PRM + teacher relabel, still reset-free.
 
-**Why this matters for a CUP harness.** CUP already versions policies, capabilities, and receipts. Continual Harness says the *behavioral* surface (\(p, \mathcal{G}, \mathcal{K}, \mathcal{M}\)) should also be versioned, receipted, and editable. That is dangerous if skills can jailbreak the next turn (LITMUS: skill injection and entity wrapping beat naive prompt attacks). So:
+**Why this matters for a Grantbound harness.** Grantbound already versions policies, capabilities, and receipts. Continual Harness says the *behavioral* surface (\(p, \mathcal{G}, \mathcal{K}, \mathcal{M}\)) should also be versioned, receipted, and editable. That is dangerous if skills can jailbreak the next turn (LITMUS: skill injection and entity wrapping beat naive prompt attacks). So:
 
-- Treat skill/prompt/memory writes as CUP `execute` with risk, confirmation, and receipts.
+- Treat skill/prompt/memory writes as Grantbound `execute` with risk, confirmation, and receipts.
 - Refiner identity is a distinct `Subject` (`agent:refiner`), not the worker.
 - CRUD on \(\mathcal{H}\) is auditable. You can roll back a poisoned skill.
-- Do not enable a live Refiner until the worker loop and CUP gates work. The *data model* for \(p, \mathcal{G}, \mathcal{K}, \mathcal{M}\) should exist in v1 as files plus resources.
+- Do not enable a live Refiner until the worker loop and Grantbound gates work. The *data model* for \(p, \mathcal{G}, \mathcal{K}, \mathcal{M}\) should exist in v1 as files plus resources.
 
 ### 3. Prime Agent: RLM plus Continual Harness
 
@@ -138,7 +138,7 @@ Updates are **reset-free**: no episode restart (unlike GEPA-style prompt opt). R
 
 Expressivity over workflow encoding: the model constructs programs, sub-agents, and feedback loops at inference time. Direct agent-to-agent messaging plus a human Agents View. Reported ARC-AGI-3 RHAE Best@1 30% to 95.5% under this membrane (treat as their eval, not ours).
 
-For CUP: L2 is execution sandbox + recursive invoke capability. L3 is memory/skill resources. Governance stays in CUP so L2/L3 cannot silently widen authority.
+For Grantbound: L2 is execution sandbox + recursive invoke capability. L3 is memory/skill resources. Governance stays in Grantbound so L2/L3 cannot silently widen authority.
 
 ### 4. Production harnesses, 2025-2026
 
@@ -166,17 +166,17 @@ For CUP: L2 is execution sandbox + recursive invoke capability. L3 is memory/ski
 
 **Skills:** Anthropic Agent Skills; SkillsBench (arXiv:2602.12670); SoK: Agentic Skills (arXiv:2602.20867); *Towards Secure Agent Skills* (arXiv:2604.02837). Progressive disclosure is the load pattern. Skills are a supply-chain and injection surface.
 
-**Security:** LITMUS (arXiv:2605.10779) behavioral jailbreaks in real OS; skill injection and entity wrapping beat direct prompts. AgentDojo-class observation-stream attacks. ceLLMate browser sandboxing. AEGIS-style control planes (capability manifest, taint, replay). CUP obligations and receipts are the local answer if we actually route every effect through them.
+**Security:** LITMUS (arXiv:2605.10779) behavioral jailbreaks in real OS; skill injection and entity wrapping beat direct prompts. AgentDojo-class observation-stream attacks. ceLLMate browser sandboxing. AEGIS-style control planes (capability manifest, taint, replay). Grantbound obligations and receipts are the local answer if we actually route every effect through them.
 
 **Eval:** HAL, AgencyBench, Terminal-Bench 2.x, VeRO (agents optimizing agents), NLAH (arXiv:2603.25723, harness logic as natural-language artifact), Meta-Harness (search over harness config).
 
 **Natural-Language Agent Harnesses** and **Continual Harness** agree on one operational point: harness logic should be an inspectable artifact (charter, skills, CRUD-able state), not only Python buried in a loop.
 
-## Mapping onto Capability UI
+## Mapping onto Grantbound
 
-CUP 0.2.0: resources, capabilities, deny-by-default policy, field redaction, authorized views, prepare/execute, confirmation hashes, delegation, receipts, MCP, CLI. Not: ReAct loop, provider calls, REPL, compaction, skill CRUD, sandbox, host auth.
+Grantbound 0.2.0: resources, capabilities, deny-by-default policy, field redaction, authorized views, prepare/execute, confirmation hashes, delegation, receipts, MCP, CLI. Not: ReAct loop, provider calls, REPL, compaction, skill CRUD, sandbox, host auth.
 
-| Slot | CUP | This harness | Late-research default |
+| Slot | Grantbound | This harness | Late-research default |
 | --- | --- | --- | --- |
 | Execution environment | No | Host sandbox | Managed Agents: cattle, not pets; RLM REPL isolated |
 | Tool interface | Capabilities, discover/inspect, MCP | Project a **small** authorized set | Code-mode MCP; tools to sub-agents for fat outputs |
@@ -185,13 +185,13 @@ CUP 0.2.0: resources, capabilities, deny-by-default policy, field redaction, aut
 | Lifecycle | Policy, confirmation, grants | Identity, budgets, stop hooks | Refiner as separate subject (later) |
 | Observability | Receipt query | Traces, token/cost, cache hits | HAL-style scaffold disclosure |
 | Verification | Not eval | Tests, contracts, independent grader | Anthropic generator/evaluator; no self-grade |
-| Governance | Strong | Do not fork policy into prompts | Continual Harness CRUD goes through CUP |
+| Governance | Strong | Do not fork policy into prompts | Continual Harness CRUD goes through Grantbound |
 
 Keel (`examples/agent-studio`) renders an authorized view. Copy the discipline (UI is not the lock). Do not copy the prompt-to-UI composer as the agent loop.
 
 ## Recommended stance for agent-harness
 
-1. **CUP is T and G.** Every tool is a capability. Every fat read is a resource. The worker is `type: 'agent'`. User identity is not impersonated on downstream calls.
+1. **Grantbound is T and G.** Every tool is a capability. Every fat read is a resource. The worker is `type: 'agent'`. User identity is not impersonated on downstream calls.
 2. **Context is an object.** v1: files plus char-capped observations plus `project()`. v1.5: RLM-style REPL for large payloads. Never treat the chat transcript as the source of truth.
 3. **Harness state is data.** Persist \(p, \mathcal{G}, \mathcal{K}, \mathcal{M}\) (prompt, sub-agent specs, skills, memory) as versioned artifacts with receipts. Live Refiner is a later milestone; the schema is not.
 4. **Boring loop first.** ReAct, turn budget, malformed retry, stop-hook that re-reads disk. Independent checks. JSON feature/task list over Markdown checklists.
@@ -203,9 +203,9 @@ Keel (`examples/agent-studio`) renders an authorized view. Copy the discipline (
 
 These close the research questions using the full corpus, not two papers in isolation:
 
-- **Product:** coding agent CLI (`harness`), same job as Claude Code, Codex, Pi, and Prime Agent. CUP is the tool and policy kernel; this repo owns the loop.
-- **CUP install:** `file:../Capability-UI` in this workspace (same as CUP examples). Later consumers use GitHub Packages `@capability-ui/core@0.2.0`. No submodule, no vendored CUP source.
-- **Continual Harness:** persist \(\mathcal{H}\) on disk and let the worker edit it through CUP. No automatic Refiner in v1. Continual Harness helps strong models and hurts weak ones; LITMUS makes unreceipted skill writes an injection surface. Prime Agent's Refiner is v2 (`--refine`, subject `agent:refiner`).
+- **Product:** coding agent CLI (`harness`), same job as Claude Code, Codex, Pi, and Prime Agent. Grantbound is the tool and policy kernel; this repo owns the loop.
+- **Grantbound install:** `file:../Capability-UI` in this workspace (same as Grantbound examples). Later consumers use GitHub Packages `@grantbound/core@0.2.0`. No submodule, no vendored Grantbound source.
+- **Continual Harness:** persist \(\mathcal{H}\) on disk and let the worker edit it through Grantbound. No automatic Refiner in v1. Continual Harness helps strong models and hurts weak ones; LITMUS makes unreceipted skill writes an injection surface. Prime Agent's Refiner is v2 (`--refine`, subject `agent:refiner`).
 - **Context vs RLM:** v1 uses files, observation caps, and observation masking (Complexity Trap, context rot, OpenAI AGENTS.md map, Anthropic progressive disclosure). `src/repl.ts` is a reserved RLM interface, not a live REPL. Prompt-only RLM; no RLM training in this repo.
 - **Provider:** OpenAI-compatible `/chat/completions` (`OPENAI_API_KEY`, optional `OPENAI_BASE_URL` / `OPENAI_MODEL`).
 
@@ -260,6 +260,6 @@ These close the research questions using the full corpus, not two papers in isol
 - Packer et al., MemGPT. https://arxiv.org/abs/2310.08560
 - Yang et al., SWE-agent. https://arxiv.org/abs/2405.15793
 
-### In-tree CUP
+### In-tree Grantbound
 
 - Capability-UI `README.md`, `docs/docs/foundations/mental-model.md`, `docs/docs/foundations/agent-neutrality.md`, `docs/docs/runtimes/agent-resources.md`, `src/runtime.ts`

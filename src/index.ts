@@ -1,1 +1,1 @@
-export * from '@capability-ui/harness-engine';
+export * from '@grantbound/harness-engine';

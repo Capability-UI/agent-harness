@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { openCupStore } from '../src/cup-store.js';
+import { openGrantboundStore } from '../src/grantbound-store.js';
 import { createHarnessCup } from '../src/host.js';
 import { ensureHarnessLayout, loadHarnessState } from '../src/harness-state.js';
 import { runAgentLoop } from '../src/loop.js';
@@ -15,13 +15,13 @@ import { createSubagent } from '../src/subagent.js';
 import { codingCapabilities } from '../src/tools.js';
 import { Workspace } from '../src/workspace.js';
 
-test('loop reads a file through CUP then stops', async () => {
+test('loop reads a file through Grantbound then stops', async () => {
   const root = join(tmpdir(), `harness-${randomUUID()}`);
   await mkdir(root, { recursive: true });
   const workspace = new Workspace(root);
   await ensureHarnessLayout(workspace);
   await workspace.writeText('hello.txt', 'world');
-  const { cup, coder } = createHarnessCup(workspace);
+  const { grantbound, coder } = createHarnessCup(workspace);
   const state = await loadHarnessState(workspace);
   const session = new SessionLog(workspace, 't1');
   let calls = 0;
@@ -38,7 +38,7 @@ test('loop reads a file through CUP then stops', async () => {
     },
   };
   const result = await runAgentLoop({
-    cup, coder, workspace, state, model, goal: 'read hello.txt', maxTurns: 5, session,
+    grantbound, coder, workspace, state, model, goal: 'read hello.txt', maxTurns: 5, session,
   });
   assert.equal(result.stopReason, 'model_halt');
   assert.match(result.text, /world/);
@@ -52,7 +52,7 @@ test('malformed tool json is returned to the model instead of crashing', async (
   await mkdir(root, { recursive: true });
   const workspace = new Workspace(root);
   await ensureHarnessLayout(workspace);
-  const { cup, coder } = createHarnessCup(workspace);
+  const { grantbound, coder } = createHarnessCup(workspace);
   const state = await loadHarnessState(workspace);
   const session = new SessionLog(workspace, 't2');
   let calls = 0;
@@ -66,7 +66,7 @@ test('malformed tool json is returned to the model instead of crashing', async (
     },
   };
   const result = await runAgentLoop({
-    cup, coder, workspace, state, model, goal: 'read', maxTurns: 5, session,
+    grantbound, coder, workspace, state, model, goal: 'read', maxTurns: 5, session,
   });
   assert.equal(result.text, 'recovered');
   assert.ok(session.events.some(event => event.kind === 'denied'));
@@ -82,9 +82,9 @@ test('scoped subagent write is denied with a receipt and does not create the fil
     promptText: 'readonly',
     allow: ['workspace.read', 'workspace.glob'],
   });
-  const store = openCupStore(workspace);
+  const store = openGrantboundStore(workspace);
   try {
-    const { cup } = createHarnessCup(workspace, store.receiptSink, store);
+    const { grantbound } = createHarnessCup(workspace, store.receiptSink, store);
     let calls = 0;
     const model: LanguageModel = {
       async complete(_messages, tools) {
@@ -108,18 +108,18 @@ test('scoped subagent write is denied with a receipt and does not create the fil
       workspace,
       name: 'notes-readonly',
       goal: 'write SHOULD_NOT_EXIST.txt',
-      cup,
+      grantbound,
       model,
       store,
       maxTurns: 4,
     });
-    assert.equal(cup.listDelegations('agent:sub:notes-readonly').length, 0);
+    assert.equal(grantbound.listDelegations('agent:sub:notes-readonly').length, 0);
     assert.equal(result.stopReason, 'model_halt');
     await assert.rejects(() => workspace.readText('SHOULD_NOT_EXIST.txt'));
     const denied = store.receiptSink.all().filter(receipt =>
       receipt.capability === 'workspace.write' && receipt.status === 'denied',
     );
-    assert.ok(denied.length >= 1, 'expected a CUP deny receipt for workspace.write');
+    assert.ok(denied.length >= 1, 'expected a Grantbound deny receipt for workspace.write');
   } finally {
     store.close();
   }
@@ -135,7 +135,7 @@ test('harness.subagent.run launches a child in-process without workspace.bash', 
     promptText: 'You audit notes.',
     allow: ['workspace.read', 'workspace.glob'],
   });
-  const { cup, coder, runtime } = createHarnessCup(workspace);
+  const { grantbound, coder, runtime } = createHarnessCup(workspace);
   let parentTurns = 0;
   const model: LanguageModel = {
     async complete(_messages, tools) {
@@ -160,7 +160,7 @@ test('harness.subagent.run launches a child in-process without workspace.bash', 
   const state = await loadHarnessState(workspace);
   const session = new SessionLog(workspace, 'parent-1');
   const result = await runAgentLoop({
-    cup, coder, workspace, state, model, goal: 'launch child', maxTurns: 5, session,
+    grantbound, coder, workspace, state, model, goal: 'launch child', maxTurns: 5, session,
   });
   assert.match(result.text, /parent done/);
   const nested = session.events.find(event => event.kind === 'tool' && event.name === 'harness.subagent.run');

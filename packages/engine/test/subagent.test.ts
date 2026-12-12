@@ -4,8 +4,8 @@ import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { subject } from '@capability-ui/core';
-import { openCupStore } from '../src/cup-store.js';
+import { subject } from '@grantbound/core';
+import { openGrantboundStore } from '../src/grantbound-store.js';
 import { allowCapabilitiesFor, createHarnessCup } from '../src/host.js';
 import {
   createSubagent,
@@ -74,13 +74,13 @@ test('createSubagent honours an explicit allow-list and rejects bad names', asyn
   );
 });
 
-test('CUP scoping: a subagent gets only its allowed capabilities', async () => {
+test('Grantbound scoping: a subagent gets only its allowed capabilities', async () => {
   const workspace = await tmpWorkspace();
-  const { cup } = createHarnessCup(workspace);
+  const { grantbound } = createHarnessCup(workspace);
   const reviewer = subagentSubject('reviewer', workspace.root);
-  allowCapabilitiesFor(cup, reviewer.id, ['workspace.read']);
+  allowCapabilitiesFor(grantbound, reviewer.id, ['workspace.read']);
 
-  const view = await cup.project({
+  const view = await grantbound.project({
     subject: reviewer,
     goal: 'x',
     context: { purpose: 'coding' },
@@ -90,7 +90,7 @@ test('CUP scoping: a subagent gets only its allowed capabilities', async () => {
   assert.ok(!ids.includes('workspace.bash'));
 
   // An ungranted capability is denied for this subject.
-  const denied = await cup.execute({
+  const denied = await grantbound.execute({
     subject: reviewer,
     capability: 'workspace.bash',
     input: { command: 'echo hi' },
@@ -98,7 +98,7 @@ test('CUP scoping: a subagent gets only its allowed capabilities', async () => {
     context: { purpose: 'coding', channel: 'cli' },
   });
   assert.equal(denied.status, 'denied');
-  const writeAttempt = await cup.execute({
+  const writeAttempt = await grantbound.execute({
     subject: reviewer,
     capability: 'workspace.write',
     input: { path: 'SHOULD_NOT_EXIST.txt', content: 'nope' },
@@ -110,7 +110,7 @@ test('CUP scoping: a subagent gets only its allowed capabilities', async () => {
 
   // The granted capability still works.
   await workspace.writeText('README.md', 'hello\n');
-  const allowed = await cup.execute({
+  const allowed = await grantbound.execute({
     subject: reviewer,
     capability: 'workspace.read',
     input: { path: 'README.md' },
@@ -122,7 +122,7 @@ test('CUP scoping: a subagent gets only its allowed capabilities', async () => {
 
 test('memory isolation: coder can read a subagent, another subagent cannot', async () => {
   const workspace = await tmpWorkspace();
-  const store = openCupStore(workspace);
+  const store = openGrantboundStore(workspace);
   try {
     const reviewer = 'agent:sub:reviewer';
     const other = 'agent:sub:other';
@@ -133,7 +133,7 @@ test('memory isolation: coder can read a subagent, another subagent cannot', asy
     // The subagent may read its own progress.
     assert.match(await store.readProgress(reviewer, reviewer), /looked at the diff/);
     // A different subagent may not read it.
-    await assert.rejects(() => store.readProgress(other, reviewer), /CUP_NOT_AUTHORIZED/);
+    await assert.rejects(() => store.readProgress(other, reviewer), /GB_NOT_AUTHORIZED/);
   } finally {
     store.close();
   }

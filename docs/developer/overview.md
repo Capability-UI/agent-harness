@@ -1,10 +1,10 @@
 # Developer docs
 
-This repository is a **coding agent CLI** (`harness`). Capability UI is the kernel for tools, identity, policy, and receipts. This repo owns the loop, context assembly, session log, and workspace jail.
+This repository is a **coding agent CLI** (`harness`). Grantbound is the kernel for tools, identity, policy, and receipts. This repo owns the loop, context assembly, session log, and workspace jail.
 
 ## Run
 
-The harness builds standalone (CUP is vendored as a prebuilt package; no sibling needed):
+The harness builds standalone (Grantbound is vendored as a prebuilt package; no sibling needed):
 
 ```bash
 cd agent-harness && npm install && npm run build
@@ -24,21 +24,21 @@ npx harness run "run the tests" --workspace . \
 
 Env vars `OPENAI_API_KEY`, `OPENAI_BASE_URL`, and `OPENAI_MODEL` work the same way. CLI flags override env.
 
-`package.json` depends on `@capability-ui/core` as a **pinned git dependency** from the public repo (`git+https://github.com/Capability-UI/Capability-UI.git#<commit>`), so the harness builds standalone with no sibling `../Capability-UI` checkout. npm clones the pinned commit and runs CUP's `prepare` script to build it on install. Bump the SHA to update. (GitHub Packages `@capability-ui/core@0.2.0` remains an option but requires a `read:packages` token even for public packages.)
+`package.json` depends on `@grantbound/core` as a **pinned git dependency** from the public repo (`git+https://github.com/Capability-UI/Capability-UI.git#<commit>`), so the harness builds standalone with no sibling `../Capability-UI` checkout. npm clones the pinned commit and runs Grantbound's `prepare` script to build it on install. Bump the SHA to update. (GitHub Packages `@grantbound/core@0.2.0` remains an option but requires a `read:packages` token even for public packages.)
 
 ## Layout
 
 | Path | Role |
 | --- | --- |
-| `src/host.ts` | deny-by-default CUP, `agent:coder` |
+| `src/host.ts` | deny-by-default Grantbound, `agent:coder` |
 | `src/tools.ts` | ACI capabilities |
 | `src/subagent-tool.ts` | `harness.subagent.run` |
-| `src/loop.ts` | ReAct through `cup.execute` |
+| `src/loop.ts` | ReAct through `grantbound.execute` |
 | `src/context.ts` | AGENTS.md map, skill index, observation masking |
-| `src/session.ts` | session events in `cup.db` (file jsonl fallback) |
+| `src/session.ts` | session events in `grantbound.db` (file jsonl fallback) |
 | `src/repl.ts` | reserved RLM interface |
 
-Harness state lives under `.harness/` (`prompt.md`, `feature_list.json`, `skills/`, `agents/`, **`cup.db`**). `progress.md` and `memory.json` are leftover scaffolds; durable memory is SQLite. There is no automatic Continual Harness Refiner in v1.
+Harness state lives under `.harness/` (`prompt.md`, `feature_list.json`, `skills/`, `agents/`, **`grantbound.db`**). `progress.md` and `memory.json` are leftover scaffolds; durable memory is SQLite. There is no automatic Continual Harness Refiner in v1.
 
 ## Tests
 

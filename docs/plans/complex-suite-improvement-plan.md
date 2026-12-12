@@ -6,9 +6,9 @@
 **Live model:** OpenRouter `openai/gpt-5.6-luna`  
 **Evidence:** [box eval notes](../eval/box-complex-suite-2026-09-18.md) (install, live smoke, complex suite A-D, harden pass 2 E-I)
 
-This is a prioritized fix/improve plan for maintainers. It records what broke or hurt during real CUP-governed agent runs on a shared box.
+This is a prioritized fix/improve plan for maintainers. It records what broke or hurt during real Grantbound-governed agent runs on a shared box.
 
-Related design: [CUP as the operating model](2026-09-15-001-plan-cup-agent-operating-model.md) (in-loop spawn).
+Related design: [Grantbound as the operating model](2026-09-15-001-plan-grantbound-agent-operating-model.md) (in-loop spawn).
 
 ## Shipped on this branch
 
@@ -18,7 +18,7 @@ Related design: [CUP as the operating model](2026-09-15-001-plan-cup-agent-opera
 | P0.2 Eval crash/missing key exit | **Shipped.** `researchEvalOutcome` + stderr line before JSON. |
 | P0.1 / P2.1 Nested subagent | **Shipped.** `harness.subagent.run` in-process; bash timeout is structured (`BASH_TIMEOUT`, exit 124). Nested CLI via bash remains bounded by 30s. |
 | P1.3 SQLite ExperimentalWarning | **Shipped.** CLI entry mutes the sqlite experimental warning. |
-| P1.1 `cup.db` on init | **Shipped.** `harness init` opens the store so `cup.db` exists. |
+| P1.1 `grantbound.db` on init | **Shipped.** `harness init` opens the store so `grantbound.db` exists. |
 | P1.5 Deny receipts | **Shipped.** Subagent loops surface unauthorized tools; execute is still denied and receipted. |
 | P1.6 Glob semantics | **Shipped.** Tool description + unit tests: `*.md` root only, `**/*.md` recursive. |
 | P1.7 Timeout taxonomy | **Shipped** for inner bash (`timedOut` / `reason=BASH_TIMEOUT` / exit 124). Outer `timeout(1)` SIGTERM (-15) is a suite wrapper, not the harness. |
@@ -58,9 +58,9 @@ The main production-risk finding was **nested harness invocation via `workspace.
 
 ## P1: Fix (operator UX / docs truth)
 
-### P1.1 `cup.db` lazy vs README
+### P1.1 `grantbound.db` lazy vs README
 
-- **Shipped.** `init` creates `cup.db` via `openCupStore`. `tools` still uses in-memory CUP.
+- **Shipped.** `init` creates `grantbound.db` via `openGrantboundStore`. `tools` still uses in-memory Grantbound.
 
 ### P1.2 Legacy file scaffolds vs SQLite source of truth
 
@@ -70,13 +70,13 @@ The main production-risk finding was **nested harness invocation via `workspace.
 
 - **Shipped.** `src/sqlite-warning.ts` imported first from the CLI.
 
-### P1.4 Lockfile SSH `git+ssh` for `@capability-ui/core`
+### P1.4 Lockfile SSH `git+ssh` for `@grantbound/core`
 
 - **Deferred.** Do not churn the lockfile unless npm can persist `git+https` resolved URLs.
 
 ### P1.5 Silent tool omission / no deny receipts (harden pass 2)
 
-- **Shipped (harness wrapper).** CUP `project` still lists only execute-allowed tools. Subagent runs add unauthorized specs so a write/bash attempt is `denied` and receipted; handlers do not run.
+- **Shipped (harness wrapper).** Grantbound `project` still lists only execute-allowed tools. Subagent runs add unauthorized specs so a write/bash attempt is `denied` and receipted; handlers do not run.
 
 ### P1.6 `workspace.glob` semantics (harden pass 2)
 
@@ -108,7 +108,7 @@ The main production-risk finding was **nested harness invocation via `workspace.
 
 1. **Scoped deny:** shipped (deny receipt + no file).
 2. **Jail:** already covered by workspace tests.
-3. **Memory round-trip:** already covered by cup-store tests.
+3. **Memory round-trip:** already covered by grantbound-store tests.
 4. **Nested spawn:** shipped (`harness.subagent.run` loop test).
 5. **CLI unknown command:** shipped.
 6. **Eval exit code:** shipped (`test/eval-score.test.ts`).
@@ -132,7 +132,7 @@ Receipt mix (suite): heavy `workspace.read` / `bash` / `glob`; also write, grep,
 
 | Task | Result | Notes |
 | --- | --- | --- |
-| E deny-by-default / scoped subagent | PASS | `SHOULD_NOT_EXIST.txt` absent; write/bash omitted from CUP project; **no** deny receipts for those ids in the live run (fixed in this branch via extra tool specs) |
+| E deny-by-default / scoped subagent | PASS | `SHOULD_NOT_EXIST.txt` absent; write/bash omitted from Grantbound project; **no** deny receipts for those ids in the live run (fixed in this branch via extra tool specs) |
 | F memory continuity (two runs) | PASS | `PATCH_TOKEN=alpha-77` survived into `docs/memory-continuity.md` |
 | G multi-file edit + features + tests | PASS | `GET /notes/:id`; independent `node apps/notes-api/test.js` green |
 | H nested `subagent run` via bash | PASS | Short nested ~10.4s exit 0; direct control ~5.4s exit 0 |
@@ -142,7 +142,7 @@ H vs D is the P0.1 refinement: **short nested works; long nested dies on timeout
 
 ## Out of scope
 
-- Changing CUP core protocol semantics (unless harness-only wrappers).
+- Changing Grantbound core protocol semantics (unless harness-only wrappers).
 - Replacing the OpenAI-compatible provider interface.
 - Shipping the social network / notes-api product (eval fixture only).
 - P1.4 lockfile HTTPS rewrite, npm publish story, `init --with-skills`.

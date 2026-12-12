@@ -2,7 +2,7 @@ import {
   defineCapability,
   type Capability,
   type ExecutionContext,
-} from '@capability-ui/core';
+} from '@grantbound/core';
 import { DEFAULT_MAX_TURNS } from './constants.js';
 import { createModel } from './provider.js';
 import type { HarnessRuntime } from './runtime.js';
@@ -30,7 +30,7 @@ export function subagentRunCapability(workspace: Workspace, runtime: HarnessRunt
     confirmation: 'none',
     idempotency: 'none',
     description:
-      'Run a saved named subagent in-process with attenuated CUP delegation grants (revoked on completion). Returns child text, stop reason, session id, and delegation ids.',
+      'Run a saved named subagent in-process with attenuated Grantbound delegation grants (revoked on completion). Returns child text, stop reason, session id, and delegation ids.',
     risk: 'high',
     sideEffects: ['process_spawn'],
     reversibility: 'irreversible',
@@ -50,8 +50,8 @@ export function subagentRunCapability(workspace: Workspace, runtime: HarnessRunt
       const goal = str(rec, 'goal');
       if (!name.trim()) throw new Error('SUBAGENT_NAME_REQUIRED');
       if (!goal.trim()) throw new Error('SUBAGENT_GOAL_REQUIRED');
-      const cup = runtime.cup;
-      if (!cup) throw new Error('SUBAGENT_RUN_NO_CUP');
+      const grantbound = runtime.grantbound;
+      if (!grantbound) throw new Error('SUBAGENT_RUN_NO_CUP');
       const model = runtime.model ?? createModel({});
       if (!model) throw new Error('SUBAGENT_RUN_NO_MODEL');
       const maxTurnsRaw = rec.maxTurns;
@@ -60,7 +60,7 @@ export function subagentRunCapability(workspace: Workspace, runtime: HarnessRunt
         workspace,
         name,
         goal,
-        cup,
+        grantbound,
         model,
         store: runtime.store,
         maxTurns,

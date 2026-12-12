@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import type { CapabilityUI, DelegationGrant, Subject } from '@capability-ui/core';
+import type { Grantbound, DelegationGrant, Subject } from '@grantbound/core';
 import { DEFAULT_MAX_TURNS } from './constants.js';
-import type { CupStore } from './cup-store.js';
+import type { GrantboundStore } from './grantbound-store.js';
 import { installSubagentResourcePolicies } from './grants.js';
 import { ensureHarnessLayout, loadHarnessState } from './harness-state.js';
 import { coderSubject } from './host.js';
@@ -23,9 +23,9 @@ export async function runNamedSubagent(options: {
   workspace: Workspace;
   name: string;
   goal: string;
-  cup: CapabilityUI;
+  grantbound: Grantbound;
   model: LanguageModel;
-  store?: CupStore;
+  store?: GrantboundStore;
   parentSubject?: Subject;
   maxTurns?: number;
   ttlMs?: number;
@@ -39,18 +39,18 @@ export async function runNamedSubagent(options: {
   const parent = options.parentSubject ?? coderSubject(options.workspace.root);
   const ttlMs = options.ttlMs ?? 15 * 60_000;
 
-  // Isolate subagent's own memory/session resources via CUP policies (read own only)
-  installSubagentResourcePolicies(options.cup, sub.id);
+  // Isolate subagent's own memory/session resources via Grantbound policies (read own only)
+  installSubagentResourcePolicies(options.grantbound, sub.id);
   if (options.store) {
-    registerMemoryResource(options.cup, options.store, sub.id);
+    registerMemoryResource(options.grantbound, options.store, sub.id);
   }
 
   // Delegate attenuated, time-boxed, non-redelegable capability grants from parent -> subagent
   const grants: DelegationGrant[] = [];
   try {
     for (const capId of spec.allow) {
-      if (!options.cup.getResource(capId)) continue;
-      const grant = await options.cup.delegate({
+      if (!options.grantbound.getResource(capId)) continue;
+      const grant = await options.grantbound.delegate({
         from: parent,
         to: sub,
         capability: capId,
@@ -67,7 +67,7 @@ export async function runNamedSubagent(options: {
     const session = new SessionLog(options.workspace, randomUUID(), options.store, sub.id);
     const maxTurns = Math.max(1, Math.min(options.maxTurns ?? DEFAULT_MAX_TURNS, DEFAULT_MAX_TURNS));
     const result = await runAgentLoop({
-      cup: options.cup,
+      grantbound: options.grantbound,
       coder: sub,
       workspace: options.workspace,
       state,
@@ -89,7 +89,7 @@ export async function runNamedSubagent(options: {
   } finally {
     // Always revoke temporary delegation grants when subagent finishes
     for (const grant of grants) {
-      options.cup.revokeGrant(grant.id);
+      options.grantbound.revokeGrant(grant.id);
     }
   }
 }

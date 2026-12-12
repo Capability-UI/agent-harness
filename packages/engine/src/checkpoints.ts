@@ -1,5 +1,5 @@
 import { unlink } from 'node:fs/promises';
-import type { CupStore } from './cup-store.js';
+import type { GrantboundStore } from './grantbound-store.js';
 import type { Workspace } from './workspace.js';
 
 export interface FileCheckpoint {
@@ -13,13 +13,13 @@ export interface FileCheckpoint {
 
 /**
  * Tracks pre-mutation file snapshots so workspace.write / workspace.edit
- * receipts can be reversed via `cup.reverse(receiptId)`.
+ * receipts can be reversed via `grantbound.reverse(receiptId)`.
  */
 export class CheckpointManager {
   private readonly byKey = new Map<string, FileCheckpoint>();
   private readonly byReceipt = new Map<string, string>();
 
-  constructor(private readonly store?: CupStore) {}
+  constructor(private readonly store?: GrantboundStore) {}
 
   async captureBeforeWrite(workspace: Workspace, requestId: string, relPath: string): Promise<FileCheckpoint> {
     let existed = true;

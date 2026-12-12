@@ -3,10 +3,10 @@ import {
   previewChanges,
   requireConfirmation,
   requireHumanReview,
-  type CapabilityUI,
+  type Grantbound,
   type DeclarativeCondition,
   type Operation,
-} from '@capability-ui/core';
+} from '@grantbound/core';
 
 export type ApprovalMode = 'autonomous' | 'ask' | 'allowlist' | 'turbo';
 
@@ -22,7 +22,7 @@ const GUARDED_CAPABILITIES = [
  * capability ids. Deny-by-default ensures the subject gets nothing beyond
  * the ids passed here. */
 export function allowCapabilitiesFor(
-  cup: CapabilityUI,
+  grantbound: Grantbound,
   subjectId: string,
   capabilityIds: string[],
   options: { allowDelegate?: boolean; priority?: number } = {},
@@ -32,7 +32,7 @@ export function allowCapabilitiesFor(
     ? ['discover', 'inspect', 'execute', 'delegate']
     : ['discover', 'inspect', 'execute'];
   for (const capabilityId of capabilityIds) {
-    cup.policy.replace({
+    grantbound.policy.replace({
       id: `${subjectId}-cap-${capabilityId}`,
       effect: 'allow',
       principal: { id: subjectId },
@@ -43,12 +43,12 @@ export function allowCapabilitiesFor(
   }
 }
 
-/** Install default CUP resource policies for the main coder and human owner. */
-export function installDefaultResourcePolicies(cup: CapabilityUI, coderId: string, humanId = 'user:local'): void {
+/** Install default Grantbound resource policies for the main coder and human owner. */
+export function installDefaultResourcePolicies(grantbound: Grantbound, coderId: string, humanId = 'user:local'): void {
   // Main coder: discover/inspect/read/delegate on workspace artifacts, skills, subagents, views, and all memory/sessions
   const coderPatterns = ['artifact:file:**', 'memory:*', 'session:*', 'skill:*', 'subagent:*', 'view:*'];
   for (const pattern of coderPatterns) {
-    cup.policy.replace({
+    grantbound.policy.replace({
       id: `${coderId}-res-${pattern}`,
       effect: 'allow',
       principal: { id: coderId },
@@ -59,7 +59,7 @@ export function installDefaultResourcePolicies(cup: CapabilityUI, coderId: strin
   }
 
   // Human owner: full discover/inspect/read/execute/delegate on everything
-  cup.policy.replace({
+  grantbound.policy.replace({
     id: `${humanId}-owner-all`,
     effect: 'allow',
     principal: { id: humanId },
@@ -71,7 +71,7 @@ export function installDefaultResourcePolicies(cup: CapabilityUI, coderId: strin
   // Information-flow taint guardrail: if session context is tainted by untrusted external data,
   // require explicit human_review before running shell or external MCP tools (priority 50 > normal 10).
   for (const capId of ['workspace.bash', 'workspace.exec']) {
-    cup.policy.replace({
+    grantbound.policy.replace({
       id: `taint-guard-${capId}`,
       effect: 'allow',
       principal: { id: coderId },
@@ -85,8 +85,8 @@ export function installDefaultResourcePolicies(cup: CapabilityUI, coderId: strin
 }
 
 /** Install least-privilege resource policies for a subagent: may read ONLY its own memory & sessions. */
-export function installSubagentResourcePolicies(cup: CapabilityUI, subagentId: string): void {
-  cup.policy.replace({
+export function installSubagentResourcePolicies(grantbound: Grantbound, subagentId: string): void {
+  grantbound.policy.replace({
     id: `${subagentId}-own-memory`,
     effect: 'allow',
     principal: { id: subagentId },
@@ -94,7 +94,7 @@ export function installSubagentResourcePolicies(cup: CapabilityUI, subagentId: s
     resource: { id: `memory:${subagentId}` },
     priority: 10,
   });
-  cup.policy.replace({
+  grantbound.policy.replace({
     id: `${subagentId}-own-sessions`,
     effect: 'allow',
     principal: { id: subagentId },
@@ -104,17 +104,17 @@ export function installSubagentResourcePolicies(cup: CapabilityUI, subagentId: s
   });
 }
 
-/** Express approval mode purely as CUP policies + obligations (no ad-hoc bypasses). */
-export function applyApprovalMode(cup: CapabilityUI, mode: ApprovalMode, subjectId = 'agent:coder'): void {
+/** Express approval mode purely as Grantbound policies + obligations (no ad-hoc bypasses). */
+export function applyApprovalMode(grantbound: Grantbound, mode: ApprovalMode, subjectId = 'agent:coder'): void {
   // Clear prior mode policies
   for (const capId of GUARDED_CAPABILITIES) {
-    cup.policy.remove(`mode-${subjectId}-${capId}`);
+    grantbound.policy.remove(`mode-${subjectId}-${capId}`);
   }
-  cup.policy.remove(`mode-turbo-${subjectId}`);
+  grantbound.policy.remove(`mode-turbo-${subjectId}`);
 
   if (mode === 'ask' || mode === 'allowlist') {
     for (const capId of GUARDED_CAPABILITIES) {
-      cup.policy.replace({
+      grantbound.policy.replace({
         id: `mode-${subjectId}-${capId}`,
         effect: 'allow',
         principal: { id: subjectId },
@@ -128,7 +128,7 @@ export function applyApprovalMode(cup: CapabilityUI, mode: ApprovalMode, subject
     }
   } else if (mode === 'turbo') {
     // High-priority turbo allow without confirmation obligations (still below taint guard priority 50!)
-    cup.policy.replace({
+    grantbound.policy.replace({
       id: `mode-turbo-${subjectId}`,
       effect: 'allow',
       principal: { id: subjectId },
@@ -141,9 +141,9 @@ export function applyApprovalMode(cup: CapabilityUI, mode: ApprovalMode, subject
   // 'autonomous' relies on the base priority-10 allow policies with no confirmation obligations
 }
 
-/** Add a declarative CUP allowlist rule (e.g. always allow `workspace.write` or `workspace.bash` with prefix `npm test`). */
+/** Add a declarative Grantbound allowlist rule (e.g. always allow `workspace.write` or `workspace.bash` with prefix `npm test`). */
 export function addAllowlistRule(
-  cup: CapabilityUI,
+  grantbound: Grantbound,
   options: {
     id: string;
     subjectId?: string;
@@ -152,7 +152,7 @@ export function addAllowlistRule(
     priority?: number;
   },
 ): void {
-  cup.policy.replace({
+  grantbound.policy.replace({
     id: options.id,
     effect: 'allow',
     principal: { id: options.subjectId ?? 'agent:coder' },

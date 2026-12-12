@@ -1,15 +1,15 @@
 # agent-harness
 
 A coding-agent CLI in the same family as Claude Code, Codex, Pi, and Prime Agent.
-The [Capability UI Protocol (CUP)](../Capability-UI) is the kernel for tool
+The [Grantbound](../Capability-UI) is the kernel for tool
 definitions, authorization, and receipts; **this** repo owns the agent loop,
 context assembly, session log, and the workspace jail.
 
 - **Model-agnostic**: any OpenAI-compatible chat-completions endpoint (OpenAI, OpenRouter, local servers).
-- **Capability-governed tools**: every tool call goes through CUP's deny-by-default policy and produces a receipt.
+- **Capability-governed tools**: every tool call goes through Grantbound's deny-by-default policy and produces a receipt.
 - **Jailed workspace**: all file and shell operations are confined to a single workspace root.
-- **SQLite-backed state**: agent memory, sessions, and CUP receipts persist in a per-workspace SQLite database at `.harness/cup.db`, with an ownership-based access model.
-- **Reusable subagents**: define a named subagent with its own saved system prompt, subject identity, subagent-specific memory, and a CUP-scoped capability set, then launch it as a session (`harness subagent run`).
+- **SQLite-backed state**: agent memory, sessions, and Grantbound receipts persist in a per-workspace SQLite database at `.harness/grantbound.db`, with an ownership-based access model.
+- **Reusable subagents**: define a named subagent with its own saved system prompt, subject identity, subagent-specific memory, and a Grantbound-scoped capability set, then launch it as a session (`harness subagent run`).
 - **Built-in autoresearch**: a Karpathy-style git-ratchet loop plus real benchmarks (HumanEval, HumanEval+, MultiPL-E TS) for improving the harness itself.
 
 ---
@@ -19,10 +19,10 @@ context assembly, session log, and the workspace jail.
 - Node.js **>= 20** (developed on Node 22).
 - For `harness run`: an API key for an OpenAI-compatible endpoint.
 
-No sibling checkout is required. The CUP kernel (`@capability-ui/core`) is consumed
+No sibling checkout is required. The Grantbound kernel (`@grantbound/core`) is consumed
 directly from the public [`Capability-UI`](https://github.com/Capability-UI/Capability-UI)
 repository as a **pinned git dependency** (`git+https://github.com/Capability-UI/Capability-UI.git#<commit>`).
-On install, npm clones that commit and runs CUP's `prepare` script to build it, so
+On install, npm clones that commit and runs Grantbound's `prepare` script to build it, so
 `npm install` resolves the package with no sibling and no registry auth.
 
 ## Install & build
@@ -31,7 +31,7 @@ The harness builds standalone — no `../Capability-UI` needed:
 
 ```bash
 cd agent-harness
-npm install        # clones + builds the pinned @capability-ui/core commit
+npm install        # clones + builds the pinned @grantbound/core commit
 npm run build
 ```
 
@@ -39,9 +39,9 @@ The CLI binary is `dist/src/bin.js` (exposed as `harness`). Re-run `npm run buil
 after a clean install or any source change. For a no-build dev loop use
 `npm run harness -- <args>` (runs `src/cli.ts` through `tsx`).
 
-### Updating the pinned CUP version
+### Updating the pinned Grantbound version
 
-Bump the commit SHA in the `@capability-ui/core` dependency in `package.json`, then
+Bump the commit SHA in the `@grantbound/core` dependency in `package.json`, then
 `rm -rf node_modules package-lock.json && npm install` to re-pin.
 
 > **Note:** npm records the lockfile `resolved` URL for GitHub git dependencies in
@@ -54,7 +54,7 @@ Bump the commit SHA in the `@capability-ui/core` dependency in `package.json`, t
 # scaffold .harness/ state in a target workspace
 npx harness init --workspace .
 
-# list the CUP-authorized tools available to the coder agent
+# list the Grantbound-authorized tools available to the coder agent
 npx harness tools --workspace .
 
 # run the agent against a goal (requires an API key)
@@ -82,7 +82,7 @@ npx harness run "make the tests pass" --workspace .
 ```
 
 The provider layer (`src/provider.ts`) also handles real-world endpoint quirks:
-it sanitizes CUP tool ids (which contain dots) into the OpenAI function-name
+it sanitizes Grantbound tool ids (which contain dots) into the OpenAI function-name
 grammar and maps them back, retries transient/5xx errors with backoff, flattens
 array-form message content, and strips reasoning-model `<think>` chain-of-thought
 from the final answer.
@@ -97,8 +97,8 @@ harness <run|init|tools|subagent> [prompt] [options]
 | --- | --- |
 | `run <prompt>` | Run the agent loop toward a goal as `agent:coder` (needs an API key). First-token verbs other than `run`, `init`, `tools`, and `subagent` are unknown commands (usage + exit 1), not a run prompt. |
 | `init` | Create the `.harness/` layout in the workspace. |
-| `tools` | List the CUP-authorized tools for `agent:coder`. |
-| `subagent create <name> --prompt <file> [--allow a,b,c]` | Save a reusable, CUP-scoped subagent (own subject + memory). |
+| `tools` | List the Grantbound-authorized tools for `agent:coder`. |
+| `subagent create <name> --prompt <file> [--allow a,b,c]` | Save a reusable, Grantbound-scoped subagent (own subject + memory). |
 | `subagent list` | List saved subagents and their allowed capabilities. |
 | `subagent run <name> <goal>` | Run a saved subagent as its own subject (needs an API key). |
 
@@ -113,9 +113,9 @@ harness <run|init|tools|subagent> [prompt] [options]
 | `--allow a,b,c` | Capability ids a subagent may use (`subagent create`) | read-mostly set |
 | `--help`, `-h` | Show usage | — |
 
-## Tools (CUP capabilities)
+## Tools (Grantbound capabilities)
 
-Tools are registered as CUP capabilities and authorized for the `agent:coder`
+Tools are registered as Grantbound capabilities and authorized for the `agent:coder`
 subject. Each carries a risk tier, side-effect metadata, and an argument schema
 that is surfaced to the model as a function description.
 
@@ -137,10 +137,10 @@ that is surfaced to the model as a function description.
 
 `src/loop.ts` implements a ReAct-style loop:
 
-1. Project a CUP **authorized view** for `agent:coder` to get the tool set.
+1. Project a Grantbound **authorized view** for `agent:coder` to get the tool set.
 2. Build the system prompt from harness state (`src/context.ts`).
 3. Ask the model for the next assistant turn (text + tool calls).
-4. Dispatch each tool call through `cup.execute` — CUP authorizes it, runs the
+4. Dispatch each tool call through `grantbound.execute` — Grantbound authorizes it, runs the
    handler, and returns a **receipt**; the observation is fed back to the model.
 5. Stop when the model emits no tool calls (`model_halt`) or the turn budget is hit (`max_turns`).
 
@@ -157,9 +157,9 @@ See `src/constants.ts` and the
 ## Harness state (`.harness/`)
 
 State is split between **files** (config the agent reads) and a **SQLite database**
-(`cup.db`, the durable CUP model + memory + sessions + receipts). `harness init`
-writes the file tree **and** creates `.harness/cup.db`. `harness tools` still
-uses in-memory CUP and does not require the DB. Init still scaffolds leftover
+(`grantbound.db`, the durable Grantbound model + memory + sessions + receipts). `harness init`
+writes the file tree **and** creates `.harness/grantbound.db`. `harness tools` still
+uses in-memory Grantbound and does not require the DB. Init still scaffolds leftover
 `memory.json`, `progress.md`, and `sessions/`; those files are **not**
 authoritative once SQLite exists:
 
@@ -170,20 +170,20 @@ authoritative once SQLite exists:
 | `skills/` | Skill bodies loaded via `harness.skill.read` | files |
 | `agents/<name>/` | Subagent definitions (`spec.json` + `prompt.md`) | files |
 | `artifacts/*.txt` | Spilled large tool outputs (>32 KB) | files |
-| **Agent memory** (progress + JSON) | keyed by subject | **`cup.db`** (`harness_memory`) |
-| **Sessions** (per-run event log) | keyed by subject | **`cup.db`** (`harness_sessions`) |
-| **Receipts** (authorization audit) | every `cup.execute` | **`cup.db`** (via `SqliteCupPersistence`) |
+| **Agent memory** (progress + JSON) | keyed by subject | **`grantbound.db`** (`harness_memory`) |
+| **Sessions** (per-run event log) | keyed by subject | **`grantbound.db`** (`harness_sessions`) |
+| **Receipts** (authorization audit) | every `grantbound.execute` | **`grantbound.db`** (via `SqliteGrantboundPersistence`) |
 
 Memory and sessions are keyed by **subject** and read-guarded: a subject reads its
 own, and the main `agent:coder` may read any subject's (so it can inspect a
-subagent's memory), enforced in `src/cup-store.ts` (`openCupStore`). The SQLite
-backend is CUP's `SqliteCupPersistence` over Node's built-in `node:sqlite`.
+subagent's memory), enforced in `src/grantbound-store.ts` (`openGrantboundStore`). The SQLite
+backend is Grantbound's `SqliteGrantboundPersistence` over Node's built-in `node:sqlite`.
 
 ## Subagents
 
-A **subagent** is a reusable, CUP-scoped agent persona: a saved system prompt, its
-own subject `agent:sub:<name>`, its own memory/sessions in `cup.db`, and a
-capability set granted by CUP policy (deny-by-default gives it nothing else).
+A **subagent** is a reusable, Grantbound-scoped agent persona: a saved system prompt, its
+own subject `agent:sub:<name>`, its own memory/sessions in `grantbound.db`, and a
+capability set granted by Grantbound policy (deny-by-default gives it nothing else).
 
 ```bash
 # define a reviewer that may only read/search (no write/edit/bash)
@@ -197,24 +197,24 @@ OPENAI_API_KEY=... harness subagent run reviewer "review src/ for missing error 
 ```
 
 - **Reusable across sessions:** the spec + prompt persist under
-  `.harness/agents/<name>/`, and the subagent's memory accumulates in `cup.db`
+  `.harness/agents/<name>/`, and the subagent's memory accumulates in `grantbound.db`
   keyed by `agent:sub:<name>`, so each `subagent run` resumes the same persona.
-- **CUP-scoped capabilities:** `--allow` (default: a read-mostly set) becomes the
-  subagent's grant; CUP `project` lists only those execute-allowed tools. The
+- **Grantbound-scoped capabilities:** `--allow` (default: a read-mostly set) becomes the
+  subagent's grant; Grantbound `project` lists only those execute-allowed tools. The
   harness also surfaces other workspace tools as **not granted** so a call is
-  `denied` with a CUP receipt (the file is not written). The coder can launch a
+  `denied` with a Grantbound receipt (the file is not written). The coder can launch a
   saved subagent in-process with `harness.subagent.run`.
 - **Memory isolation:** a subagent reads only its own memory/sessions; the main
   agent can read a subagent's (labeled by owner). See the design in
   [docs/subagents.md](docs/subagents.md).
 
-## Capability UI integration
+## Grantbound integration
 
-`src/host.ts` builds a deny-by-default CUP instance and registers the coding
+`src/host.ts` builds a deny-by-default Grantbound instance and registers the coding
 capabilities from `src/tools.ts`, granting `agent:coder` `discover`/`inspect`/
 `execute` on each. Because authorization is explicit, the agent cannot invent
 tools it was not granted, and every execution yields an auditable receipt. Tool
-descriptions authored here flow through CUP's `AuthorizedCapability.description`
+descriptions authored here flow through Grantbound's `AuthorizedCapability.description`
 into the function specs the model sees.
 
 ## Autoresearch & benchmarks
@@ -253,17 +253,17 @@ under `research/eval/data/` for reproducibility (`research/eval/fetch-benchmark.
 | --- | --- |
 | `src/cli.ts` | Argument parsing and command dispatch. |
 | `src/bin.ts` | CLI entry: re-exec with sqlite ExperimentalWarning disabled. |
-| `src/host.ts` | Deny-by-default CUP, `agent:coder` subject. |
+| `src/host.ts` | Deny-by-default Grantbound, `agent:coder` subject. |
 | `src/tools.ts` | Coding capabilities (the ACI tool set). |
-| `src/loop.ts` | ReAct loop over `cup.execute`. |
+| `src/loop.ts` | ReAct loop over `grantbound.execute`. |
 | `src/context.ts` | System prompt, skill index, observation masking. |
 | `src/provider.ts` | OpenAI-compatible client (tool-name codec, retries, normalization). |
 | `src/fs-tools.ts` | glob / grep / bash primitives. |
 | `src/workspace.ts` | Workspace jail (path confinement). |
-| `src/harness-state.ts` | `.harness/` layout and state loading (memory from `cup.db`). |
-| `src/cup-store.ts` | SQLite store: `.harness/cup.db` memory/sessions + persisted receipt sink + access model. |
-| `src/subagent.ts` | Subagent specs (`agent:sub:<name>`), create/load/list, CUP scoping. |
-| `src/session.ts` | Session logging into `cup.db` (per subject). |
+| `src/harness-state.ts` | `.harness/` layout and state loading (memory from `grantbound.db`). |
+| `src/grantbound-store.ts` | SQLite store: `.harness/grantbound.db` memory/sessions + persisted receipt sink + access model. |
+| `src/subagent.ts` | Subagent specs (`agent:sub:<name>`), create/load/list, Grantbound scoping. |
+| `src/session.ts` | Session logging into `grantbound.db` (per subject). |
 | `src/observations.ts` | Observation capping / artifact spill. |
 | `research/` | Autoresearch loop, evaluators, and benchmark batteries. |
 
@@ -277,11 +277,11 @@ npm run check   # type-check only (tsc --noEmit)
 
 ## Docs
 
-- Worked example (how the agent works & evolves, with diagrams): [docs/agent-via-cup.md](docs/agent-via-cup.md)
-- Subagents (design, memory model, CUP scoping, with diagrams): [docs/subagents.md](docs/subagents.md)
+- Worked example (how the agent works & evolves, with diagrams): [docs/agent-via-grantbound.md](docs/agent-via-grantbound.md)
+- Subagents (design, memory model, Grantbound scoping, with diagrams): [docs/subagents.md](docs/subagents.md)
 - Developer overview: [docs/developer/overview.md](docs/developer/overview.md)
 - Research synthesis: [docs/llm-agent-harness-research.md](docs/llm-agent-harness-research.md)
-- Plans: [complex-suite improvement plan](docs/plans/complex-suite-improvement-plan.md) · [CUP as the operating model](docs/plans/2026-09-15-001-plan-cup-agent-operating-model.md) · [initial harness plan](docs/plans/2026-09-07-001-plan-capability-ui-harness.md)
+- Plans: [complex-suite improvement plan](docs/plans/complex-suite-improvement-plan.md) · [Grantbound as the operating model](docs/plans/2026-09-15-001-plan-grantbound-agent-operating-model.md) · [initial harness plan](docs/plans/2026-09-07-001-plan-grantbound-harness.md)
 - Box eval notes (2026-09-18): [docs/eval/box-complex-suite-2026-09-18.md](docs/eval/box-complex-suite-2026-09-18.md)
 
 ## License

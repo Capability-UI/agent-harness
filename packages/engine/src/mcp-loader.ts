@@ -2,11 +2,11 @@ import { readFile } from 'node:fs/promises';
 import {
   MCPClient,
   mountMCPAsync,
-  type CapabilityUI,
+  type Grantbound,
   type MCPRequest,
   type MCPResponse,
   type MountedRemote,
-} from '@capability-ui/core';
+} from '@grantbound/core';
 import { HARNESS_DIR } from './constants.js';
 import { allowCapabilitiesFor } from './grants.js';
 import type { Workspace } from './workspace.js';
@@ -40,12 +40,12 @@ export function createHttpMcpClient(url: string, headers: Record<string, string>
 }
 
 /**
- * Load `.harness/mcp.json`, mount each external MCP server onto CUP via `mountMCPAsync`,
+ * Load `.harness/mcp.json`, mount each external MCP server onto Grantbound via `mountMCPAsync`,
  * and grant only explicitly allow-listed tools to `subjectId` (deny-by-default otherwise).
  */
 export async function loadAndMountWorkspaceMcp(
   workspace: Workspace,
-  cup: CapabilityUI,
+  grantbound: Grantbound,
   subjectId = 'agent:coder',
 ): Promise<MountedRemote[]> {
   const configPath = workspace.join(HARNESS_DIR, 'mcp.json');
@@ -65,13 +65,13 @@ export async function loadAndMountWorkspaceMcp(
   for (const [namespace, cfg] of Object.entries(parsed.servers ?? {})) {
     if (!cfg?.url) continue;
     const client = createHttpMcpClient(cfg.url, cfg.headers);
-    const mounted = await mountMCPAsync(cup, client, {
+    const mounted = await mountMCPAsync(grantbound, client, {
       namespace,
       defaultConfirmation: cfg.defaultConfirmation ?? 'explicit',
     });
     if (cfg.allow && cfg.allow.length > 0) {
       const ids = cfg.allow.map(name => (name.startsWith(`${namespace}.`) ? name : `${namespace}.${name}`));
-      allowCapabilitiesFor(cup, subjectId, ids);
+      allowCapabilitiesFor(grantbound, subjectId, ids);
     }
     mountedList.push(mounted);
   }

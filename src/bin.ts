@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
-import { runCli, type ApprovalMode } from '@capability-ui/harness-engine';
-import { HarnessSessionController, startHarnessServer } from '@capability-ui/harness-server';
-import { runHarnessTui } from '@capability-ui/harness-tui';
+import { runCli, type ApprovalMode } from '@grantbound/harness-engine';
+import { HarnessSessionController, startHarnessServer } from '@grantbound/harness-server';
+import { runHarnessTui } from '@grantbound/harness-tui';
 
 const QUIET_FLAG = '--no-warnings=ExperimentalWarning';
 const hasQuietFlag = process.execArgv.includes(QUIET_FLAG);
@@ -30,7 +30,7 @@ if (verb === 'serve') {
   const mode = flagValue('--mode', 'ask') as ApprovalMode;
   const controller = await HarnessSessionController.create({ workspaceDir, approvalMode: mode });
   const srv = await startHarnessServer(controller, { port });
-  process.stdout.write(`CUP Agent Harness server listening on ${srv.url}\n  MCP: ${srv.url}/mcp\n  Workspace: ${controller.workspace.root}\n  Mode: ${controller.getMode()}\n`);
+  process.stdout.write(`Grantbound Agent Harness server listening on ${srv.url}\n  MCP: ${srv.url}/mcp\n  Workspace: ${controller.workspace.root}\n  Mode: ${controller.getMode()}\n`);
   process.on('SIGINT', async () => {
     await srv.close();
     controller.close();

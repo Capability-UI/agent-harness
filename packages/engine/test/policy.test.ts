@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { subject } from '@capability-ui/core';
+import { subject } from '@grantbound/core';
 import { createHarnessCup } from '../src/host.js';
 import { Workspace } from '../src/workspace.js';
 
@@ -16,9 +16,9 @@ async function setup() {
 }
 
 test('deny by default for an unknown subject', async () => {
-  const { cup } = await setup();
+  const { grantbound } = await setup();
   const stranger = subject('agent:stranger', {}, true);
-  const decision = await cup.authorize({
+  const decision = await grantbound.authorize({
     subject: stranger,
     operation: 'execute',
     resource: { id: 'workspace.read' },
@@ -29,9 +29,9 @@ test('deny by default for an unknown subject', async () => {
 });
 
 test('coder may execute workspace.read and cannot invent tools', async () => {
-  const { cup, coder, workspace } = await setup();
+  const { grantbound, coder, workspace } = await setup();
   await workspace.writeText('README.md', 'hi\n');
-  const allowed = await cup.execute({
+  const allowed = await grantbound.execute({
     subject: coder,
     capability: 'workspace.read',
     input: { path: 'README.md' },
@@ -39,7 +39,7 @@ test('coder may execute workspace.read and cannot invent tools', async () => {
     context: { purpose: 'coding', channel: 'cli' },
   });
   assert.equal(allowed.status, 'succeeded');
-  const denied = await cup.execute({
+  const denied = await grantbound.execute({
     subject: coder,
     capability: 'workspace.rmrf',
     input: {},
@@ -50,8 +50,8 @@ test('coder may execute workspace.read and cannot invent tools', async () => {
 });
 
 test('project lists the ACI tool set', async () => {
-  const { cup, coder } = await setup();
-  const view = await cup.project({ subject: coder, goal: 'code', context: { purpose: 'coding' } });
+  const { grantbound, coder } = await setup();
+  const view = await grantbound.project({ subject: coder, goal: 'code', context: { purpose: 'coding' } });
   const ids = view.capabilities.map(item => item.id).sort();
   for (const required of ['workspace.read', 'workspace.write', 'workspace.edit', 'workspace.bash', 'workspace.glob', 'workspace.grep', 'harness.subagent.run']) {
     assert.ok(ids.includes(required), required);
@@ -59,8 +59,8 @@ test('project lists the ACI tool set', async () => {
 });
 
 test('coding capabilities carry meaningful tool descriptions and argument docs', async () => {
-  const { cup, coder } = await setup();
-  const view = await cup.project({ subject: coder, goal: 'code', context: { purpose: 'coding' } });
+  const { grantbound, coder } = await setup();
+  const view = await grantbound.project({ subject: coder, goal: 'code', context: { purpose: 'coding' } });
   for (const capability of view.capabilities) {
     assert.ok(
       capability.description && capability.description.length > 20,

@@ -1,6 +1,6 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { createMCPServer, type MCPRequest, type Policy } from '@capability-ui/core';
-import type { ApprovalMode } from '@capability-ui/harness-engine';
+import { createMCPServer, type MCPRequest, type Policy } from '@grantbound/core';
+import type { ApprovalMode } from '@grantbound/harness-engine';
 import type { HarnessSessionController } from './controller.js';
 
 function setCors(res: ServerResponse): void {
@@ -39,7 +39,7 @@ export async function startHarnessServer(
   const host = options.host ?? '127.0.0.1';
   const port = options.port ?? 4110;
   const mcp = createMCPServer({
-    cup: controller.cup,
+    grantbound: controller.grantbound,
     name: 'agent-harness',
     authenticate: () => controller.coder,
   });
@@ -59,11 +59,11 @@ export async function startHarnessServer(
 
       // Health
       if (method === 'GET' && path === '/api/health') {
-        sendJson(res, 200, { ok: true, workspace: controller.workspace.root, mode: controller.getMode(), policyVersion: controller.cup.policy.version() });
+        sendJson(res, 200, { ok: true, workspace: controller.workspace.root, mode: controller.getMode(), policyVersion: controller.grantbound.policy.version() });
         return;
       }
 
-      // Live CUP AuthorizedView
+      // Live Grantbound AuthorizedView
       if (method === 'GET' && path === '/api/view') {
         const subject = urlObj.searchParams.get('subject') === 'human' ? 'human' : 'coder';
         const goal = urlObj.searchParams.get('goal') ?? undefined;
@@ -80,7 +80,7 @@ export async function startHarnessServer(
           'cache-control': 'no-cache',
           connection: 'keep-alive',
         });
-        res.write(`data: ${JSON.stringify({ type: 'connected', mode: controller.getMode(), policyVersion: controller.cup.policy.version() })}\n\n`);
+        res.write(`data: ${JSON.stringify({ type: 'connected', mode: controller.getMode(), policyVersion: controller.grantbound.policy.version() })}\n\n`);
         const unsub = controller.subscribe(event => {
           if (filterSessionId && 'sessionId' in event && event.sessionId && event.sessionId !== filterSessionId) return;
           res.write(`data: ${JSON.stringify(event)}\n\n`);
@@ -156,13 +156,13 @@ export async function startHarnessServer(
 
       // Policies & Approval Mode
       if (method === 'GET' && path === '/api/policies') {
-        sendJson(res, 200, { mode: controller.getMode(), policyVersion: controller.cup.policy.version(), policies: controller.listPolicies() });
+        sendJson(res, 200, { mode: controller.getMode(), policyVersion: controller.grantbound.policy.version(), policies: controller.listPolicies() });
         return;
       }
       if (method === 'POST' && path === '/api/policies') {
         const body = await readJsonBody(req);
         await controller.addPolicy(body.policy as Policy, Boolean(body.persist));
-        sendJson(res, 201, { policyVersion: controller.cup.policy.version() });
+        sendJson(res, 201, { policyVersion: controller.grantbound.policy.version() });
         return;
       }
       if (method === 'POST' && path === '/api/policies/mode') {
@@ -173,13 +173,13 @@ export async function startHarnessServer(
           return;
         }
         controller.setMode(mode);
-        sendJson(res, 200, { mode: controller.getMode(), policyVersion: controller.cup.policy.version() });
+        sendJson(res, 200, { mode: controller.getMode(), policyVersion: controller.grantbound.policy.version() });
         return;
       }
       const policyDelMatch = path.match(/^\/api\/policies\/([^/]+)$/);
       if (method === 'DELETE' && policyDelMatch) {
         const removed = await controller.removePolicy(decodeURIComponent(policyDelMatch[1]!));
-        sendJson(res, removed ? 200 : 404, { removed, policyVersion: controller.cup.policy.version() });
+        sendJson(res, removed ? 200 : 404, { removed, policyVersion: controller.grantbound.policy.version() });
         return;
       }
 
@@ -229,7 +229,7 @@ export async function startHarnessServer(
         return;
       }
 
-      // CUP MCP JSON-RPC endpoint
+      // Grantbound MCP JSON-RPC endpoint
       if (method === 'POST' && path === '/mcp') {
         const body = await readJsonBody(req);
         const response = await mcp.handle(body as unknown as MCPRequest);

@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { parseHarnessArgv, runCli } from '../src/cli.js';
 import { Workspace } from '../src/workspace.js';
 
-test('tools lists CUP capabilities without a model key', async () => {
+test('tools lists Grantbound capabilities without a model key', async () => {
   const root = join(tmpdir(), `harness-${randomUUID()}`);
   await mkdir(root, { recursive: true });
   let out = '';
@@ -18,7 +18,7 @@ test('tools lists CUP capabilities without a model key', async () => {
   assert.match(out, /harness.subagent.run/);
 });
 
-test('init creates harness files including cup.db', async () => {
+test('init creates harness files including grantbound.db', async () => {
   const root = join(tmpdir(), `harness-${randomUUID()}`);
   await mkdir(root, { recursive: true });
   const code = await runCli(['init', '--workspace', root], () => undefined);
@@ -26,8 +26,8 @@ test('init creates harness files including cup.db', async () => {
   const ws = new Workspace(root);
   const progress = await ws.readText('.harness/progress.md');
   assert.match(progress, /Progress/);
-  await access(ws.join('.harness/cup.db'));
-  assert.match(progress, /cup\.db/);
+  await access(ws.join('.harness/grantbound.db'));
+  assert.match(progress, /grantbound\.db/);
 });
 
 test('run without a key exits 1', async () => {
