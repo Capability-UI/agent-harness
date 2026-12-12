@@ -1,6 +1,7 @@
 {
   "name": "@grantbound/harness-desktop",
   "version": "0.2.0",
+  "author": "Grantbound <team@grantbound.com>",
   "description": "Installable desktop app (macOS/Windows/Linux) for Grantbound Studio running HarnessSessionController in-process.",
   "type": "module",
   "private": true,
@@ -9,8 +10,8 @@
     "build": "tsc -p tsconfig.json",
     "check": "tsc -p tsconfig.json --noEmit",
     "start": "npm run build && electron dist/src/main.js",
-    "pack": "npm run build && electron-builder --dir",
-    "dist": "npm run build && electron-builder"
+    "pack": "npm run build && electron-builder --dir --publish never",
+    "dist": "npm run build && electron-builder --publish never"
   },
   "dependencies": {
     "@grantbound/harness-engine": "*",
@@ -24,6 +25,7 @@
   "build": {
     "appId": "dev.grantbound.studio",
     "productName": "Grantbound Studio",
+    "electronVersion": "35.0.0",
     "directories": {
       "output": "release"
     },
