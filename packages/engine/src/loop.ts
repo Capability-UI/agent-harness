@@ -1,0 +1,423 @@
+import type {
+  ActorType,
+  AuthorizedCapability,
+  CapabilityUI,
+  Confirmation,
+  ProgressChunk,
+  Receipt,
+  Subject,
+} from '@capability-ui/core';
+import type { CheckpointManager } from './checkpoints.js';
+import { compactMessages } from './compaction.js';
+import type { ChatMessage, ToolCall } from './context.js';
+import { buildSystemPrompt } from './context.js';
+import type { HarnessState } from './harness-state.js';
+import type { LanguageModel, ToolSpec } from './provider.js';
+import { nowIso, SessionLog, type SessionEvent } from './session.js';
+import type { Workspace } from './workspace.js';
+
+export interface LoopResult {
+  text: string;
+  turns: number;
+  stopReason: string;
+  sessionId: string;
+  usage?: { inputTokens: number; outputTokens: number; cachedTokens: number };
+}
+
+export interface ApprovalRequest {
+  requestId: string;
+  capability: AuthorizedCapability;
+  input: unknown;
+  inputHash: string;
+  preview: { capability: string; input: unknown; sideEffects: string[]; risk: string; uiHints?: AuthorizedCapability['uiHints'] };
+  obligations: AuthorizedCapability['obligations'];
+}
+
+export type ApprovalResponse =
+  | { approved: true; confirmation: Confirmation }
+  | { approved: false; reason?: string };
+
+export interface LoopCallbacks {
+  onTextDelta?: (text: string) => void;
+  onReasoningDelta?: (text: string) => void;
+  onToolStart?: (call: ToolCall) => void;
+  onToolProgress?: (callId: string, chunk: ProgressChunk) => void;
+  onToolEnd?: (call: ToolCall, receipt: Receipt, observation: string) => void;
+  onApprovalRequired?: (req: ApprovalRequest) => Promise<ApprovalResponse>;
+}
+
+export interface LifecycleHooks {
+  preTool?: (call: ToolCall, input: unknown) => Promise<{ allow: boolean; reason?: string } | void>;
+  postTool?: (call: ToolCall, receipt: Receipt, result: unknown) => Promise<string | void>;
+  onStop?: (context: { turns: number; text: string; workspace: Workspace }) => Promise<{ allowStop: boolean; feedback?: string } | void>;
+}
+
+function argHint(inputSchema: unknown): string {
+  if (!inputSchema || typeof inputSchema !== 'object') return '';
+  const schema = inputSchema as {
+    properties?: Record<string, { type?: unknown; description?: unknown }>;
+    required?: unknown;
+  };
+  if (!schema.properties || typeof schema.properties !== 'object') return '';
+  const required = new Set(
+    Array.isArray(schema.required) ? (schema.required as unknown[]).map(String) : [],
+  );
+  const parts = Object.entries(schema.properties).map(([key, prop]) => {
+    const type =
+      prop && typeof prop === 'object' && typeof prop.type === 'string' ? prop.type : 'value';
+    return required.has(key) ? `${key} (required, ${type})` : `${key} (${type})`;
+  });
+  if (parts.length === 0) return '';
+  return `Args: { ${parts.join(', ')} }. Call with a single valid JSON object.`;
+}
+
+function toToolSpec(capability: AuthorizedCapability): ToolSpec {
+  const base = capability.description
+    ? `${capability.description} (${capability.risk} risk)`
+    : `${capability.id} (${capability.risk} risk)`;
+  const hint = argHint(capability.inputSchema);
+  return {
+    name: capability.id,
+    description: hint ? `${base}. ${hint}` : base,
+    inputSchema: (capability.inputSchema ?? { type: 'object' }) as Record<string, unknown>,
+  };
+}
+
+function parseArgs(raw: string): unknown {
+  try {
+    return JSON.parse(raw) as unknown;
+  } catch {
+    return { _invalid_json: raw };
+  }
+}
+
+function formatObservation(receipt: Receipt, result: unknown): string {
+  if (receipt.status === 'succeeded') {
+    const payload = result !== undefined ? result : receipt.resultSummary;
+    return typeof payload === 'string' ? payload : JSON.stringify(payload ?? {}, null, 2);
+  }
+  const detail = result !== undefined ? result : (receipt.resultSummary ?? {});
+  return `status=${receipt.status} reason=${receipt.decision.reasonCode} detail=${JSON.stringify(detail)}`;
+}
+
+function needsConfirmation(cap: AuthorizedCapability | undefined): boolean {
+  if (!cap) return false;
+  if (cap.confirmation !== 'none') return true;
+  return cap.obligations.some(
+    o => o.type === 'require_confirmation' || o.type === 'preview_changes' || o.type === 'human_review',
+  );
+}
+
+export async function runAgentLoop(options: {
+  cup: CapabilityUI;
+  coder: Subject;
+  workspace: Workspace;
+  state: HarnessState;
+  model: LanguageModel;
+  goal: string;
+  maxTurns: number;
+  session: SessionLog;
+  channel?: string;
+  onBehalfOf?: { id: string; type: ActorType };
+  checkpoints?: CheckpointManager;
+  signal?: AbortSignal;
+  callbacks?: LoopCallbacks;
+  hooks?: LifecycleHooks;
+  initialMessages?: ChatMessage[];
+  maxConsecutiveFailures?: number;
+  tokenBudget?: number;
+}): Promise<LoopResult> {
+  const {
+    cup,
+    coder,
+    workspace,
+    state,
+    model,
+    goal,
+    maxTurns,
+    session,
+    channel = 'cli',
+    onBehalfOf,
+    checkpoints,
+    signal,
+    callbacks,
+    hooks,
+    maxConsecutiveFailures = 5,
+    tokenBudget,
+  } = options;
+
+  const sessionTaint = new Set<string>();
+  const usage = { inputTokens: 0, outputTokens: 0, cachedTokens: 0 };
+
+  // Re-project AuthorizedView on demand so actionTokens and obligations always reflect live policies
+  const projectView = async () => {
+    const view = await cup.project({
+      subject: coder,
+      goal,
+      context: {
+        purpose: 'coding',
+        channel,
+        workspace: workspace.root,
+        taint: [...sessionTaint],
+        onBehalfOf,
+      },
+    });
+    const byId = new Map<string, AuthorizedCapability>();
+    for (const cap of view.capabilities) byId.set(cap.id, cap);
+    return { view, byId, tools: view.capabilities.map(toToolSpec) };
+  };
+
+  let projectedView = await projectView();
+  const messages: ChatMessage[] = options.initialMessages
+    ? [...options.initialMessages, { role: 'user', content: goal }]
+    : [
+        { role: 'system', content: buildSystemPrompt(state, workspace.root, goal) },
+        { role: 'user', content: goal },
+      ];
+  await session.append({ kind: 'user', at: nowIso(), text: goal });
+
+  let lastText = '';
+  let consecutiveFailures = 0;
+  let lastFailureSignature = '';
+
+  for (let turn = 1; turn <= maxTurns; turn++) {
+    if (signal?.aborted) {
+      await session.append({ kind: 'stop', at: nowIso(), reason: 'aborted' });
+      return { text: lastText, turns: turn - 1, stopReason: 'aborted', sessionId: session.id, usage };
+    }
+    if (tokenBudget && usage.inputTokens + usage.outputTokens >= tokenBudget) {
+      await session.append({ kind: 'stop', at: nowIso(), reason: 'budget_exceeded' });
+      return { text: lastText, turns: turn - 1, stopReason: 'budget_exceeded', sessionId: session.id, usage };
+    }
+
+    // Re-project if policy version changed (e.g., user changed approval mode or added allowlist rule)
+    if (projectedView.view.policyVersion !== cup.policy.version()) {
+      projectedView = await projectView();
+    }
+
+    const compacted = await compactMessages(messages);
+    const masked = compacted.messages;
+    const assistant = model.stream
+      ? await model.stream(masked, projectedView.tools, {
+          signal,
+          onTextDelta: callbacks?.onTextDelta,
+          onReasoningDelta: callbacks?.onReasoningDelta,
+        })
+      : await model.complete(masked, projectedView.tools);
+
+    if (assistant.usage) {
+      usage.inputTokens += assistant.usage.inputTokens;
+      usage.outputTokens += assistant.usage.outputTokens;
+      usage.cachedTokens += assistant.usage.cachedTokens ?? 0;
+    }
+
+    lastText = assistant.text;
+    messages.push({
+      role: 'assistant',
+      content: assistant.text,
+      toolCalls: assistant.toolCalls.length ? assistant.toolCalls : undefined,
+    });
+    await session.append({ kind: 'assistant', at: nowIso(), text: assistant.text });
+
+    if (assistant.toolCalls.length === 0) {
+      if (hooks?.onStop) {
+        const decision = await hooks.onStop({ turns: turn, text: lastText, workspace });
+        if (decision && !decision.allowStop && turn < maxTurns) {
+          const feedback = decision.feedback ?? 'Verification failed. Please fix the remaining issues before stopping.';
+          messages.push({ role: 'user', content: feedback });
+          await session.append({ kind: 'user', at: nowIso(), text: `[stop-hook] ${feedback}` });
+          continue;
+        }
+      }
+      const stop: SessionEvent = { kind: 'stop', at: nowIso(), reason: 'model_halt' };
+      await session.append(stop);
+      return { text: lastText, turns: turn, stopReason: 'model_halt', sessionId: session.id, usage };
+    }
+
+    for (const call of assistant.toolCalls) {
+      if (signal?.aborted) break;
+      const failed = await dispatchTool({
+        cup,
+        coder,
+        workspace,
+        session,
+        messages,
+        call,
+        channel,
+        onBehalfOf,
+        sessionTaint,
+        authorizedCap: projectedView.byId.get(call.name),
+        checkpoints,
+        signal,
+        callbacks,
+        hooks,
+      });
+      if (failed) {
+        const sig = `${call.name}:${call.arguments}`;
+        consecutiveFailures = sig === lastFailureSignature ? consecutiveFailures + 1 : 1;
+        lastFailureSignature = sig;
+        if (consecutiveFailures >= maxConsecutiveFailures) {
+          await session.append({ kind: 'stop', at: nowIso(), reason: 'loop_circuit_breaker' });
+          return {
+            text: `${lastText}\n\n[Circuit breaker triggered after ${consecutiveFailures} repeated failing calls to ${call.name}]`,
+            turns: turn,
+            stopReason: 'loop_circuit_breaker',
+            sessionId: session.id,
+            usage,
+          };
+        }
+      } else {
+        consecutiveFailures = 0;
+        lastFailureSignature = '';
+      }
+    }
+  }
+
+  await session.append({ kind: 'stop', at: nowIso(), reason: 'max_turns' });
+  return { text: lastText, turns: maxTurns, stopReason: 'max_turns', sessionId: session.id, usage };
+}
+
+async function dispatchTool(options: {
+  cup: CapabilityUI;
+  coder: Subject;
+  workspace: Workspace;
+  session: SessionLog;
+  messages: ChatMessage[];
+  call: ToolCall;
+  channel: string;
+  onBehalfOf?: { id: string; type: ActorType };
+  sessionTaint: Set<string>;
+  authorizedCap?: AuthorizedCapability;
+  checkpoints?: CheckpointManager;
+  signal?: AbortSignal;
+  callbacks?: LoopCallbacks;
+  hooks?: LifecycleHooks;
+}): Promise<boolean> {
+  const {
+    cup,
+    coder,
+    workspace,
+    session,
+    messages,
+    call,
+    channel,
+    onBehalfOf,
+    sessionTaint,
+    authorizedCap,
+    checkpoints,
+    signal,
+    callbacks,
+    hooks,
+  } = options;
+
+  callbacks?.onToolStart?.(call);
+
+  const input = parseArgs(call.arguments);
+  if (input && typeof input === 'object' && '_invalid_json' in input) {
+    const observation = 'Malformed tool arguments. Resend valid JSON.';
+    messages.push({ role: 'tool', content: observation, toolCallId: call.id });
+    await session.append({ kind: 'denied', at: nowIso(), name: call.name, reason: 'malformed_json' });
+    return true;
+  }
+
+  if (hooks?.preTool) {
+    const pre = await hooks.preTool(call, input);
+    if (pre && !pre.allow) {
+      const observation = `Blocked by pre-tool hook: ${pre.reason ?? 'policy'}`;
+      messages.push({ role: 'tool', content: observation, toolCallId: call.id });
+      await session.append({ kind: 'denied', at: nowIso(), name: call.name, reason: pre.reason ?? 'hook_blocked' });
+      return true;
+    }
+  }
+
+  const context = {
+    purpose: 'coding',
+    channel,
+    workspace: workspace.root,
+    taint: [...sessionTaint],
+    onBehalfOf,
+  };
+
+  // Check if confirmation is required via CUP prepare() + human approval callback
+  let confirmation: Confirmation | undefined;
+  let preparedRequestId: string | undefined;
+
+  if (authorizedCap && needsConfirmation(authorizedCap) && callbacks?.onApprovalRequired) {
+    try {
+      const prepared = await cup.prepare({
+        subject: coder,
+        capability: call.name,
+        input,
+        purpose: 'coding',
+        context,
+      });
+      preparedRequestId = prepared.request.requestId;
+      const approval = await callbacks.onApprovalRequired({
+        requestId: prepared.request.requestId ?? call.id,
+        capability: authorizedCap,
+        input,
+        inputHash: prepared.inputHash,
+        preview: prepared.preview,
+        obligations: prepared.obligations,
+      });
+      if (!approval.approved) {
+        const observation = `User denied ${call.name}: ${approval.reason ?? 'rejected'}`;
+        messages.push({ role: 'tool', content: observation, toolCallId: call.id });
+        await session.append({ kind: 'denied', at: nowIso(), name: call.name, reason: 'USER_DENIED' });
+        return true;
+      }
+      confirmation = approval.confirmation;
+    } catch {
+      // Fall through to executeWithResult so CUP produces the authoritative denied receipt
+    }
+  }
+
+  const { receipt, result } = await cup.executeWithResult({
+    requestId: preparedRequestId,
+    subject: coder,
+    capability: call.name,
+    input,
+    purpose: 'coding',
+    actionToken: authorizedCap?.actionToken,
+    confirmation,
+    onBehalfOf,
+    signal,
+    onProgress: chunk => callbacks?.onToolProgress?.(call.id, chunk),
+    context,
+  });
+
+  // Bind checkpoint to receiptId so cup.reverse(receiptId) can restore the file
+  if (receipt.status === 'succeeded' && checkpoints) {
+    checkpoints.bindReceipt(receipt.decision.requestId, receipt.id);
+  }
+
+  // Propagate any taint tags from external MCP or restricted capabilities
+  const capObj = cup.getResource(call.name);
+  if (capObj?.taintTags) {
+    for (const tag of capObj.taintTags) sessionTaint.add(tag);
+  }
+
+  let observation = formatObservation(receipt, result);
+  if (hooks?.postTool && receipt.status === 'succeeded') {
+    const extra = await hooks.postTool(call, receipt, result);
+    if (extra) observation = `${observation}\n\n[post-hook]\n${extra}`;
+  }
+
+  messages.push({ role: 'tool', content: observation, toolCallId: call.id });
+  callbacks?.onToolEnd?.(call, receipt, observation);
+
+  if (receipt.status === 'denied') {
+    await session.append({ kind: 'denied', at: nowIso(), name: call.name, reason: receipt.decision.reasonCode });
+    return true;
+  }
+  await session.append({
+    kind: 'tool',
+    at: nowIso(),
+    name: call.name,
+    input,
+    observation,
+    receiptId: receipt.id,
+    status: receipt.status,
+  });
+  return receipt.status !== 'succeeded';
+}

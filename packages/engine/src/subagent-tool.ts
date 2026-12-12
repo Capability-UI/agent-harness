@@ -4,12 +4,9 @@ import {
   type ExecutionContext,
 } from '@capability-ui/core';
 import { DEFAULT_MAX_TURNS } from './constants.js';
-import { unauthorizedToolSpecs } from './loop.js';
 import { createModel } from './provider.js';
 import type { HarnessRuntime } from './runtime.js';
 import { runNamedSubagent } from './run-subagent.js';
-import { loadSubagent } from './subagent.js';
-import { codingCapabilities } from './tools.js';
 import type { Workspace } from './workspace.js';
 
 function asRecord(input: unknown): Record<string, unknown> {
@@ -33,10 +30,11 @@ export function subagentRunCapability(workspace: Workspace, runtime: HarnessRunt
     confirmation: 'none',
     idempotency: 'none',
     description:
-      'Run a saved named subagent in-process (not via workspace.bash). Prefer this over shelling out to `harness subagent run`, which is killed when it exceeds BASH_TIMEOUT_MS. Returns the child text, stop reason, and session id.',
+      'Run a saved named subagent in-process with attenuated CUP delegation grants (revoked on completion). Returns child text, stop reason, session id, and delegation ids.',
     risk: 'high',
     sideEffects: ['process_spawn'],
     reversibility: 'irreversible',
+    uiHints: { label: 'Spawn Subagent', group: 'subagents', previewFormat: 'json' },
     inputSchema: {
       type: 'object',
       required: ['name', 'goal'],
@@ -58,8 +56,6 @@ export function subagentRunCapability(workspace: Workspace, runtime: HarnessRunt
       if (!model) throw new Error('SUBAGENT_RUN_NO_MODEL');
       const maxTurnsRaw = rec.maxTurns;
       const maxTurns = typeof maxTurnsRaw === 'number' && Number.isFinite(maxTurnsRaw) ? maxTurnsRaw : 20;
-      const { spec } = await loadSubagent(workspace, name);
-      const extraTools = unauthorizedToolSpecs(codingCapabilities(workspace, runtime.store), spec.allow);
       const result = await runNamedSubagent({
         workspace,
         name,
@@ -69,7 +65,7 @@ export function subagentRunCapability(workspace: Workspace, runtime: HarnessRunt
         store: runtime.store,
         maxTurns,
         parentSessionId: typeof context.requestId === 'string' ? context.requestId : undefined,
-        extraTools,
+        signal: context.signal,
       });
       return {
         name: result.name,
@@ -78,6 +74,7 @@ export function subagentRunCapability(workspace: Workspace, runtime: HarnessRunt
         turns: result.turns,
         stopReason: result.stopReason,
         sessionId: result.sessionId,
+        delegationIds: result.delegationIds,
         parentRequestId: context.requestId,
       };
     },

@@ -1,3 +1,4 @@
+import { AnthropicModel } from './anthropic-provider.js';
 import { DEFAULT_MODEL } from './constants.js';
 import type { ChatMessage, ToolCall } from './context.js';
 
@@ -7,13 +8,27 @@ export interface ToolSpec {
   inputSchema: Record<string, unknown>;
 }
 
+export interface TokenUsage {
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens?: number;
+}
+
 export interface AssistantTurn {
   text: string;
   toolCalls: ToolCall[];
+  usage?: TokenUsage;
+}
+
+export interface StreamOptions {
+  signal?: AbortSignal;
+  onTextDelta?: (text: string) => void;
+  onReasoningDelta?: (text: string) => void;
 }
 
 export interface LanguageModel {
   complete(messages: ChatMessage[], tools: ToolSpec[]): Promise<AssistantTurn>;
+  stream?(messages: ChatMessage[], tools: ToolSpec[], options?: StreamOptions): Promise<AssistantTurn>;
 }
 
 interface OpenAiToolCall {
@@ -201,26 +216,166 @@ export class OpenAiCompatibleModel implements LanguageModel {
         }
         throw error;
       }
-      const json = await response.json() as { choices?: Array<{ message?: OpenAiMessage }> };
+      const json = await response.json() as {
+        choices?: Array<{ message?: OpenAiMessage }>;
+        usage?: { prompt_tokens?: number; completion_tokens?: number; prompt_tokens_details?: { cached_tokens?: number } };
+      };
       const message = json.choices?.[0]?.message;
       const toolCalls: ToolCall[] = (message?.tool_calls ?? []).map((call, index) => ({
         id: call.id ?? `call_${index}`,
         name: codec.fromWire(typeof call.function?.name === 'string' ? call.function.name : ''),
         arguments: normalizeArguments(call.function?.arguments),
       }));
-      return { text: normalizeText(message?.content), toolCalls };
+      const usage: TokenUsage | undefined = json.usage
+        ? {
+            inputTokens: json.usage.prompt_tokens ?? 0,
+            outputTokens: json.usage.completion_tokens ?? 0,
+            cachedTokens: json.usage.prompt_tokens_details?.cached_tokens ?? 0,
+          }
+        : undefined;
+      return { text: normalizeText(message?.content), toolCalls, usage };
     }
     throw lastError instanceof Error ? lastError : new Error('MODEL_HTTP_UNKNOWN: request failed');
+  }
+
+  async stream(messages: ChatMessage[], tools: ToolSpec[], options?: StreamOptions): Promise<AssistantTurn> {
+    const url = `${this.options.baseUrl.replace(/\/$/, '')}/chat/completions`;
+    const originalNames = new Set<string>();
+    for (const tool of tools) originalNames.add(tool.name);
+    for (const message of messages) {
+      if (message.role === 'assistant' && message.toolCalls) {
+        for (const call of message.toolCalls) originalNames.add(call.name);
+      }
+    }
+    const codec = createToolNameCodec(originalNames);
+    const body = {
+      model: this.options.model,
+      stream: true,
+      stream_options: { include_usage: true },
+      messages: messages.map(message => {
+        if (message.role === 'tool') {
+          return { role: 'tool', content: message.content, tool_call_id: message.toolCallId };
+        }
+        if (message.role === 'assistant' && message.toolCalls?.length) {
+          return {
+            role: 'assistant',
+            content: message.content || null,
+            tool_calls: message.toolCalls.map(call => ({
+              id: call.id,
+              type: 'function',
+              function: { name: codec.toWire(call.name), arguments: call.arguments },
+            })),
+          };
+        }
+        return { role: message.role, content: message.content };
+      }),
+      tools: tools.map(tool => ({
+        type: 'function',
+        function: { name: codec.toWire(tool.name), description: tool.description, parameters: tool.inputSchema },
+      })),
+    };
+
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${this.options.apiKey}`,
+      },
+      body: JSON.stringify(body),
+      signal: options?.signal,
+    });
+    if (!response.ok || !response.body) {
+      const detail = await response.text().catch(() => '');
+      throw new Error(`MODEL_HTTP_${response.status}: ${detail.slice(0, 500)}`);
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let text = '';
+    const toolAcc = new Map<number, { id: string; name: string; arguments: string }>();
+    let usage: TokenUsage | undefined;
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split('\n');
+      buffer = lines.pop() ?? '';
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line.startsWith('data:')) continue;
+        const payload = line.slice(5).trim();
+        if (!payload || payload === '[DONE]') continue;
+        let chunk: {
+          choices?: Array<{
+            delta?: {
+              content?: string;
+              reasoning_content?: string;
+              tool_calls?: Array<{ index?: number; id?: string; function?: { name?: string; arguments?: string } }>;
+            };
+          }>;
+          usage?: { prompt_tokens?: number; completion_tokens?: number; prompt_tokens_details?: { cached_tokens?: number } };
+        };
+        try { chunk = JSON.parse(payload); } catch { continue; }
+        if (chunk.usage) {
+          usage = {
+            inputTokens: chunk.usage.prompt_tokens ?? 0,
+            outputTokens: chunk.usage.completion_tokens ?? 0,
+            cachedTokens: chunk.usage.prompt_tokens_details?.cached_tokens ?? 0,
+          };
+        }
+        const delta = chunk.choices?.[0]?.delta;
+        if (!delta) continue;
+        if (delta.reasoning_content) {
+          options?.onReasoningDelta?.(delta.reasoning_content);
+        }
+        if (delta.content) {
+          text += delta.content;
+          options?.onTextDelta?.(delta.content);
+        }
+        for (const tc of delta.tool_calls ?? []) {
+          const idx = tc.index ?? 0;
+          const existing = toolAcc.get(idx) ?? { id: tc.id ?? `call_${idx}`, name: '', arguments: '' };
+          if (tc.id) existing.id = tc.id;
+          if (tc.function?.name) existing.name += tc.function.name;
+          if (tc.function?.arguments) existing.arguments += tc.function.arguments;
+          toolAcc.set(idx, existing);
+        }
+      }
+    }
+
+    const toolCalls: ToolCall[] = [...toolAcc.entries()]
+      .sort(([a], [b]) => a - b)
+      .map(([, entry]) => ({
+        id: entry.id,
+        name: codec.fromWire(entry.name),
+        arguments: entry.arguments || '{}',
+      }));
+
+    return { text, toolCalls, usage };
   }
 }
 
 export interface ModelConfig {
+  provider?: 'openai' | 'anthropic';
   apiKey: string;
   baseUrl: string;
   model: string;
 }
 
 export function resolveModelConfig(overrides?: Partial<ModelConfig>): ModelConfig | undefined {
+  const provider = overrides?.provider ?? (process.env.ANTHROPIC_API_KEY && !overrides?.apiKey && !process.env.OPENAI_API_KEY ? 'anthropic' : 'openai');
+  if (provider === 'anthropic') {
+    const apiKey = overrides?.apiKey ?? process.env.ANTHROPIC_API_KEY;
+    if (!apiKey) return undefined;
+    return {
+      provider: 'anthropic',
+      apiKey,
+      baseUrl: overrides?.baseUrl ?? process.env.ANTHROPIC_BASE_URL ?? 'https://api.anthropic.com',
+      model: overrides?.model ?? process.env.ANTHROPIC_MODEL ?? 'claude-sonnet-4-20250514',
+    };
+  }
   const apiKey = overrides?.apiKey ?? process.env.OPENAI_API_KEY;
   if (!apiKey) return undefined;
   return {
@@ -230,12 +385,15 @@ export function resolveModelConfig(overrides?: Partial<ModelConfig>): ModelConfi
   };
 }
 
-export function createModel(overrides?: Partial<ModelConfig>): OpenAiCompatibleModel | undefined {
+export function createModel(overrides?: Partial<ModelConfig>): LanguageModel | undefined {
   const config = resolveModelConfig(overrides);
   if (!config) return undefined;
+  if (config.provider === 'anthropic') {
+    return new AnthropicModel(config);
+  }
   return new OpenAiCompatibleModel(config);
 }
 
-export function modelFromEnv(): OpenAiCompatibleModel | undefined {
+export function modelFromEnv(): LanguageModel | undefined {
   return createModel();
 }

@@ -6,12 +6,11 @@ import { DEFAULT_MAX_TURNS } from './constants.js';
 import { openCupStore } from './cup-store.js';
 import { createHarnessCup } from './host.js';
 import { ensureHarnessLayout, loadHarnessState } from './harness-state.js';
-import { runAgentLoop, unauthorizedToolSpecs } from './loop.js';
+import { runAgentLoop } from './loop.js';
 import { createModel, stripReasoning } from './provider.js';
 import { runNamedSubagent } from './run-subagent.js';
 import { SessionLog } from './session.js';
 import { createSubagent, listSubagents, loadSubagent } from './subagent.js';
-import { codingCapabilities } from './tools.js';
 import { Workspace } from './workspace.js';
 
 interface CliOptions {
@@ -288,7 +287,6 @@ async function runSubagentCommand(
         model,
         store,
         maxTurns: options.maxTurns,
-        extraTools: unauthorizedToolSpecs(codingCapabilities(workspace, store), spec.allow),
       });
       write(`${stripReasoning(result.text)}\n\n[stop=${result.stopReason} turns=${result.turns} session=${result.sessionId}]\n`);
       return 0;

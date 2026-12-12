@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import './sqlite-warning.js';
@@ -5,12 +6,16 @@ import {
   defineCapability,
   type Capability,
   type ExecutionContext,
+  type UiHints,
 } from '@capability-ui/core';
 import { FEATURE_LIST_FILE, HARNESS_DIR, MEMORY_FILE, PROGRESS_FILE } from './constants.js';
 import { CODER_SUBJECT_ID, type CupStore } from './cup-store.js';
-import { globWorkspace, grepWorkspace, runBash, formatBashObservation } from './fs-tools.js';
+import { globWorkspace, grepWorkspace, formatBashObservation } from './fs-tools.js';
 import { loadHarnessState } from './harness-state.js';
 import { capObservationSync } from './observations.js';
+import { artifactResourceId, registerFileArtifact, registerViewResource, type AgentGeneratedView } from './resources.js';
+import type { HarnessRuntime } from './runtime.js';
+import { runSandboxedCommand } from './sandbox.js';
 import type { Workspace } from './workspace.js';
 
 function actingSubject(context: ExecutionContext): string {
@@ -32,6 +37,8 @@ function capabilityBase(id: string, options: {
   risk: Capability['risk'];
   sideEffects: string[];
   reversibility: Capability['reversibility'];
+  reverseCapability?: string;
+  uiHints?: UiHints;
   inputSchema: Capability['inputSchema'];
   handler: Capability['handler'];
 }): Capability {
@@ -48,13 +55,14 @@ function capabilityBase(id: string, options: {
   });
 }
 
-export function codingCapabilities(workspace: Workspace, store?: CupStore): Capability[] {
+export function codingCapabilities(workspace: Workspace, store?: CupStore, runtime?: HarnessRuntime): Capability[] {
   return [
     capabilityBase('workspace.read', {
       description: 'Read a UTF-8 text file from the workspace and return its contents. Use before editing to see exact text. Path must be relative to workspace root.',
       risk: 'low',
       sideEffects: [],
       reversibility: 'reversible',
+      uiHints: { label: 'Read File', group: 'workspace', previewFormat: 'markdown' },
       inputSchema: {
         type: 'object',
         required: ['path'],
@@ -63,6 +71,9 @@ export function codingCapabilities(workspace: Workspace, store?: CupStore): Capa
       handler: async (input: unknown, context: ExecutionContext) => {
         const path = str(asRecord(input), 'path');
         const content = await workspace.readText(path);
+        if (runtime?.cup) {
+          registerFileArtifact(runtime.cup, workspace, path, { owner: actingSubject(context), content });
+        }
         return { path, content: await capObservationSync(content, workspace, `read-${context.requestId}`) };
       },
     }),
@@ -70,7 +81,9 @@ export function codingCapabilities(workspace: Workspace, store?: CupStore): Capa
       description: 'Create or overwrite a workspace file with the given content. Overwrites the whole file; prefer workspace.edit for surgical changes to an existing file.',
       risk: 'medium',
       sideEffects: ['filesystem_write'],
-      reversibility: 'partially_reversible',
+      reversibility: 'reversible',
+      reverseCapability: 'workspace.revert',
+      uiHints: { label: 'Write File', group: 'workspace', previewFormat: 'diff' },
       inputSchema: {
         type: 'object',
         required: ['path', 'content'],
@@ -79,16 +92,27 @@ export function codingCapabilities(workspace: Workspace, store?: CupStore): Capa
           content: { type: 'string', description: 'Full file content to write.' },
         },
       },
-      handler: async (input: unknown) => {
+      handler: async (input: unknown, context: ExecutionContext) => {
         const rec = asRecord(input);
-        return workspace.writeText(str(rec, 'path'), str(rec, 'content'));
+        const path = str(rec, 'path');
+        const content = str(rec, 'content');
+        if (runtime?.checkpoints) {
+          await runtime.checkpoints.captureBeforeWrite(workspace, context.requestId, path);
+        }
+        const res = await workspace.writeText(path, content);
+        if (runtime?.cup) {
+          registerFileArtifact(runtime.cup, workspace, path, { owner: actingSubject(context), content });
+        }
+        return { ...res, requestId: context.requestId };
       },
     }),
     capabilityBase('workspace.edit', {
       description: 'Replace one exact occurrence of oldString with newString in a file. CRITICAL: oldString must match the current file text verbatim (including whitespace) and be unique. ALWAYS call workspace.read first to verify the exact text before editing.',
       risk: 'medium',
       sideEffects: ['filesystem_write'],
-      reversibility: 'partially_reversible',
+      reversibility: 'reversible',
+      reverseCapability: 'workspace.revert',
+      uiHints: { label: 'Edit File', group: 'workspace', previewFormat: 'diff' },
       inputSchema: {
         type: 'object',
         required: ['path', 'oldString', 'newString'],
@@ -98,9 +122,37 @@ export function codingCapabilities(workspace: Workspace, store?: CupStore): Capa
           newString: { type: 'string', description: 'Replacement text for the single matched occurrence.' },
         },
       },
-      handler: async (input: unknown) => {
+      handler: async (input: unknown, context: ExecutionContext) => {
         const rec = asRecord(input);
-        return workspace.editText(str(rec, 'path'), str(rec, 'oldString'), str(rec, 'newString'));
+        const path = str(rec, 'path');
+        if (runtime?.checkpoints) {
+          await runtime.checkpoints.captureBeforeWrite(workspace, context.requestId, path);
+        }
+        const res = await workspace.editText(path, str(rec, 'oldString'), str(rec, 'newString'));
+        if (runtime?.cup) {
+          const updated = await workspace.readText(path).catch(() => '');
+          registerFileArtifact(runtime.cup, workspace, path, { owner: actingSubject(context), content: updated });
+        }
+        return { ...res, requestId: context.requestId };
+      },
+    }),
+    capabilityBase('workspace.revert', {
+      description: 'Revert a previous workspace.write or workspace.edit receipt using its saved checkpoint.',
+      risk: 'medium',
+      sideEffects: ['filesystem_write'],
+      reversibility: 'partially_reversible',
+      uiHints: { label: 'Revert File Change', group: 'workspace', previewFormat: 'json' },
+      inputSchema: {
+        type: 'object',
+        required: ['receiptId'],
+        properties: {
+          receiptId: { type: 'string', description: 'Receipt ID or request ID of the edit/write to undo.' },
+        },
+      },
+      handler: async (input: unknown) => {
+        if (!runtime?.checkpoints) throw new Error('CHECKPOINTS_NOT_ENABLED');
+        const receiptId = str(asRecord(input), 'receiptId');
+        return runtime.checkpoints.revert(workspace, receiptId);
       },
     }),
     capabilityBase('workspace.glob', {
@@ -108,10 +160,11 @@ export function codingCapabilities(workspace: Workspace, store?: CupStore): Capa
       risk: 'low',
       sideEffects: [],
       reversibility: 'reversible',
+      uiHints: { label: 'Find Files', group: 'workspace', previewFormat: 'table' },
       inputSchema: {
         type: 'object',
         required: ['pattern'],
-        properties: { pattern: { type: 'string', description: 'Glob against workspace-relative paths. `*.md` is non-recursive (root only). `**/*.md` matches markdown at any depth, including the workspace root.' } },
+        properties: { pattern: { type: 'string', description: 'Glob against workspace-relative paths.' } },
       },
       handler: async (input: unknown) => {
         const pattern = str(asRecord(input), 'pattern');
@@ -123,6 +176,7 @@ export function codingCapabilities(workspace: Workspace, store?: CupStore): Capa
       risk: 'low',
       sideEffects: [],
       reversibility: 'reversible',
+      uiHints: { label: 'Search Code', group: 'workspace', previewFormat: 'table' },
       inputSchema: {
         type: 'object',
         required: ['pattern'],
@@ -139,19 +193,63 @@ export function codingCapabilities(workspace: Workspace, store?: CupStore): Capa
       },
     }),
     capabilityBase('workspace.bash', {
-      description: 'Run a shell command from the workspace root and return its stdout, stderr, and exit code. Commands that exceed BASH_TIMEOUT_MS (30s) are killed: the result has timedOut=true, reason=BASH_TIMEOUT, and exitCode 124. Do not nest long `harness subagent run` here; use harness.subagent.run instead.',
+      description: 'Run a shell command from the workspace root in an env-scrubbed sandbox (secrets stripped) and return stdout, stderr, and exit code. Do not nest `harness subagent run` here; use harness.subagent.run instead.',
       risk: 'high',
       sideEffects: ['process_spawn'],
       reversibility: 'irreversible',
+      uiHints: { label: 'Run Shell Command', group: 'workspace', previewFormat: 'command', destructive: true },
       inputSchema: {
         type: 'object',
         required: ['command'],
         properties: { command: { type: 'string', description: 'Shell command to execute, e.g. "npm test".' } },
       },
       handler: async (input: unknown, context: ExecutionContext) => {
-        const result = await runBash(workspace, str(asRecord(input), 'command'));
+        const result = await runSandboxedCommand({
+          workspace,
+          command: str(asRecord(input), 'command'),
+          signal: context.signal,
+          onProgress: context.onProgress,
+          osSandbox: runtime?.osSandbox ?? 'off',
+        });
         const observation = await formatBashObservation(workspace, result, `bash-${context.requestId}`);
         return { ...result, observation };
+      },
+    }),
+    capabilityBase('workspace.exec', {
+      description: 'Execute a registered workspace script/code artifact in a sandboxed environment with scrubbed credentials.',
+      risk: 'high',
+      sideEffects: ['process_spawn'],
+      reversibility: 'irreversible',
+      uiHints: { label: 'Execute Artifact', group: 'workspace', previewFormat: 'command', destructive: true },
+      inputSchema: {
+        type: 'object',
+        required: ['path'],
+        properties: {
+          path: { type: 'string', description: 'Workspace-relative path to the script to execute.' },
+          runner: { type: 'string', enum: ['node', 'python3', 'bash'], description: 'Interpreter to run the script with.' },
+          args: { type: 'array', items: { type: 'string' }, description: 'Optional CLI arguments.' },
+        },
+      },
+      handler: async (input: unknown, context: ExecutionContext) => {
+        const rec = asRecord(input);
+        const relPath = str(rec, 'path');
+        const runner = str(rec, 'runner') || (relPath.endsWith('.py') ? 'python3' : relPath.endsWith('.sh') ? 'bash' : 'node');
+        const args = Array.isArray(rec.args) ? (rec.args as unknown[]).map(a => JSON.stringify(String(a))).join(' ') : '';
+        const abs = workspace.join(relPath);
+        if (runtime?.cup && !runtime.cup.getResource(artifactResourceId(relPath))) {
+          const content = await workspace.readText(relPath).catch(() => '');
+          registerFileArtifact(runtime.cup, workspace, relPath, { owner: actingSubject(context), content, executable: true });
+        }
+        const cmd = `${runner} ${JSON.stringify(abs)}${args ? ` ${args}` : ''}`;
+        const result = await runSandboxedCommand({
+          workspace,
+          command: cmd,
+          signal: context.signal,
+          onProgress: context.onProgress,
+          osSandbox: runtime?.osSandbox ?? 'auto',
+        });
+        const observation = await formatBashObservation(workspace, result, `exec-${context.requestId}`);
+        return { ...result, artifactId: artifactResourceId(relPath), observation };
       },
     }),
     capabilityBase('harness.memory.read', {
@@ -159,6 +257,7 @@ export function codingCapabilities(workspace: Workspace, store?: CupStore): Capa
       risk: 'low',
       sideEffects: [],
       reversibility: 'reversible',
+      uiHints: { label: 'Read Memory', group: 'harness', previewFormat: 'json' },
       inputSchema: { type: 'object', properties: {} },
       handler: async (_input: unknown, context: ExecutionContext) =>
         loadHarnessState(workspace, store, actingSubject(context)),
@@ -168,6 +267,7 @@ export function codingCapabilities(workspace: Workspace, store?: CupStore): Capa
       risk: 'low',
       sideEffects: ['filesystem_write'],
       reversibility: 'partially_reversible',
+      uiHints: { label: 'Append Progress', group: 'harness', previewFormat: 'markdown' },
       inputSchema: {
         type: 'object',
         required: ['text'],
@@ -191,6 +291,7 @@ export function codingCapabilities(workspace: Workspace, store?: CupStore): Capa
       risk: 'medium',
       sideEffects: ['filesystem_write'],
       reversibility: 'partially_reversible',
+      uiHints: { label: 'Write Memory JSON', group: 'harness', previewFormat: 'json' },
       inputSchema: {
         type: 'object',
         required: ['value'],
@@ -211,6 +312,7 @@ export function codingCapabilities(workspace: Workspace, store?: CupStore): Capa
       risk: 'low',
       sideEffects: [],
       reversibility: 'reversible',
+      uiHints: { label: 'Read Skill', group: 'harness', previewFormat: 'markdown' },
       inputSchema: {
         type: 'object',
         required: ['name'],
@@ -230,11 +332,48 @@ export function codingCapabilities(workspace: Workspace, store?: CupStore): Capa
       risk: 'low',
       sideEffects: [],
       reversibility: 'reversible',
+      uiHints: { label: 'Read Features', group: 'harness', previewFormat: 'table' },
       inputSchema: { type: 'object', properties: {} },
       handler: async () => {
         const path = join(HARNESS_DIR, FEATURE_LIST_FILE);
         const raw = await workspace.readText(path).catch(() => '[]');
         return { path, value: JSON.parse(raw) as unknown };
+      },
+    }),
+    capabilityBase('harness.view.emit', {
+      description: 'Emit a structured CUP UI view (form, table, card, diff, or checklist) for the TUI/GUI to render from the AuthorizedView with actionTokens.',
+      risk: 'low',
+      sideEffects: ['ui_render'],
+      reversibility: 'reversible',
+      uiHints: { label: 'Emit Generative View', group: 'ui', previewFormat: 'json' },
+      inputSchema: {
+        type: 'object',
+        required: ['title', 'kind'],
+        properties: {
+          id: { type: 'string', description: 'Optional view identifier.' },
+          title: { type: 'string', description: 'View title.' },
+          kind: { type: 'string', enum: ['form', 'table', 'card', 'diff', 'checklist'], description: 'UI presentation kind.' },
+          description: { type: 'string' },
+          data: { description: 'Structured data payload for the view.' },
+          actions: { type: 'array', description: 'Optional action buttons bound to authorized capabilityIds.' },
+        },
+      },
+      handler: async (input: unknown, context: ExecutionContext) => {
+        const rec = asRecord(input);
+        const view: AgentGeneratedView = {
+          id: str(rec, 'id') || `v-${randomUUID().slice(0, 8)}`,
+          title: str(rec, 'title'),
+          kind: (str(rec, 'kind') || 'card') as AgentGeneratedView['kind'],
+          description: str(rec, 'description') || undefined,
+          data: rec.data,
+          actions: Array.isArray(rec.actions) ? (rec.actions as AgentGeneratedView['actions']) : undefined,
+          createdAt: new Date().toISOString(),
+        };
+        if (runtime?.cup) {
+          registerViewResource(runtime.cup, view, actingSubject(context));
+        }
+        runtime?.onViewEmitted?.(view);
+        return { emitted: true, viewId: `view:${view.id}`, view };
       },
     }),
   ];
