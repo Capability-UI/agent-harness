@@ -27,6 +27,7 @@
   "build": {
     "appId": "dev.grantbound.studio",
     "productName": "Grantbound Studio",
+    "executableName": "grantbound-studio",
     "npmRebuild": false,
     "directories": {
       "output": "release"

@@ -34,11 +34,29 @@ try {
 }
 
 const extraArgs = process.argv.slice(2);
-const hasMacCert = Boolean(process.env.CSC_LINK || process.env.CSC_NAME);
+const env = { ...process.env };
+for (const key of [
+  'CSC_LINK',
+  'CSC_KEY_PASSWORD',
+  'CSC_NAME',
+  'APPLE_ID',
+  'APPLE_APP_SPECIFIC_PASSWORD',
+  'APPLE_TEAM_ID',
+  'APPLE_API_KEY',
+  'APPLE_API_KEY_ID',
+  'APPLE_API_ISSUER',
+  'APPLE_KEYCHAIN_PROFILE',
+]) {
+  if (env[key] !== undefined && env[key].trim() === '') {
+    delete env[key];
+  }
+}
+
+const hasMacCert = Boolean(env.CSC_LINK || env.CSC_NAME);
 const hasNotarizeCreds = Boolean(
-  (process.env.APPLE_ID && process.env.APPLE_APP_SPECIFIC_PASSWORD && process.env.APPLE_TEAM_ID)
-  || (process.env.APPLE_API_KEY && process.env.APPLE_API_KEY_ID && process.env.APPLE_API_ISSUER)
-  || process.env.APPLE_KEYCHAIN_PROFILE,
+  (env.APPLE_ID && env.APPLE_APP_SPECIFIC_PASSWORD && env.APPLE_TEAM_ID)
+  || (env.APPLE_API_KEY && env.APPLE_API_KEY_ID && env.APPLE_API_ISSUER)
+  || env.APPLE_KEYCHAIN_PROFILE,
 );
 
 const macSigningArgs = [];
@@ -70,7 +88,6 @@ const args = [
   ...extraArgs,
 ];
 
-const env = { ...process.env };
 if (process.platform !== 'darwin' && env.CSC_IDENTITY_AUTO_DISCOVERY === undefined) {
   env.CSC_IDENTITY_AUTO_DISCOVERY = 'false';
 }
