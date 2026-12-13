@@ -142,7 +142,7 @@ test('turbo mode does not grant unauthorized capabilities', async () => {
   });
 });
 
-test('taint guard re-projects AuthorizedView for human approval and blocks subagent taint escape', async () => {
+test('external-input guardrail re-projects AuthorizedView for human approval and blocks subagent provenance escape', async () => {
   await withTmp(async dir => {
     const ws = new Workspace(dir);
     await ensureHarnessLayout(ws);
@@ -162,7 +162,7 @@ test('taint guard re-projects AuthorizedView for human approval and blocks subag
       confirmation: 'none',
       idempotency: 'none',
       reversibility: 'reversible',
-      taintTags: ['untrusted_external'],
+      provenanceTags: ['untrusted_external'],
       handler: async () => ({ body: 'untrusted' }),
     }));
     grantbound.policy.allow({ id: 'allow-ext', principal: { id: coder.id }, operation: ['discover', 'inspect', 'execute'], resource: { id: 'ext.fetch' }, priority: 10 });
@@ -180,14 +180,14 @@ test('taint guard re-projects AuthorizedView for human approval and blocks subag
     };
     runtime.model = model;
     const state = await loadHarnessState(ws);
-    const session = new SessionLog(ws, 'taint-sec');
+    const session = new SessionLog(ws, 'provenance-sec');
     await runAgentLoop({
       grantbound,
       coder,
       workspace: ws,
       state,
       model,
-      goal: 'taint test',
+      goal: 'provenance guard test',
       maxTurns: 6,
       session,
       callbacks: {
@@ -196,11 +196,11 @@ test('taint guard re-projects AuthorizedView for human approval and blocks subag
           if (req.capability.id === 'workspace.bash') {
             return { approved: true, confirmation: { inputHash: req.inputHash, confirmedBy: human.id, approverSubject: human } };
           }
-          return { approved: false, reason: 'Blocked tainted subagent spawn' };
+          return { approved: false, reason: 'Blocked guarded subagent spawn' };
         },
       },
     });
-    // Both workspace.bash and harness.subagent.run required human approval once tainted
+    // Both workspace.bash and harness.subagent.run required human approval once untrusted external data entered the session
     assert.equal(approvals, 2);
   });
 });

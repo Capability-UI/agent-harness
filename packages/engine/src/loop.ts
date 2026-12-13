@@ -126,7 +126,7 @@ export async function runAgentLoop(options: {
   callbacks?: LoopCallbacks;
   hooks?: LifecycleHooks;
   initialMessages?: ChatMessage[];
-  initialTaint?: string[];
+  initialProvenance?: string[];
   maxConsecutiveFailures?: number;
   tokenBudget?: number;
 }): Promise<LoopResult> {
@@ -150,13 +150,13 @@ export async function runAgentLoop(options: {
     tokenBudget,
   } = options;
 
-  const sessionTaint = new Set<string>(options.initialTaint ?? []);
-  const taintKey = () => [...sessionTaint].sort().join(',');
+  const sessionProvenance = new Set<string>(options.initialProvenance ?? []);
+  const provenanceKey = () => [...sessionProvenance].sort().join(',');
   const usage = { inputTokens: 0, outputTokens: 0, cachedTokens: 0 };
 
-  // Re-project AuthorizedView on demand so actionTokens and obligations always reflect live policies & taint
+  // Re-project AuthorizedView on demand so actionTokens and obligations always reflect live policies & provenance
   const projectView = async () => {
-    const tKey = taintKey();
+    const pKey = provenanceKey();
     const view = await grantbound.project({
       subject: coder,
       goal,
@@ -165,18 +165,18 @@ export async function runAgentLoop(options: {
         channel,
         workspace: workspace.root,
         sessionId: session.id,
-        taint: [...sessionTaint],
+        provenance: [...sessionProvenance],
         onBehalfOf,
       },
     });
     const byId = new Map<string, AuthorizedCapability>();
     for (const cap of view.capabilities) byId.set(cap.id, cap);
-    return { view, byId, tools: view.capabilities.map(toToolSpec), taintKey: tKey };
+    return { view, byId, tools: view.capabilities.map(toToolSpec), provenanceKey: pKey };
   };
 
   let projectedView = await projectView();
   const ensureFreshView = async () => {
-    if (projectedView.view.policyVersion !== grantbound.policy.version() || projectedView.taintKey !== taintKey()) {
+    if (projectedView.view.policyVersion !== grantbound.policy.version() || projectedView.provenanceKey !== provenanceKey()) {
       projectedView = await projectView();
     }
     return projectedView;
@@ -203,7 +203,7 @@ export async function runAgentLoop(options: {
       return { text: lastText, turns: turn - 1, stopReason: 'budget_exceeded', sessionId: session.id, usage };
     }
 
-    // Re-project if policy version or session taint changed
+    // Re-project if policy version or session provenance changed
     await ensureFreshView();
 
     const compacted = await compactMessages(messages);
@@ -258,7 +258,7 @@ export async function runAgentLoop(options: {
         call,
         channel,
         onBehalfOf,
-        sessionTaint,
+        sessionProvenance,
         authorizedCap: projectedView.byId.get(call.name),
         refreshView: ensureFreshView,
         checkpoints,
@@ -286,7 +286,6 @@ export async function runAgentLoop(options: {
       }
     }
   }
-
   await session.append({ kind: 'stop', at: nowIso(), reason: 'max_turns' });
   return { text: lastText, turns: maxTurns, stopReason: 'max_turns', sessionId: session.id, usage };
 }
@@ -301,7 +300,7 @@ async function dispatchTool(options: {
   call: ToolCall;
   channel: string;
   onBehalfOf?: { id: string; type: ActorType };
-  sessionTaint: Set<string>;
+  sessionProvenance: Set<string>;
   authorizedCap?: AuthorizedCapability;
   refreshView: () => Promise<{ byId: Map<string, AuthorizedCapability> }>;
   checkpoints?: CheckpointManager;
@@ -319,7 +318,7 @@ async function dispatchTool(options: {
     call,
     channel,
     onBehalfOf,
-    sessionTaint,
+    sessionProvenance,
     refreshView,
     checkpoints,
     signal,
@@ -353,7 +352,7 @@ async function dispatchTool(options: {
     channel,
     workspace: workspace.root,
     sessionId: session.id,
-    taint: [...sessionTaint],
+    provenance: [...sessionProvenance],
     onBehalfOf,
   };
 
@@ -443,10 +442,10 @@ async function dispatchTool(options: {
     checkpoints.bindReceipt(receipt.decision.requestId, receipt.id);
   }
 
-  // Propagate any taint tags from external MCP or restricted capabilities
+  // Propagate any provenance tags from external MCP or restricted capabilities
   const capObj = grantbound.getResource(call.name);
-  if (capObj?.taintTags) {
-    for (const tag of capObj.taintTags) sessionTaint.add(tag);
+  if (capObj?.provenanceTags) {
+    for (const tag of capObj.provenanceTags) sessionProvenance.add(tag);
   }
 
   let observation = formatObservation(receipt, result);

@@ -166,7 +166,7 @@ For Grantbound: L2 is execution sandbox + recursive invoke capability. L3 is mem
 
 **Skills:** Anthropic Agent Skills; SkillsBench (arXiv:2602.12670); SoK: Agentic Skills (arXiv:2602.20867); *Towards Secure Agent Skills* (arXiv:2604.02837). Progressive disclosure is the load pattern. Skills are a supply-chain and injection surface.
 
-**Security:** LITMUS (arXiv:2605.10779) behavioral jailbreaks in real OS; skill injection and entity wrapping beat direct prompts. AgentDojo-class observation-stream attacks. ceLLMate browser sandboxing. AEGIS-style control planes (capability manifest, taint, replay). Grantbound obligations and receipts are the local answer if we actually route every effect through them.
+**Security:** LITMUS (arXiv:2605.10779) behavioral jailbreaks in real OS; skill injection and entity wrapping beat direct prompts. AgentDojo-class observation-stream attacks. ceLLMate browser sandboxing. AEGIS-style control planes (capability manifest, provenance tracking, replay). Grantbound obligations and receipts are the local answer if we actually route every effect through them.
 
 **Eval:** HAL, AgencyBench, Terminal-Bench 2.x, VeRO (agents optimizing agents), NLAH (arXiv:2603.25723, harness logic as natural-language artifact), Meta-Harness (search over harness config).
 

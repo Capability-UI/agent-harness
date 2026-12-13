@@ -225,12 +225,12 @@ function describePolicy(policy: Policy): { category: PolicyCategory; label: stri
           ? `role:${principal.role}`
           : 'subject';
 
-  if (policy.id.startsWith('taint-guard-')) {
+  if (policy.id.startsWith('external-input-guard-')) {
     const capId = policy.resource.id;
     return {
       category: 'guardrail',
-      label: `Taint Guardrail: ${friendlyTarget(capId)}`,
-      description: `Escalates ${capId} to explicit human review whenever untrusted external data taints the chat.`,
+      label: `External-Input Guardrail: ${friendlyTarget(capId)}`,
+      description: `Escalates ${capId} to explicit human review whenever untrusted external data enters the chat.`,
     };
   }
   if (policy.id.includes('-cap-')) {

@@ -68,17 +68,17 @@ export function installDefaultResourcePolicies(grantbound: Grantbound, coderId: 
     priority: 100,
   });
 
-  // Information-flow taint guardrail: if session context is tainted by untrusted external data,
+  // Information-flow external-input guardrail: if session context carries untrusted external provenance,
   // require explicit human_review before running shell, exec, or spawning subagents for ANY agent
   // (priority 50 > normal 10 and > turbo 30 / session modes 22-35).
   for (const capId of ['workspace.bash', 'workspace.exec', 'harness.subagent.run']) {
     grantbound.policy.replace({
-      id: `taint-guard-${capId}`,
+      id: `external-input-guard-${capId}`,
       effect: 'allow',
       principal: { type: 'agent' },
       operation: 'execute',
       resource: { id: capId },
-      conditions: [conditions.taintPresent('untrusted_external')],
+      conditions: [conditions.provenancePresent('untrusted_external')],
       obligations: [requireHumanReview()],
       priority: 50,
     });
@@ -130,7 +130,7 @@ export function applyApprovalMode(grantbound: Grantbound, mode: ApprovalMode, su
     }
   } else if (mode === 'turbo') {
     // High-priority turbo allow without confirmation obligations, strictly scoped to GUARDED_CAPABILITIES
-    // (never `**`, so unauthorized/restricted capabilities remain denied; still below taint guard priority 50!)
+    // (never `**`, so unauthorized/restricted capabilities remain denied; still below external-input guard priority 50!)
     for (const capId of GUARDED_CAPABILITIES) {
       grantbound.policy.replace({
         id: `mode-turbo-${subjectId}-${capId}`,
@@ -162,9 +162,9 @@ export function clearSessionApprovalMode(
 
 /**
  * Express a per-chat approval mode purely as declarative Grantbound policies conditioned on
- * `context.sessionId === sessionId`, strictly below the priority-50 taint guardrail.
+ * `context.sessionId === sessionId`, strictly below the priority-50 external-input guardrail.
  *
- * Priority hierarchy (all < 50 taint guard):
+ * Priority hierarchy (all < 50 external-input guardrail):
  * - 10: base capability allow
  * - 20: workspace default mode (ask/allowlist)
  * - 22: per-chat `allowlist` mode (asks unless matched by workspace allowlist [25] or chat allowlist [26])
@@ -174,7 +174,7 @@ export function clearSessionApprovalMode(
  * - 30: workspace default `turbo` mode
  * - 32: per-chat `turbo` mode (auto-allows GUARDED_CAPABILITIES only)
  * - 35: per-chat `autonomous` mode (auto-allows all already-granted capabilities for subjectId)
- * - 50: external-input taint guard (always escalates shell/exec/subagent to human_review)
+ * - 50: external-input guardrail (always escalates shell/exec/subagent to human_review)
  */
 export function applySessionApprovalMode(
   grantbound: Grantbound,

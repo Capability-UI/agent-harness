@@ -1641,7 +1641,7 @@ export function SettingsPage({
                         />
                       </label>
                       <label className="field">
-                        <span>Priority <em className="muted">(higher wins; taint guard is 50)</em></span>
+                        <span>Priority <em className="muted">(higher wins; external-input guardrail is 50)</em></span>
                         <input
                           type="number"
                           value={newPolPriority}

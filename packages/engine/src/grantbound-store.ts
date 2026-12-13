@@ -159,7 +159,7 @@ export function openGrantboundStore(workspace: Workspace): GrantboundStore {
     'alter table gb_receipts add column on_behalf_of text',
     'alter table gb_receipts add column delegation_chain text',
     'alter table gb_receipts add column approved_by text',
-    'alter table gb_receipts add column taint text',
+    'alter table gb_receipts add column provenance text',
     'alter table gb_receipts add column reversible_by text',
     'alter table gb_delegation_grants add column parent_grant_id text',
     'alter table gb_delegation_grants add column max_depth integer not null default 0',

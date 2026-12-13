@@ -574,9 +574,9 @@ test('Policy catalog lists all active and removed policies with one-click restor
     assert.ok(initial.catalog.length >= 10, 'catalog should contain all built-in policies');
     assert.ok(initial.catalog.every(e => e.active), 'all initial catalog policies should be active');
     const writePolicyId = 'agent:coder-cap-workspace.write';
-    const taintPolicyId = 'taint-guard-workspace.bash';
+    const guardrailPolicyId = 'external-input-guard-workspace.bash';
     assert.ok(initial.catalog.some(e => e.id === writePolicyId && e.builtIn && e.category === 'capability'));
-    assert.ok(initial.catalog.some(e => e.id === taintPolicyId && e.builtIn && e.category === 'guardrail'));
+    assert.ok(initial.catalog.some(e => e.id === guardrailPolicyId && e.builtIn && e.category === 'guardrail'));
 
     // Remove a built-in policy: removed from active policies, stays visible in catalog with active=false
     const delRes = await fetch(`${srv.url}/api/policies/${encodeURIComponent(writePolicyId)}`, { method: 'DELETE' });
@@ -597,13 +597,13 @@ test('Policy catalog lists all active and removed policies with one-click restor
 
     // Remove two built-in policies and restore all defaults at once
     await fetch(`${srv.url}/api/policies/${encodeURIComponent(writePolicyId)}`, { method: 'DELETE' });
-    await fetch(`${srv.url}/api/policies/${encodeURIComponent(taintPolicyId)}`, { method: 'DELETE' });
+    await fetch(`${srv.url}/api/policies/${encodeURIComponent(guardrailPolicyId)}`, { method: 'DELETE' });
     const restoreAllRes = await fetch(`${srv.url}/api/policies/restore-defaults`, { method: 'POST' });
     assert.equal(restoreAllRes.status, 200);
     const restoreAllBody = await restoreAllRes.json() as { restored: number; catalog: PoliciesRes['catalog'] };
     assert.equal(restoreAllBody.restored, 2);
     assert.equal(restoreAllBody.catalog.find(e => e.id === writePolicyId)?.active, true);
-    assert.equal(restoreAllBody.catalog.find(e => e.id === taintPolicyId)?.active, true);
+    assert.equal(restoreAllBody.catalog.find(e => e.id === guardrailPolicyId)?.active, true);
 
     // Custom policy: add -> remove -> stays in catalog as inactive -> restore works
     const customId = 'custom-deny-exec-test';
