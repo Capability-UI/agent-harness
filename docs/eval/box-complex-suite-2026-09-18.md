@@ -2,7 +2,7 @@
 
 **Date:** Fri Sep 18, 2026  
 **Machine:** shared agent box (`/workspace`)  
-**Repo:** https://github.com/Capability-UI/agent-harness @ `ca051af`  
+**Repo:** https://github.com/Grantbound/agent-harness @ `ca051af`  
 **Node:** v22.23.2  
 **Live model (later the same day):** OpenRouter `openai/gpt-5.6-luna` (`--base-url https://openrouter.ai/api/v1`)
 

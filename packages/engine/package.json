@@ -17,6 +17,6 @@
     "test": "npm run build && node --test dist/test/*.test.js"
   },
   "dependencies": {
-    "@grantbound/core": "git+https://github.com/Capability-UI/Capability-UI.git#333de4f32cfd3b48a70a86b32fbc9770f1c05a9c"
+    "@grantbound/core": "git+https://github.com/Grantbound/grantbound.git#333de4f32cfd3b48a70a86b32fbc9770f1c05a9c"
   }
 }

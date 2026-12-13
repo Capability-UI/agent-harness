@@ -24,7 +24,7 @@ npx harness run "run the tests" --workspace . \
 
 Env vars `OPENAI_API_KEY`, `OPENAI_BASE_URL`, and `OPENAI_MODEL` work the same way. CLI flags override env.
 
-`package.json` depends on `@grantbound/core` as a **pinned git dependency** from the public repo (`git+https://github.com/Capability-UI/Capability-UI.git#<commit>`), so the harness builds standalone with no sibling `../Capability-UI` checkout. npm clones the pinned commit and runs Grantbound's `prepare` script to build it on install. Bump the SHA to update. (GitHub Packages `@grantbound/core@0.2.0` remains an option but requires a `read:packages` token even for public packages.)
+`package.json` depends on `@grantbound/core` as a **pinned git dependency** from the public repo (`git+https://github.com/Grantbound/grantbound.git#<commit>`), so the harness builds standalone with no sibling `../grantbound` checkout. npm clones the pinned commit and runs Grantbound's `prepare` script to build it on install. Bump the SHA to update. (GitHub Packages `@grantbound/core@0.2.0` remains an option but requires a `read:packages` token even for public packages.)
 
 ## Layout
 

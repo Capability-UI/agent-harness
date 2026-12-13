@@ -35,14 +35,14 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Capability-UI/agent-harness.git"
+    "url": "git+https://github.com/Grantbound/agent-harness.git"
   },
   "engines": {
     "node": ">=22.5"
   },
   "license": "MIT",
   "dependencies": {
-    "@grantbound/core": "git+https://github.com/Capability-UI/Capability-UI.git#333de4f32cfd3b48a70a86b32fbc9770f1c05a9c",
+    "@grantbound/core": "git+https://github.com/Grantbound/grantbound.git#333de4f32cfd3b48a70a86b32fbc9770f1c05a9c",
     "@grantbound/harness-engine": "*",
     "@grantbound/harness-server": "*",
     "@grantbound/harness-tui": "*"

@@ -14,7 +14,7 @@ import { promisify } from 'node:util';
 
 const execFileP = promisify(execFile);
 const HARNESS_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
-const REPO_CUI = join(HARNESS_ROOT, '..', 'Capability-UI');
+const REPO_GRANTBOUND = join(HARNESS_ROOT, '..', 'grantbound');
 const RESULTS = join(HARNESS_ROOT, 'research', 'results.tsv');
 const PROGRAM = join(HARNESS_ROOT, 'research', 'program.md');
 
@@ -30,10 +30,10 @@ async function sh(cmd, cwd = HARNESS_ROOT) {
 
 async function tryBuildAndTest() {
   try {
-    await sh('npm run build', REPO_CUI);
+    await sh('npm run build', REPO_GRANTBOUND);
     await sh('npm run build');
     await sh('npm test');
-    await sh('npm test', REPO_CUI);
+    await sh('npm test', REPO_GRANTBOUND);
     return true;
   } catch (error) {
     log(`build/test failed: ${String(error.stderr ?? error.message).slice(-300)}`);

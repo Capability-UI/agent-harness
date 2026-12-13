@@ -1,6 +1,6 @@
 # Grantbound Agent Harness
 
-A capability-governed coding agent and multi-surface studio in the family of Claude Code, Codex, and Pi—built with [`@grantbound/core`](https://github.com/Capability-UI/Capability-UI) as its sole operating model.
+A capability-governed coding agent and multi-surface studio in the family of Claude Code, Codex, and Pi—built with [`@grantbound/core`](https://github.com/Grantbound/grantbound) as its sole operating model.
 
 Every file read, write, edit, shell execution, memory entry, session log, external MCP tool, subagent delegation, generative UI card, and secret handle is governed by Grantbound's deny-by-default policy engine, cryptographically bound confirmations, and durable reversible receipts.
 
@@ -27,7 +27,7 @@ Every file read, write, edit, shell execution, memory entry, session log, extern
 ### From Source (Monorepo)
 
 ```bash
-git clone https://github.com/Capability-UI/agent-harness.git
+git clone https://github.com/Grantbound/agent-harness.git
 cd agent-harness
 npm install          # resolves pinned @grantbound/core dependency
 npm run build:all    # builds engine -> server -> tui -> gui -> desktop -> root CLI
@@ -289,7 +289,7 @@ EVAL_BATTERY=multiplts RESEARCH_ITERATIONS=4 node research/loop.mjs
 ## Documentation & Paper
 
 - **Technical Paper (Protocol + Harness)**: [grantbound.com/paper](https://grantbound.com/paper/)
-- **Grantbound Core Protocol**: [Capability-UI/Capability-UI](https://github.com/Capability-UI/Capability-UI)
+- **Grantbound Core Protocol**: [Grantbound/grantbound](https://github.com/Grantbound/grantbound)
 - **Worked example & design docs**: [docs/agent-via-cup.md](docs/agent-via-cup.md) · [docs/subagents.md](docs/subagents.md) · [docs/developer/overview.md](docs/developer/overview.md) · [docs/llm-agent-harness-research.md](docs/llm-agent-harness-research.md)
 
 ## License

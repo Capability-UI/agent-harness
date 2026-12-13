@@ -2,7 +2,7 @@
 
 This walkthrough shows **how the agent works on a single goal** and **how it evolves
 across sessions** as a user keeps working in the same workspace. Every tool call the
-model makes is mediated by the [Grantbound](https://github.com/Capability-UI/Capability-UI):
+model makes is mediated by the [Grantbound](https://github.com/Grantbound/grantbound):
 Grantbound decides *whether* a call is allowed, runs the handler, and emits a **receipt**.
 The harness owns the loop, the context it feeds the model, and the durable
 `.harness/` state that accumulates over time.

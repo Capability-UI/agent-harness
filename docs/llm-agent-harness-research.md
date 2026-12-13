@@ -204,7 +204,7 @@ Keel (`examples/agent-studio`) renders an authorized view. Copy the discipline (
 These close the research questions using the full corpus, not two papers in isolation:
 
 - **Product:** coding agent CLI (`harness`), same job as Claude Code, Codex, Pi, and Prime Agent. Grantbound is the tool and policy kernel; this repo owns the loop.
-- **Grantbound install:** `file:../Capability-UI` in this workspace (same as Grantbound examples). Later consumers use GitHub Packages `@grantbound/core@0.2.0`. No submodule, no vendored Grantbound source.
+- **Grantbound install:** `file:../grantbound` in this workspace (same as Grantbound examples). Later consumers use GitHub Packages `@grantbound/core@0.2.0`. No submodule, no vendored Grantbound source.
 - **Continual Harness:** persist \(\mathcal{H}\) on disk and let the worker edit it through Grantbound. No automatic Refiner in v1. Continual Harness helps strong models and hurts weak ones; LITMUS makes unreceipted skill writes an injection surface. Prime Agent's Refiner is v2 (`--refine`, subject `agent:refiner`).
 - **Context vs RLM:** v1 uses files, observation caps, and observation masking (Complexity Trap, context rot, OpenAI AGENTS.md map, Anthropic progressive disclosure). `src/repl.ts` is a reserved RLM interface, not a live REPL. Prompt-only RLM; no RLM training in this repo.
 - **Provider:** OpenAI-compatible `/chat/completions` (`OPENAI_API_KEY`, optional `OPENAI_BASE_URL` / `OPENAI_MODEL`).
@@ -262,4 +262,4 @@ These close the research questions using the full corpus, not two papers in isol
 
 ### In-tree Grantbound
 
-- Capability-UI `README.md`, `docs/docs/foundations/mental-model.md`, `docs/docs/foundations/agent-neutrality.md`, `docs/docs/runtimes/agent-resources.md`, `src/runtime.ts`
+- Grantbound `README.md`, `docs/docs/foundations/mental-model.md`, `docs/docs/foundations/agent-neutrality.md`, `docs/docs/runtimes/agent-resources.md`, `src/runtime.ts`

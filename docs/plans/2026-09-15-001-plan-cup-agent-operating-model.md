@@ -2,7 +2,7 @@
 
 **Status:** proposal · **Date:** 2026-09-15
 
-Make the [Grantbound](https://github.com/Capability-UI/Capability-UI)
+Make the [Grantbound](https://github.com/Grantbound/grantbound)
 the single data model, permission set, and audit trail for the entire harness:
 
 1. **Everything the agent creates becomes a Grantbound resource** with strict, deny-by-default policies.
@@ -14,7 +14,7 @@ the single data model, permission set, and audit trail for the entire harness:
 ## Implementation status
 
 **Landed on `main` (tested):**
-- **SQLite persistence in Grantbound core** — `GRANTBOUND_SQLITE_SCHEMA`, `openNodeSqlite` (over Node's built-in `node:sqlite`, zero deps), and `SqliteGrantboundPersistence` implementing `GrantboundPersistence`. *(Capability-UI)*
+- **SQLite persistence in Grantbound core** — `GRANTBOUND_SQLITE_SCHEMA`, `openNodeSqlite` (over Node's built-in `node:sqlite`, zero deps), and `SqliteGrantboundPersistence` implementing `GrantboundPersistence`. *(Grantbound)*
 - **`.harness/grantbound.db`** — agent **memory** and **sessions** moved into SQLite keyed by subject, plus a persisted **receipt sink**; the read **access model** is enforced (`src/grantbound-store.ts`).
 - **Reusable subagents** — `harness subagent create | list | run`, saved prompt + subject-keyed memory, and **Grantbound-scoped capabilities** (`src/subagent.ts`, `allowCapabilitiesFor`). See [docs/subagents.md](../subagents.md).
 
