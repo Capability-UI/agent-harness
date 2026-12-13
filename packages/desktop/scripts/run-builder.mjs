@@ -92,8 +92,14 @@ const args = [
   ...extraArgs,
 ];
 
-if (process.platform !== 'darwin' && env.CSC_IDENTITY_AUTO_DISCOVERY === undefined) {
-  env.CSC_IDENTITY_AUTO_DISCOVERY = 'false';
+if (process.platform !== 'darwin') {
+  if (!env.WIN_CSC_LINK) {
+    delete env.CSC_LINK;
+    delete env.CSC_KEY_PASSWORD;
+  }
+  if (env.CSC_IDENTITY_AUTO_DISCOVERY === undefined) {
+    env.CSC_IDENTITY_AUTO_DISCOVERY = 'false';
+  }
 }
 
 const res = spawnSync(process.execPath, args, {
