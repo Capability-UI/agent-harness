@@ -27,7 +27,6 @@
   "build": {
     "appId": "dev.grantbound.studio",
     "productName": "Grantbound Studio",
-    "executableName": "grantbound-studio",
     "npmRebuild": false,
     "directories": {
       "output": "release"
@@ -82,6 +81,7 @@
       "allowToChangeInstallationDirectory": true
     },
     "linux": {
+      "executableName": "grantbound-studio",
       "category": "Development",
       "maintainer": "Grantbound <hello@grantbound.com>",
       "artifactName": "grantbound-studio-linux-${arch}.${ext}",
