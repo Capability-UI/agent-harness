@@ -28,7 +28,7 @@ export class AnthropicModel implements LanguageModel {
 
   constructor(private readonly options: AnthropicConfig) {
     this.baseUrl = (options.baseUrl ?? 'https://api.anthropic.com').replace(/\/$/, '');
-    this.model = options.model ?? 'claude-sonnet-4-20250514';
+    this.model = options.model ?? 'claude-opus-5-5';
     this.maxTokens = options.maxTokens ?? 8192;
   }
 

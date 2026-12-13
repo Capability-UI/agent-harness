@@ -29,7 +29,62 @@ export interface DetectedVoiceBinaryDto {
   binary: string;
   label: string;
   available: boolean;
+  path?: string;
   version?: string;
+}
+
+export type VoiceInstallPhase =
+  | 'idle'
+  | 'preparing'
+  | 'installing-runtime'
+  | 'downloading-model'
+  | 'configuring'
+  | 'done'
+  | 'error';
+
+export interface VoiceInstallProgressDto {
+  modelId: string;
+  phase: VoiceInstallPhase;
+  percent: number;
+  downloadedBytes?: number;
+  totalBytes?: number;
+  message: string;
+  error?: string;
+  startedAt: string;
+  updatedAt: string;
+}
+
+export interface VoiceModelStatusDto {
+  id: string;
+  name: string;
+  provider: string;
+  kind: string;
+  sizeLabel: string;
+  description: string;
+  recommended: boolean;
+  supported: boolean;
+  unsupportedReason?: string;
+  installed: boolean;
+  active: boolean;
+  canDelete: boolean;
+  installedBytes?: number;
+  modelPath?: string;
+  binaryPath?: string;
+}
+
+export interface VoiceModelsSnapshotDto {
+  models: VoiceModelStatusDto[];
+  activeJob: VoiceInstallProgressDto | null;
+  prerequisites: {
+    platform: string;
+    arch: string;
+    brew: string | null;
+    uv: string | null;
+    python3: string | null;
+    whisperCli: string | null;
+    parakeetMlx: string | null;
+    mlxWhisper: string | null;
+  };
 }
 
 export interface ModeMeta {

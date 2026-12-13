@@ -412,7 +412,7 @@ export function resolveModelConfig(overrides?: Partial<ModelConfig>, workspaceRo
       provider: 'anthropic',
       apiKey,
       baseUrl: overrides?.baseUrl ?? process.env.ANTHROPIC_BASE_URL ?? (saved.provider === 'anthropic' ? saved.baseUrl : undefined) ?? 'https://api.anthropic.com',
-      model: overrides?.model ?? process.env.ANTHROPIC_MODEL ?? (saved.provider === 'anthropic' ? saved.model : undefined) ?? 'claude-sonnet-4-20250514',
+      model: overrides?.model ?? process.env.ANTHROPIC_MODEL ?? (saved.provider === 'anthropic' ? saved.model : undefined) ?? 'claude-opus-5-5',
     };
   }
   const apiKey =

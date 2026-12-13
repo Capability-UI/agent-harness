@@ -1,11 +1,18 @@
 import assert from 'node:assert/strict';
+import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import {
   CliModel,
   createModel,
+  deleteVoiceModel,
+  installVoiceModel,
+  listVoiceModels,
   parseCliToolCalls,
   tokenizeCommandTemplate,
   transcribeAudio,
+  voiceVenvBinDir,
   type ToolSpec,
 } from '../src/index.js';
 
@@ -183,3 +190,57 @@ test('transcribeAudio supports local HTTP (Parakeet/Cohere/Whisper), local CLI, 
   assert.ok(customArgs[0]?.endsWith('.wav'));
   assert.equal(customResult.text, 'Transcribed via parakeet-mlx');
 });
+
+test('voice-installer lists platform-aware models, downloads whisper.cpp weights with progress, and deletes cleanly', async () => {
+  const cfgDir = await mkdtemp(join(tmpdir(), 'gb-voice-inst-'));
+  const env: NodeJS.ProcessEnv = { ...process.env, GRANTBOUND_CONFIG_DIR: cfgDir };
+  try {
+    // Platform support check: MLX models supported on darwin/arm64, unsupported on linux/x64
+    const macModels = listVoiceModels(undefined, { env, platform: 'darwin', arch: 'arm64' });
+    assert.equal(macModels.find(m => m.id === 'parakeet-mlx-v2')?.supported, true);
+    assert.equal(macModels.find(m => m.id === 'parakeet-mlx-v2')?.recommended, true);
+    const linuxModels = listVoiceModels(undefined, { env, platform: 'linux', arch: 'x64' });
+    assert.equal(linuxModels.find(m => m.id === 'parakeet-mlx-v2')?.supported, false);
+    assert.equal(linuxModels.find(m => m.id === 'whisper-cpp-base-en')?.supported, true);
+
+    // Put a fake whisper-cli binary in managed venv bin so resolveVoiceBinary finds it
+    const binDir = voiceVenvBinDir(env, 'linux');
+    await mkdir(binDir, { recursive: true });
+    const fakeCli = join(binDir, 'whisper-cli');
+    await writeFile(fakeCli, '#!/bin/sh\necho ok\n', 'utf8');
+    await chmod(fakeCli, 0o755);
+
+    const payload = Buffer.alloc(4096, 0x41);
+    const phases: string[] = [];
+    const voiceCfg = await installVoiceModel('whisper-cpp-base-en', {
+      env,
+      platform: 'linux',
+      arch: 'x64',
+      fetchFn: (async () => new Response(payload, {
+        status: 200,
+        headers: { 'content-length': String(payload.length) },
+      })) as typeof fetch,
+      onProgress: p => phases.push(p.phase),
+    });
+
+    assert.equal(voiceCfg.engine, 'local-cli');
+    assert.equal(voiceCfg.binaryPath, fakeCli);
+    assert.ok(voiceCfg.modelPath?.endsWith('ggml-base.en.bin'));
+    assert.ok(phases.includes('downloading-model'));
+    assert.ok(phases.includes('done'));
+
+    const afterInstall = listVoiceModels(voiceCfg, { env, platform: 'linux', arch: 'x64' });
+    const installedEntry = afterInstall.find(m => m.id === 'whisper-cpp-base-en');
+    assert.equal(installedEntry?.installed, true);
+    assert.equal(installedEntry?.active, true);
+    assert.equal(installedEntry?.installedBytes, 4096);
+
+    const deleted = await deleteVoiceModel('whisper-cpp-base-en', { env });
+    assert.equal(deleted, true);
+    const afterDelete = listVoiceModels(voiceCfg, { env, platform: 'linux', arch: 'x64' });
+    assert.equal(afterDelete.find(m => m.id === 'whisper-cpp-base-en')?.installed, false);
+  } finally {
+    await rm(cfgDir, { recursive: true, force: true });
+  }
+});
+

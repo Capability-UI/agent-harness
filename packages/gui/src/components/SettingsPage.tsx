@@ -1,5 +1,5 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { apiFetch, formatCapabilityLabel, formatRelativeTime } from '../api';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { apiFetch, apiJson, formatCapabilityLabel, formatRelativeTime } from '../api';
 import { startWavRecording, type ActiveRecording } from '../audio';
 import type { AuthorizedViewDto } from '../grantbound-renderer';
 import {
@@ -19,6 +19,9 @@ import {
   type VarDto,
   type VoiceConfigDto,
   type VoiceEngineKind,
+  type VoiceInstallProgressDto,
+  type VoiceModelsSnapshotDto,
+  type VoiceModelStatusDto,
 } from '../types';
 import { AllowlistEditor } from './AllowlistEditor';
 import {
@@ -66,6 +69,7 @@ interface SettingsPageProps {
   secrets: SecretMetaDto[];
   vars: VarDto[];
   onUpdateSettings: (patch: SettingsUpdatePatch) => Promise<void>;
+  onRefreshSettings: () => Promise<void>;
   onCreateAllowlistRule: Parameters<typeof AllowlistEditor>[0]['onCreateRule'];
   onUpdateAllowlistRule: Parameters<typeof AllowlistEditor>[0]['onUpdateRule'];
   onDeleteAllowlistRule: Parameters<typeof AllowlistEditor>[0]['onDeleteRule'];
@@ -81,11 +85,37 @@ interface SettingsPageProps {
   onRevokeDelegation: (id: string) => Promise<void>;
 }
 
-const MODEL_PRESETS: Record<ProviderKind, string[]> = {
-  anthropic: ['claude-sonnet-4-5', 'claude-opus-4-1', 'claude-haiku-3-5'],
-  openai: ['gpt-4.1', 'gpt-4.1-mini', 'o3', 'o4-mini'],
-  'claude-cli': ['sonnet', 'opus', 'haiku'],
-  'codex-cli': ['gpt-5-codex', 'o3', 'o4-mini'],
+interface ModelPreset {
+  id: string;
+  hint: string;
+}
+
+const MODEL_PRESETS: Record<ProviderKind, ModelPreset[]> = {
+  anthropic: [
+    { id: 'claude-opus-5-5', hint: 'Claude Opus 5.5 — Recommended for agentic coding & knowledge work (1M ctx)' },
+    { id: 'claude-fable-5-2', hint: 'Claude Fable 5.2 — Flagship for demanding reasoning & long-horizon tasks (1M ctx)' },
+    { id: 'claude-sonnet-5-5', hint: 'Claude Sonnet 5.5 — Best balance of speed and intelligence (1M ctx)' },
+    { id: 'claude-haiku-5-5', hint: 'Claude Haiku 5.5 — Fastest for high-volume, latency-sensitive tasks (1M ctx)' },
+  ],
+  openai: [
+    { id: 'gpt-6.3-astra', hint: 'GPT-6.3 Astra — Flagship for complex reasoning & coding (1.05M ctx)' },
+    { id: 'gpt-6.2-sol', hint: 'GPT-6.2 Sol — Everyday coding & agents at scale (1.05M ctx)' },
+    { id: 'gpt-6.1-terra', hint: 'GPT-6.1 Terra — Fast, efficient visual reasoning & writing (1.05M ctx)' },
+    { id: 'gpt-6-luna', hint: 'GPT-6 Luna — Most efficient for focused, high-volume tasks (1.05M ctx)' },
+  ],
+  'claude-cli': [
+    { id: 'opus', hint: 'Recommended coding default (resolves to Claude Opus 5.5)' },
+    { id: 'fable', hint: 'Hardest & longest-running tasks (resolves to Claude Fable 5.2)' },
+    { id: 'sonnet', hint: 'Lighter, well-scoped tasks (resolves to Claude Sonnet 5.5)' },
+    { id: 'haiku', hint: 'Fast & efficient simple tasks (resolves to Claude Haiku 5.5)' },
+    { id: 'opusplan', hint: 'Uses Opus during planning, switches to Sonnet for execution' },
+  ],
+  'codex-cli': [
+    { id: 'gpt-6.3-astra', hint: 'GPT-6.3 Astra — Flagship for hardest end-to-end coding & debugging' },
+    { id: 'gpt-6.2-sol', hint: 'GPT-6.2 Sol — Everyday coding default (500K ctx)' },
+    { id: 'gpt-6.1-terra', hint: 'GPT-6.1 Terra — Fast, efficient coding & visual tasks' },
+    { id: 'gpt-6-luna', hint: 'GPT-6 Luna — Most efficient for focused, high-volume coding' },
+  ],
 };
 
 interface VoicePreset {
@@ -186,6 +216,7 @@ export function SettingsPage({
   secrets,
   vars,
   onUpdateSettings,
+  onRefreshSettings,
   onCreateAllowlistRule,
   onUpdateAllowlistRule,
   onDeleteAllowlistRule,
@@ -225,6 +256,12 @@ export function SettingsPage({
   const [voiceTestState, setVoiceTestState] = useState<'idle' | 'recording' | 'transcribing'>('idle');
   const [voiceTestResult, setVoiceTestResult] = useState<string | null>(null);
   const testRecorderRef = useRef<ActiveRecording | null>(null);
+
+  // 1-Click Local Voice Model catalog & download progress
+  const [voiceModels, setVoiceModels] = useState<VoiceModelStatusDto[]>([]);
+  const [voiceJob, setVoiceJob] = useState<VoiceInstallProgressDto | null>(null);
+  const [busyVoiceModelId, setBusyVoiceModelId] = useState<string | null>(null);
+  const lastCompletedJobRef = useRef<string | null>(null);
 
   // Collapsible AuthorizedView inside Permissions tab
   const [showCapabilities, setShowCapabilities] = useState(false);
@@ -285,10 +322,108 @@ export function SettingsPage({
     };
   }, []);
 
-  const flash = (msg: string) => {
+  const flash = useCallback((msg: string) => {
     setFormError(null);
     setSavedToast(msg);
     setTimeout(() => setSavedToast(null), 2600);
+  }, []);
+
+  const refreshVoiceModels = useCallback(async () => {
+    try {
+      const snap = await apiJson<VoiceModelsSnapshotDto>('/api/voice/models');
+      setVoiceModels(snap.models ?? []);
+      setVoiceJob(snap.activeJob ?? null);
+      if (snap.activeJob?.phase === 'done') {
+        const key = `${snap.activeJob.modelId}:${snap.activeJob.updatedAt}`;
+        if (lastCompletedJobRef.current !== key) {
+          lastCompletedJobRef.current = key;
+          await onRefreshSettings();
+          flash(snap.activeJob.message || 'Voice model installed and configured.');
+        }
+      }
+    } catch {
+      // ignore transient network failure
+    }
+  }, [flash, onRefreshSettings]);
+
+  useEffect(() => {
+    if (activeTab === 'voice') {
+      void refreshVoiceModels();
+    }
+  }, [activeTab, refreshVoiceModels]);
+
+  const isVoiceJobRunning = Boolean(
+    voiceJob && ['preparing', 'installing-runtime', 'downloading-model', 'configuring'].includes(voiceJob.phase),
+  );
+
+  useEffect(() => {
+    if (!isVoiceJobRunning) return;
+    const timer = window.setInterval(() => {
+      void refreshVoiceModels();
+    }, 800);
+    return () => window.clearInterval(timer);
+  }, [isVoiceJobRunning, refreshVoiceModels]);
+
+  const handleInstallVoiceModel = async (modelId: string) => {
+    setFormError(null);
+    setBusyVoiceModelId(modelId);
+    try {
+      const res = await apiFetch('/api/voice/models/install', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ modelId, autoConfigure: true }),
+      });
+      const data = await res.json().catch(() => ({})) as { job?: VoiceInstallProgressDto; error?: string };
+      if (!res.ok) throw new Error(data.error ?? `HTTP ${res.status}`);
+      if (data.job) setVoiceJob(data.job);
+      await refreshVoiceModels();
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Failed to start download');
+    } finally {
+      setBusyVoiceModelId(null);
+    }
+  };
+
+  const handleCancelVoiceInstall = async () => {
+    await apiFetch('/api/voice/models/cancel', { method: 'POST' }).catch(() => {});
+    await refreshVoiceModels();
+  };
+
+  const handleUseVoiceModel = async (m: VoiceModelStatusDto) => {
+    setFormError(null);
+    setBusyVoiceModelId(m.id);
+    try {
+      const res = await apiFetch('/api/voice/models/use', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ modelId: m.id }),
+      });
+      const data = await res.json().catch(() => ({})) as { models?: VoiceModelStatusDto[]; error?: string };
+      if (!res.ok) throw new Error(data.error ?? `HTTP ${res.status}`);
+      if (data.models) setVoiceModels(data.models);
+      await onRefreshSettings();
+      flash(`Switched dictation to ${m.name}.`);
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Failed to switch voice model');
+    } finally {
+      setBusyVoiceModelId(null);
+    }
+  };
+
+  const handleDeleteVoiceModel = async (m: VoiceModelStatusDto) => {
+    setFormError(null);
+    setBusyVoiceModelId(m.id);
+    try {
+      const res = await apiFetch(`/api/voice/models/${encodeURIComponent(m.id)}`, { method: 'DELETE' });
+      const data = await res.json().catch(() => ({})) as { models?: VoiceModelStatusDto[]; error?: string };
+      if (!res.ok) throw new Error(data.error ?? `HTTP ${res.status}`);
+      if (data.models) setVoiceModels(data.models);
+      flash(`Removed downloaded files for ${m.name}.`);
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Failed to remove voice model');
+    } finally {
+      setBusyVoiceModelId(null);
+    }
   };
 
   const isCliProvider = provider === 'claude-cli' || provider === 'codex-cli';
@@ -645,12 +780,12 @@ export function SettingsPage({
                       onChange={e => setModel(e.target.value)}
                       placeholder={
                         provider === 'anthropic'
-                          ? 'claude-sonnet-4-5'
+                          ? 'claude-opus-5-5'
                           : provider === 'openai'
-                            ? 'gpt-4.1'
+                            ? 'gpt-6.2-sol'
                             : provider === 'claude-cli'
-                              ? 'sonnet (or leave blank)'
-                              : 'gpt-5-codex (or leave blank)'
+                              ? 'opus (or leave blank)'
+                              : 'gpt-6.2-sol (or leave blank)'
                       }
                     />
                   </label>
@@ -660,12 +795,13 @@ export function SettingsPage({
                   <span className="muted-tiny">Presets:</span>
                   {MODEL_PRESETS[provider].map(p => (
                     <button
-                      key={p}
+                      key={p.id}
                       type="button"
-                      className={`chip-btn ${model === p ? 'active' : ''}`}
-                      onClick={() => setModel(p)}
+                      title={p.hint}
+                      className={`chip-btn ${model === p.id ? 'active' : ''}`}
+                      onClick={() => setModel(p.id)}
                     >
-                      {p}
+                      {p.id}
                     </button>
                   ))}
                 </div>
@@ -833,23 +969,133 @@ export function SettingsPage({
             </div>
           )}
 
-          {/* VOICE & DICTATION (Local Parakeet / Cohere / Whisper / CLI / Browser) */}
+          {/* VOICE & DICTATION (1-Click Download + Parakeet / Cohere / Whisper / CLI / Browser) */}
           {activeTab === 'voice' && (
             <div className="stack-list">
               <div className="callout-info">
                 <MicIcon size={16} />
                 <div>
-                  <strong>Private, local microphone dictation</strong>
+                  <strong>Private, local microphone dictation — 1-click setup</strong>
                   <p>
-                    Click the microphone button in the chat composer (or press <code>Alt+M</code>) to record 16 kHz mono WAV
-                    audio and transcribe locally using <strong>NVIDIA Parakeet</strong>, <strong>Cohere</strong>,{' '}
-                    <strong>Whisper.cpp / Faster-Whisper / MLX Whisper</strong>, or any custom local speech command.
+                    Click <strong>Download &amp; Configure</strong> on any local speech model below to install its runtime
+                    and model weights directly inside Grantbound Studio (no terminal required), then use the microphone
+                    button in chat or press <code>Alt+M</code>.
                   </p>
                 </div>
               </div>
 
+              {voiceJob && isVoiceJobRunning && (
+                <div className="voice-progress-wrap">
+                  <div className="voice-progress-head">
+                    <strong>{voiceJob.message}</strong>
+                    <div className="row-actions">
+                      <span className="badge mono">{voiceJob.percent}%</span>
+                      <button type="button" className="btn subtle" onClick={() => void handleCancelVoiceInstall()}>
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                  <div className="progress-track">
+                    <div className="progress-fill" style={{ width: `${Math.max(4, voiceJob.percent)}%` }} />
+                  </div>
+                </div>
+              )}
+
+              {voiceJob && voiceJob.phase === 'error' && voiceJob.error && (
+                <div className="alert-error">
+                  <strong>Setup error ({voiceJob.modelId}):</strong> {voiceJob.error}
+                </div>
+              )}
+
               <div className="section-subhead">
-                <span>Quick-Select Local Speech Presets</span>
+                <span>One-Click Local Speech Models</span>
+                <span className="muted-tiny">Downloaded to ~/.config/grantbound/voice/ and auto-configured</span>
+              </div>
+              <div className="card-grid">
+                {voiceModels.map(m => {
+                  const isInstallingThis = isVoiceJobRunning && voiceJob?.modelId === m.id;
+                  const isBusy = isVoiceJobRunning || busyVoiceModelId === m.id;
+                  return (
+                    <div
+                      key={m.id}
+                      className={`panel-card voice-model-card ${m.active ? 'active-card' : ''} ${!m.supported ? 'unsupported' : ''}`}
+                    >
+                      <div className="form-stack">
+                        <div className="panel-card-header">
+                          <div className="connector-title-wrap">
+                            <span className={`status-dot ${m.active ? 'ok' : m.installed ? 'warn' : 'off'}`} />
+                            <strong>{m.name}</strong>
+                          </div>
+                          <div className="row-actions">
+                            {m.recommended && <span className="badge allow">Recommended</span>}
+                            <span className="badge mono">{m.sizeLabel}</span>
+                          </div>
+                        </div>
+                        <p className="card-desc">{m.description}</p>
+                      </div>
+
+                      <div className="voice-model-footer">
+                        <div className="row-actions">
+                          <span className="badge">{m.provider}</span>
+                          {m.active ? (
+                            <span className="badge allow">Active</span>
+                          ) : m.installed ? (
+                            <span className="badge">Installed</span>
+                          ) : null}
+                        </div>
+                        <div className="row-actions">
+                          {m.canDelete && !isVoiceJobRunning && (
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              title="Delete downloaded model files"
+                              disabled={isBusy}
+                              onClick={() => void handleDeleteVoiceModel(m)}
+                            >
+                              <TrashIcon size={13} />
+                            </button>
+                          )}
+                          {!m.supported ? (
+                            <button type="button" className="btn subtle" disabled title={m.unsupportedReason}>
+                              {m.unsupportedReason ?? 'Unsupported'}
+                            </button>
+                          ) : isInstallingThis ? (
+                            <button type="button" className="btn subtle" disabled>
+                              Installing ({voiceJob?.percent ?? 0}%)…
+                            </button>
+                          ) : m.active ? (
+                            <button type="button" className="btn subtle" disabled>
+                              Active
+                            </button>
+                          ) : m.installed ? (
+                            <button
+                              type="button"
+                              className="btn primary"
+                              disabled={isBusy}
+                              onClick={() => void handleUseVoiceModel(m)}
+                            >
+                              Use Model
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="btn primary"
+                              disabled={isBusy}
+                              onClick={() => void handleInstallVoiceModel(m.id)}
+                            >
+                              Download &amp; Configure
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="section-subhead">
+                <span>External HTTP Servers &amp; Manual Presets</span>
+                <span className="muted-tiny">For Cohere Transcribe, Speaches, NIM, or your own server</span>
               </div>
               <div className="card-grid">
                 {VOICE_PRESETS.map(p => (

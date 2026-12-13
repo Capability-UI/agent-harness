@@ -640,3 +640,44 @@ test('Policy catalog lists all active and removed policies with one-click restor
   }
 });
 
+test('Voice model catalog API lists curated local models and supports 1-click configure/use', async () => {
+  const root = join(tmpdir(), `harness-voicemod-${randomUUID()}`);
+  const cfgDir = join(tmpdir(), `harness-voicemod-cfg-${randomUUID()}`);
+  await mkdir(root, { recursive: true });
+  await mkdir(cfgDir, { recursive: true });
+  const prevCfgDir = process.env.GRANTBOUND_CONFIG_DIR;
+  process.env.GRANTBOUND_CONFIG_DIR = cfgDir;
+  const controller = await HarnessSessionController.create({ workspaceDir: root, approvalMode: 'ask' });
+  const srv = await startHarnessServer(controller, { port: 0, authToken: '' });
+  try {
+    const snap = await (await fetch(`${srv.url}/api/voice/models`)).json() as {
+      models: Array<{ id: string; installed: boolean; active: boolean }>;
+      activeJob: unknown;
+      prerequisites: { platform: string; arch: string };
+    };
+    assert.ok(snap.models.length >= 5);
+    assert.ok(snap.models.some(m => m.id === 'parakeet-mlx-v2'));
+    assert.ok(snap.models.some(m => m.id === 'whisper-cpp-base-en'));
+    assert.equal(snap.models.find(m => m.id === 'browser')?.installed, true);
+
+    // 1-click activate browser dictation via /api/voice/models/use
+    const useRes = await fetch(`${srv.url}/api/voice/models/use`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ modelId: 'browser' }),
+    });
+    assert.equal(useRes.status, 200);
+    const useBody = await useRes.json() as { models: Array<{ id: string; active: boolean }> };
+    assert.equal(useBody.models.find(m => m.id === 'browser')?.active, true);
+  } finally {
+    await srv.close();
+    controller.close();
+    if (prevCfgDir === undefined) delete process.env.GRANTBOUND_CONFIG_DIR;
+    else process.env.GRANTBOUND_CONFIG_DIR = prevCfgDir;
+    const { rm } = await import('node:fs/promises');
+    await rm(cfgDir, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+

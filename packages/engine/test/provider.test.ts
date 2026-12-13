@@ -113,7 +113,7 @@ test('resolveModelConfig uses env and defaults', () => {
     assert.deepEqual(resolveModelConfig(), {
       apiKey: 'env-key',
       baseUrl: 'https://api.openai.com/v1',
-      model: 'gpt-4.1-mini',
+      model: 'gpt-6.2-sol',
     });
   } finally {
     if (prevKey === undefined) delete process.env.OPENAI_API_KEY;

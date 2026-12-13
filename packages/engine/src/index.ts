@@ -84,12 +84,31 @@ export {
   transcribeAudio,
   detectLocalVoiceBinaries,
   tokenizeCommandTemplate,
+  resolveVoiceBinary,
+  voiceDataDir,
+  voiceModelsDir,
+  voiceVenvDir,
+  voiceVenvBinDir,
   type VoiceConfig,
   type VoiceEngineKind,
   type DetectedVoiceBinary,
   type TranscribeResult,
   type TranscribeOptions,
 } from './voice.js';
+export {
+  VOICE_MODEL_CATALOG,
+  detectVoicePrerequisites,
+  listVoiceModels,
+  getVoiceConfigForModel,
+  installVoiceModel,
+  deleteVoiceModel,
+  type VoiceInstallPhase,
+  type VoiceInstallProgress,
+  type VoiceModelDefinition,
+  type VoiceModelStatus,
+  type VoicePrerequisites,
+  type VoiceInstallerOptions,
+} from './voice-installer.js';
 export { compactMessages, estimateTokens, type CompactionOptions, type CompactionResult } from './compaction.js';
 export { createDefaultHooks, type DefaultHooksOptions } from './hooks.js';
 export { runEvaluatorSubagent, EVALUATOR_NAME } from './evaluator.js';
