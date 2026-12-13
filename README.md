@@ -1,13 +1,19 @@
 # Grantbound Agent Harness
 
-A capability-governed coding agent and multi-surface studio in the family of Claude Code, Codex, and Pi—built with [`@grantbound/core`](https://github.com/Grantbound/grantbound) as its sole operating model.
+A capability-governed coding agent and multi-surface studio in the family of Claude Code, Codex, and Pi, built directly off [`@grantbound/core`](https://github.com/Grantbound/grantbound) as its sole permission and operating model.
 
-Every file read, write, edit, shell execution, memory entry, session log, external MCP tool, subagent delegation, generative UI card, and secret handle is governed by Grantbound's deny-by-default policy engine, cryptographically bound confirmations, and durable reversible receipts.
+## Goal
+
+The future of software is a permissions table, because agents, not humans, will control data reads, writes, and delegations. Software has to be built from the ground up around a permission structure that assumes agents are the ones operating the system.
+
+As your product evolves, your background data structures will grow and change on your terms, while the permissions governing that data must expand across every permutation of roles, delegations, business rules, and regulations like HIPAA. Grantbound scopes that permission structure into your software and database in one consistent, expansible way. You focus on the goal of the system, the business rules, the business logic, and the database structures. Then you hand the permission structure to Grantbound so traditional UIs, generative UIs, APIs, MCP servers, and agentic surfaces can all be built off it simply, consistently, and with full control over every surface.
+
+Grantbound Agent Harness proves this model end-to-end: every file read, write, edit, shell execution, memory entry, session log, external MCP tool, subagent delegation, generative UI card, and secret handle runs through Grantbound's deny-by-default policy engine, cryptographically bound confirmations, and durable reversible receipts.
 
 - **Installable CLI (`grantbound` / `gb`)**: Interactive Ink TUI, one-shot headless mode (`-p`), configuration (`login`, `config`, `doctor`), encrypted secret vault (`secret`, `var`), and background daemon (`launchd` / `systemd`).
 - **Installable Studio App (PWA + Electron Desktop)**: Local HTTP/SSE/MCP server with per-boot `authToken` (`HttpOnly; SameSite=Strict` cookie / Bearer auth), live `AuthorizedView` & receipt inspector, one-click approval/undo cards, Secrets & Vars vault UI, installable PWA, and native Electron desktop wrapper.
 - **Model-agnostic**: Native Anthropic Messages API (`ANTHROPIC_API_KEY`) and any OpenAI-compatible `/chat/completions` endpoint (OpenAI, OpenRouter, Ollama, vLLM).
-- **Approval modes purely as policies**: `ask`, `allowlist`, `autonomous`, and `turbo` compile into Grantbound policies below a priority-50 taint guardrail—never hard-coded `if` checks.
+- **Approval modes purely as policies**: `ask`, `allowlist`, `autonomous`, and `turbo` compile into Grantbound policies below a priority-50 taint guardrail, never hard-coded `if` checks.
 - **Hardened workspace jail & process sandbox**: Symlink-safe canonical writes, shell-free `workspace.exec`, detached process-group timeouts, optional OS sandboxing (`bwrap` / `sandbox-exec`), and 33-pattern ambient env scrubbing.
 - **Capability-scoped encrypted secrets**: AES-256-GCM vault stored outside git (`~/.config/grantbound/`, `0600`), per-target `--allow` gating (`workspace.bash`, `mcp:github`), fail-closed `${secret:NAME}` interpolation, and automatic output redaction.
 - **Durable SQLite state & cross-restart undo**: Memory, sessions, policies, delegations, receipts, and pre-write file checkpoints persist in `.harness/grantbound.db` via Node's built-in `node:sqlite`.
