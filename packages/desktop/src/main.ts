@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { app, BrowserWindow, dialog, ipcMain, Notification } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Notification, session } from 'electron';
 import { loadUserConfig, type ApprovalMode } from '@grantbound/harness-engine';
 import {
   HarnessSessionController,
@@ -25,6 +25,16 @@ function resolveGuiDir(): string {
     throw new Error(`Grantbound Studio GUI bundle not found. Searched: ${candidates.join(', ')}`);
   }
   return found;
+}
+
+function resolveAppIconPath(): string | undefined {
+  const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
+  const candidates = [
+    ...(resourcesPath ? [join(resourcesPath, 'icon.png')] : []),
+    resolve(here, '../build/icon.png'),
+    resolve(here, '../../build/icon.png'),
+  ];
+  return candidates.find(p => existsSync(p));
 }
 
 let activeController: HarnessSessionController | undefined;
@@ -76,13 +86,22 @@ async function startWorkspaceBackend(workspaceDir: string): Promise<string> {
 
 async function createMainWindow(initialWorkspace: string): Promise<void> {
   const launchUrl = await startWorkspaceBackend(initialWorkspace);
+  const iconPath = resolveAppIconPath();
+  if (iconPath && process.platform === 'darwin') {
+    try {
+      app.dock?.setIcon(iconPath);
+    } catch {
+      // ignore if dock icon cannot be overridden
+    }
+  }
   mainWindow = new BrowserWindow({
-    width: 1320,
-    height: 860,
-    minWidth: 920,
-    minHeight: 620,
+    width: 1360,
+    height: 880,
+    minWidth: 960,
+    minHeight: 640,
     title: 'Grantbound Studio',
-    backgroundColor: '#0d1117',
+    icon: iconPath,
+    backgroundColor: '#171513',
     webPreferences: {
       preload: resolve(here, './preload.cjs'),
       contextIsolation: true,
@@ -107,6 +126,14 @@ ipcMain.handle('grantbound:open-workspace', async () => {
   await mainWindow.loadURL(launchUrl);
 });
 
+ipcMain.handle('grantbound:switch-workspace', async (_event, workspaceDir: unknown) => {
+  if (!mainWindow || typeof workspaceDir !== 'string' || !workspaceDir.trim()) return;
+  const target = resolve(workspaceDir);
+  if (!existsSync(target)) return;
+  const launchUrl = await startWorkspaceBackend(target);
+  await mainWindow.loadURL(launchUrl);
+});
+
 function resolveInitialWorkspace(): string {
   if (process.env.GRANTBOUND_WORKSPACE) return process.env.GRANTBOUND_WORKSPACE;
   const cwd = process.cwd();
@@ -119,6 +146,11 @@ function resolveInitialWorkspace(): string {
 }
 
 app.whenReady().then(async () => {
+  session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
+    const url = webContents.getURL();
+    const isLocalStudio = /^http:\/\/127\.0\.0\.1:\d+\//.test(url);
+    callback(isLocalStudio && (permission === 'media' || permission === 'audioCapture'));
+  });
   const initialWorkspace = resolveInitialWorkspace();
   await createMainWindow(initialWorkspace);
   app.on('activate', () => {

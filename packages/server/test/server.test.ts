@@ -314,3 +314,248 @@ test('server exposes write-only /api/secrets (never leaks plaintext) and /api/va
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('Studio APIs: per-chat approval modes, editable allowlist rules, connectors, memories, instructions, and settings', async () => {
+  const root = join(tmpdir(), `harness-srv-studio-${randomUUID()}`);
+  const cfgDir = join(tmpdir(), `harness-srv-studio-cfg-${randomUUID()}`);
+  await mkdir(root, { recursive: true });
+  await mkdir(cfgDir, { recursive: true });
+  const prevCfgDir = process.env.GRANTBOUND_CONFIG_DIR;
+  process.env.GRANTBOUND_CONFIG_DIR = cfgDir;
+
+  let callNum = 0;
+  const mockModel: LanguageModel = {
+    async complete(messages) {
+      const lastUser = [...messages].reverse().find(m => m.role === 'user')?.content ?? '';
+      callNum++;
+      if (lastUser.includes('run-echo') && callNum % 2 === 1) {
+        return {
+          text: 'Running echo...',
+          toolCalls: [{ id: `c-${callNum}`, name: 'workspace.bash', arguments: JSON.stringify({ command: 'echo hello-allowlist' }) }],
+        };
+      }
+      if (lastUser.includes('write-file') && callNum % 2 === 1) {
+        return {
+          text: 'Writing file...',
+          toolCalls: [{ id: `c-${callNum}`, name: 'workspace.write', arguments: JSON.stringify({ path: 'turbo.txt', content: 'fast' }) }],
+        };
+      }
+      return { text: 'All set.', toolCalls: [] };
+    },
+  };
+
+  const controller = await HarnessSessionController.create({
+    workspaceDir: root,
+    approvalMode: 'ask',
+    model: mockModel,
+  });
+  const srv = await startHarnessServer(controller, { port: 0 });
+
+  try {
+    // 1. Create two chats with independent per-chat approval modes (turbo vs ask)
+    const chatTurboRes = await (await fetch(`${srv.url}/api/sessions/new`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: 'Turbo Chat', approvalMode: 'turbo' }),
+    })).json() as { session: { runId: string; approvalMode: string } };
+    assert.equal(chatTurboRes.session.approvalMode, 'turbo');
+
+    const chatAskRes = await (await fetch(`${srv.url}/api/sessions/new`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: 'Strict Ask Chat', approvalMode: 'ask' }),
+    })).json() as { session: { runId: string; approvalMode: string } };
+    assert.equal(chatAskRes.session.approvalMode, 'ask');
+
+    // AuthorizedView reflects per-chat obligations
+    const turboView = await (await fetch(`${srv.url}/api/view?sessionId=${chatTurboRes.session.runId}`)).json() as {
+      capabilities: Array<{ id: string; obligations: unknown[] }>;
+    };
+    const askView = await (await fetch(`${srv.url}/api/view?sessionId=${chatAskRes.session.runId}`)).json() as {
+      capabilities: Array<{ id: string; obligations: unknown[] }>;
+    };
+    assert.equal(turboView.capabilities.find(c => c.id === 'workspace.write')?.obligations.length, 0);
+    assert.ok((askView.capabilities.find(c => c.id === 'workspace.write')?.obligations.length ?? 0) > 0);
+
+    // Chat in turbo mode writes file without approval prompt
+    const turboRun = controller.startMessage({ sessionId: chatTurboRes.session.runId, prompt: 'write-file' });
+    await turboRun.promise;
+    assert.equal(await controller.workspace.readText('turbo.txt'), 'fast');
+
+    // 2. Allowlist CRUD: create, edit, and verify input-prefix auto-approval in allowlist mode vs strict ask mode
+    const createdRule = await (await fetch(`${srv.url}/api/allowlist`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ capabilityId: 'workspace.bash', commandPrefix: 'git status', scope: 'workspace' }),
+    })).json() as { rule: { id: string; commandPrefix: string } };
+    assert.equal(createdRule.rule.commandPrefix, 'git status');
+
+    // Edit rule in place to `echo `
+    const editedRule = await (await fetch(`${srv.url}/api/allowlist/${encodeURIComponent(createdRule.rule.id)}`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ capabilityId: 'workspace.bash', commandPrefix: 'echo ', scope: 'workspace' }),
+    })).json() as { rule: { id: string; commandPrefix: string } };
+    assert.equal(editedRule.rule.id, createdRule.rule.id);
+    assert.equal(editedRule.rule.commandPrefix, 'echo');
+
+    // Chat in allowlist mode auto-runs `echo hello-allowlist` without pausing on approval
+    const chatAllowRes = await (await fetch(`${srv.url}/api/sessions/new`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: 'Allowlist Chat', approvalMode: 'allowlist' }),
+    })).json() as { session: { runId: string } };
+
+    let promptedInAllowlist = false;
+    const unsubAllow = controller.subscribe(ev => {
+      if (ev.type === 'approval_required' && ev.sessionId === chatAllowRes.session.runId) {
+        promptedInAllowlist = true;
+      }
+    });
+    callNum = 0;
+    await controller.startMessage({ sessionId: chatAllowRes.session.runId, prompt: 'run-echo' }).promise;
+    unsubAllow();
+    assert.equal(promptedInAllowlist, false, 'Expected matching allowlist prefix rule to run without prompting');
+
+    // Chat in strict `ask` mode STILL prompts even when allowlist rule matches `echo`
+    const askApprovalPromise = new Promise<string>(resolve => {
+      const unsub = controller.subscribe(ev => {
+        if (ev.type === 'approval_required' && ev.sessionId === chatAskRes.session.runId) {
+          unsub();
+          resolve(ev.approval.requestId);
+        }
+      });
+    });
+    callNum = 0;
+    const askRun = controller.startMessage({ sessionId: chatAskRes.session.runId, prompt: 'run-echo' });
+    const reqId = await askApprovalPromise;
+    await controller.resolveApproval(reqId, { approved: true });
+    await askRun.promise;
+
+    // Delete allowlist rule
+    const delRuleRes = await fetch(`${srv.url}/api/allowlist/${encodeURIComponent(createdRule.rule.id)}`, { method: 'DELETE' });
+    assert.equal(delRuleRes.status, 200);
+    const listAfterDel = await (await fetch(`${srv.url}/api/allowlist`)).json() as { rules: unknown[] };
+    assert.equal(listAfterDel.rules.length, 0);
+
+    // 3. Session rename, detail fetch, and delete
+    const patchRes = await fetch(`${srv.url}/api/sessions/${encodeURIComponent(chatTurboRes.session.runId)}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: 'Renamed Turbo Chat', approvalMode: 'allowlist' }),
+    });
+    assert.equal(patchRes.status, 200);
+    const detail = await (await fetch(`${srv.url}/api/sessions/${encodeURIComponent(chatTurboRes.session.runId)}`)).json() as {
+      title: string;
+      approvalMode: string;
+      events: unknown[];
+    };
+    assert.equal(detail.title, 'Renamed Turbo Chat');
+    assert.equal(detail.approvalMode, 'allowlist');
+    assert.ok(detail.events.length > 0);
+
+    const delSess = await fetch(`${srv.url}/api/sessions/${encodeURIComponent(chatAskRes.session.runId)}`, { method: 'DELETE' });
+    assert.equal(delSess.status, 200);
+
+    // 4. Connectors CRUD (preserves ${secret:...} placeholders)
+    const addConn = await fetch(`${srv.url}/api/connectors`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'demo-mcp',
+        url: 'http://127.0.0.1:1/mcp',
+        headers: { Authorization: 'Bearer ${secret:DEMO_TOKEN}' },
+        allow: ['search'],
+        defaultConfirmation: 'explicit',
+        enabled: false,
+      }),
+    });
+    assert.equal(addConn.status, 201);
+    const conns = await (await fetch(`${srv.url}/api/connectors`)).json() as {
+      connectors: Array<{ name: string; headers: Record<string, string>; status: string }>;
+    };
+    assert.equal(conns.connectors.length, 1);
+    assert.equal(conns.connectors[0]?.headers.Authorization, 'Bearer ${secret:DEMO_TOKEN}');
+    assert.equal(conns.connectors[0]?.status, 'disabled');
+
+    const delConn = await fetch(`${srv.url}/api/connectors/demo-mcp`, { method: 'DELETE' });
+    assert.equal(delConn.status, 200);
+
+    // 5. Memories & Project Instructions CRUD
+    const memPut = await (await fetch(`${srv.url}/api/memory`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ memory: { test_runner: 'node --test' }, progress: '# Session 1\nCompleted setup' }),
+    })).json() as { memory: { test_runner: string }; progress: string };
+    assert.equal(memPut.memory.test_runner, 'node --test');
+    assert.match(memPut.progress, /Completed setup/);
+
+    const instPut = await (await fetch(`${srv.url}/api/instructions`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ agentsMd: '# Rules\nAlways write tests.', systemPrompt: 'Be concise.' }),
+    })).json() as { agentsMd: string; systemPrompt: string };
+    assert.match(instPut.agentsMd, /Always write tests/);
+    assert.equal(instPut.systemPrompt, 'Be concise.');
+
+    // 6. Settings & Config (redacts API key and persists theme)
+    const cfgPut = await (await fetch(`${srv.url}/api/config`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ provider: 'anthropic', model: 'claude-sonnet-4-5', theme: 'light' }),
+    })).json() as { config: { provider: string; model: string; theme: string }; workspaceName: string };
+    assert.equal(cfgPut.config.provider, 'anthropic');
+    assert.equal(cfgPut.config.model, 'claude-sonnet-4-5');
+    assert.equal(cfgPut.config.theme, 'light');
+    assert.ok(cfgPut.workspaceName.length > 0);
+
+    // 7. Local CLI provider config (claude-cli) + Voice transcription (/api/voice/transcribe)
+    const { createServer } = await import('node:http');
+    const mockStt = createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ text: 'Refactor sidebar and add unit tests' }));
+    });
+    await new Promise<void>(resolve => mockStt.listen(0, '127.0.0.1', () => resolve()));
+    const sttPort = (mockStt.address() as { port: number }).port;
+    try {
+      const cliAndVoiceCfg = await (await fetch(`${srv.url}/api/config`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          provider: 'claude-cli',
+          model: 'sonnet',
+          voice: {
+            engine: 'local-http',
+            endpoint: `http://127.0.0.1:${sttPort}/v1/audio/transcriptions`,
+            model: 'nvidia/parakeet-tdt-0.6b-v2',
+          },
+        }),
+      })).json() as { config: { provider: string; voice: { model: string } }; doctor: { detectedClis: unknown[]; detectedVoiceBinaries: unknown[] } };
+      assert.equal(cliAndVoiceCfg.config.provider, 'claude-cli');
+      assert.equal(cliAndVoiceCfg.config.voice.model, 'nvidia/parakeet-tdt-0.6b-v2');
+      assert.ok(Array.isArray(cliAndVoiceCfg.doctor.detectedClis));
+      assert.ok(Array.isArray(cliAndVoiceCfg.doctor.detectedVoiceBinaries));
+
+      const transcribeRes = await fetch(`${srv.url}/api/voice/transcribe`, {
+        method: 'POST',
+        headers: { 'content-type': 'audio/wav' },
+        body: Buffer.from('RIFFfakeWAVpayload'),
+      });
+      assert.equal(transcribeRes.status, 200);
+      const transcribed = await transcribeRes.json() as { text: string; engine: string; model: string };
+      assert.equal(transcribed.text, 'Refactor sidebar and add unit tests');
+      assert.equal(transcribed.engine, 'local-http');
+      assert.equal(transcribed.model, 'nvidia/parakeet-tdt-0.6b-v2');
+    } finally {
+      await new Promise<void>(resolve => mockStt.close(() => resolve()));
+    }
+  } finally {
+    await srv.close();
+    controller.close();
+    if (prevCfgDir === undefined) delete process.env.GRANTBOUND_CONFIG_DIR;
+    else process.env.GRANTBOUND_CONFIG_DIR = prevCfgDir;
+    const { rm } = await import('node:fs/promises');
+    await rm(cfgDir, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
+  }
+});

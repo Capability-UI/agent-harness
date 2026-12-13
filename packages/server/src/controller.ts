@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
+import { basename } from 'node:path';
 import {
   conditions,
   type AuthorizedView,
+  type DeclarativeCondition,
   type Grantbound,
   type DelegationGrant,
   type Policy,
@@ -12,33 +14,51 @@ import {
 } from '@grantbound/core';
 import {
   addAllowlistRule,
+  addRecentWorkspace,
   applyApprovalMode,
+  applySessionApprovalMode,
   buildSystemPrompt,
+  clearSessionApprovalMode,
   createDefaultHooks,
   createHarnessCup,
   createModel,
   ensureHarnessLayout,
   listSubagents,
-  loadAndMountWorkspaceMcp,
   loadHarnessState,
+  loadUserConfig,
+  mountSingleMcpServer,
   openGrantboundStore,
+  readMcpConfigFile,
+  redactUserConfig,
   registerWorkspaceResources,
   runAgentLoop,
+  runDoctor,
+  saveUserConfig,
   SecretManager,
   SessionLog,
+  transcribeAudio,
   Workspace,
+  writeMcpConfigFile,
   type AgentGeneratedView,
   type ApprovalMode,
   type ApprovalRequest,
   type ApprovalResponse,
   type ChatMessage,
+  type DoctorReport,
   type GrantboundStore,
   type HarnessRuntime,
   type LanguageModel,
   type LoopResult,
+  type McpServerConfig,
+  type ProviderKind,
   type SecretMetadata,
   type SecretScope,
+  type SessionMeta,
   type SessionSummary,
+  type SkillIndexEntry,
+  type TranscribeResult,
+  type UserConfig,
+  type VoiceConfig,
 } from '@grantbound/harness-engine';
 
 export type HarnessStreamEvent =
@@ -55,6 +75,71 @@ export type HarnessStreamEvent =
   | { type: 'run_finished'; sessionId: string; result: LoopResult }
   | { type: 'error'; sessionId?: string; message: string };
 
+export interface AllowlistRuleDto {
+  id: string;
+  capabilityId: string;
+  commandPrefix?: string;
+  pathPrefix?: string;
+  scope: 'workspace' | 'session';
+  sessionId?: string;
+  priority: number;
+  persisted: boolean;
+}
+
+export interface ConnectorDto {
+  name: string;
+  url: string;
+  headers: Record<string, string>;
+  allow: string[];
+  defaultConfirmation: 'none' | 'explicit' | 'human_review';
+  enabled: boolean;
+  description?: string;
+  status: 'connected' | 'error' | 'disabled' | 'configured';
+  tools: string[];
+  error?: string;
+  checkedAt?: string;
+}
+
+export interface SessionDetailDto {
+  sessionId: string;
+  title?: string;
+  approvalMode: ApprovalMode;
+  hasCustomMode: boolean;
+  events: unknown[];
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface MemorySnapshotDto {
+  subject: string;
+  memory: unknown;
+  progress: string;
+  subagentMemories: Array<{ subject: string; memory: unknown; progress: string }>;
+}
+
+export interface InstructionsSnapshotDto {
+  agentsMd: string;
+  systemPrompt: string;
+  skills: SkillIndexEntry[];
+}
+
+export interface StudioSettingsDto {
+  config: Record<string, unknown>;
+  doctor: DoctorReport;
+  recentWorkspaces: string[];
+  activeModelConfigured: boolean;
+  workspace: string;
+  workspaceName: string;
+  defaultMode: ApprovalMode;
+}
+
+interface ConnectorRuntimeStatus {
+  status: 'connected' | 'error' | 'disabled' | 'configured';
+  tools: string[];
+  error?: string;
+  checkedAt?: string;
+}
+
 interface PendingApproval {
   sessionId: string;
   request: ApprovalRequest;
@@ -70,6 +155,36 @@ export interface ControllerOptions {
   verifyOnStopCommand?: string;
 }
 
+const VALID_MODES: ApprovalMode[] = ['autonomous', 'ask', 'allowlist', 'turbo'];
+const CONNECTOR_NAME_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+
+function isValidMode(value: unknown): value is ApprovalMode {
+  return typeof value === 'string' && VALID_MODES.includes(value as ApprovalMode);
+}
+
+function isDeclarativeCondition(c: unknown): c is DeclarativeCondition {
+  return Boolean(c && typeof c === 'object' && 'field' in c && 'op' in c);
+}
+
+function parseAllowlistPolicy(policy: Policy): AllowlistRuleDto | null {
+  if (!policy.id.startsWith('allowlist-') || policy.effect !== 'allow') return null;
+  const conds = (policy.conditions ?? []).filter(isDeclarativeCondition);
+  const cmdCond = conds.find(c => c.field === 'input.command' && c.op === 'prefix' && typeof c.value === 'string');
+  const pathCond = conds.find(c => c.field === 'input.path' && c.op === 'prefix' && typeof c.value === 'string');
+  const sessCond = conds.find(c => c.field === 'context.sessionId' && c.op === 'eq' && typeof c.value === 'string');
+  const scope: 'workspace' | 'session' = sessCond || policy.id.startsWith('allowlist-session-') ? 'session' : 'workspace';
+  return {
+    id: policy.id,
+    capabilityId: policy.resource.id,
+    commandPrefix: cmdCond ? String(cmdCond.value) : undefined,
+    pathPrefix: pathCond ? String(pathCond.value) : undefined,
+    scope,
+    sessionId: sessCond ? String(sessCond.value) : undefined,
+    priority: policy.priority,
+    persisted: scope === 'workspace',
+  };
+}
+
 /**
  * Transport-agnostic headless controller (shared seam for HTTP/SSE, MCP, TUI, and future ACP).
  */
@@ -83,8 +198,11 @@ export class HarnessSessionController {
 
   private approvalMode: ApprovalMode;
   private model?: LanguageModel;
+  private readonly hasInjectedModel: boolean;
   private readonly pendingApprovals = new Map<string, PendingApproval>();
   private readonly activeControllers = new Map<string, AbortController>();
+  private readonly sessionModes = new Map<string, ApprovalMode>();
+  private readonly connectorStatuses = new Map<string, ConnectorRuntimeStatus>();
   private readonly listeners = new Set<(event: HarnessStreamEvent) => void>();
   private readonly views: AgentGeneratedView[] = [];
   private readonly unsubView: () => void;
@@ -97,7 +215,8 @@ export class HarnessSessionController {
     human: Subject,
     runtime: HarnessRuntime,
     approvalMode: ApprovalMode,
-    model?: LanguageModel,
+    model: LanguageModel | undefined,
+    hasInjectedModel: boolean,
     private readonly postEditCommand?: string,
     private readonly verifyOnStopCommand?: string,
   ) {
@@ -109,6 +228,7 @@ export class HarnessSessionController {
     this.runtime = runtime;
     this.approvalMode = approvalMode;
     this.model = model;
+    this.hasInjectedModel = hasInjectedModel;
     this.runtime.model = model;
     this.runtime.onViewEmitted = view => {
       this.views.push(view);
@@ -133,9 +253,9 @@ export class HarnessSessionController {
     });
     await grantbound.hydrate();
     await registerWorkspaceResources(grantbound, workspace, store);
-    await loadAndMountWorkspaceMcp(workspace, grantbound, coder.id, runtime.secrets).catch(() => {});
+
     const model = options.model ?? createModel(undefined, workspace.root);
-    return new HarnessSessionController(
+    const controller = new HarnessSessionController(
       workspace,
       store,
       grantbound,
@@ -144,9 +264,27 @@ export class HarnessSessionController {
       runtime,
       mode,
       model,
+      Boolean(options.model),
       options.postEditCommand,
       options.verifyOnStopCommand,
     );
+
+    // Hydrate per-chat approval modes from SQLite so chat policies survive restarts
+    const savedSessions = await store.listSessions(coder.id).catch(() => []);
+    for (const sess of savedSessions) {
+      if (sess.approvalMode && isValidMode(sess.approvalMode)) {
+        controller.sessionModes.set(sess.runId, sess.approvalMode);
+        applySessionApprovalMode(grantbound, sess.runId, sess.approvalMode, coder.id);
+      }
+    }
+
+    // Mount workspace MCP connectors and track their live connection status
+    await controller.reloadConnectors().catch(() => {});
+
+    // Record workspace in recent projects list (non-fatal)
+    await addRecentWorkspace(workspace.root).catch(() => {});
+
+    return controller;
   }
 
   private emit(event: HarnessStreamEvent): void {
@@ -160,22 +298,41 @@ export class HarnessSessionController {
     return () => { this.listeners.delete(listener); };
   }
 
-  getMode(): ApprovalMode {
+  getMode(sessionId?: string): ApprovalMode {
+    if (sessionId) {
+      const override = this.sessionModes.get(sessionId);
+      if (override) return override;
+    }
     return this.approvalMode;
   }
 
-  setMode(mode: ApprovalMode): void {
+  setMode(mode: ApprovalMode, sessionId?: string): void {
+    if (sessionId) {
+      this.sessionModes.set(sessionId, mode);
+      applySessionApprovalMode(this.grantbound, sessionId, mode, this.coder.id);
+      void this.store.upsertSessionMeta(this.coder.id, sessionId, { approvalMode: mode }).catch(() => {});
+      return;
+    }
     this.approvalMode = mode;
     this.runtime.approvalMode = mode;
     applyApprovalMode(this.grantbound, mode, this.coder.id);
   }
 
-  async getAuthorizedView(subjectKind: 'coder' | 'human' = 'coder', goal?: string): Promise<AuthorizedView> {
+  async getAuthorizedView(
+    subjectKind: 'coder' | 'human' = 'coder',
+    goal?: string,
+    sessionId?: string,
+  ): Promise<AuthorizedView> {
     const sub = subjectKind === 'human' ? this.human : this.coder;
     return this.grantbound.project({
       subject: sub,
       goal,
-      context: { purpose: 'coding', channel: 'gui', workspace: this.workspace.root },
+      context: {
+        purpose: 'coding',
+        channel: 'gui',
+        workspace: this.workspace.root,
+        ...(sessionId ? { sessionId } : {}),
+      },
     });
   }
 
@@ -214,6 +371,86 @@ export class HarnessSessionController {
     }
     return removed;
   }
+
+  // ---- First-class Allowlist Rules CRUD (compiled 100% into Grantbound policies) ----
+
+  listAllowlistRules(): AllowlistRuleDto[] {
+    const out: AllowlistRuleDto[] = [];
+    for (const pol of this.grantbound.policy.list()) {
+      const parsed = parseAllowlistPolicy(pol);
+      if (parsed) out.push(parsed);
+    }
+    return out;
+  }
+
+  async upsertAllowlistRule(input: {
+    id?: string;
+    capabilityId: string;
+    commandPrefix?: string;
+    pathPrefix?: string;
+    scope?: 'workspace' | 'session';
+    sessionId?: string;
+  }): Promise<AllowlistRuleDto> {
+    const capabilityId = input.capabilityId.trim();
+    if (!capabilityId) {
+      throw new Error('capabilityId is required');
+    }
+    const scope: 'workspace' | 'session' = input.scope === 'session' ? 'session' : 'workspace';
+    const sessionId = scope === 'session' ? input.sessionId?.trim() : undefined;
+    if (scope === 'session' && !sessionId) {
+      throw new Error('sessionId is required for session-scoped allowlist rules');
+    }
+    const existingId = input.id?.trim();
+    const ruleId = existingId && existingId.startsWith('allowlist-')
+      ? existingId
+      : `${scope === 'session' ? 'allowlist-session' : 'allowlist'}-${capabilityId}-${randomUUID().slice(0, 8)}`;
+
+    // If editing an existing rule whose scope changed from workspace -> session, delete persisted copy
+    if (existingId && scope === 'session' && this.store.persistence.deletePolicy) {
+      await this.store.persistence.deletePolicy(existingId);
+    }
+
+    const ruleConds: DeclarativeCondition[] = [];
+    const cmdPrefix = input.commandPrefix?.trim();
+    const pathPrefix = input.pathPrefix?.trim();
+    if (cmdPrefix) {
+      ruleConds.push(conditions.inputPrefix('command', cmdPrefix));
+    }
+    if (pathPrefix) {
+      ruleConds.push(conditions.inputPrefix('path', pathPrefix));
+    }
+
+    addAllowlistRule(this.grantbound, {
+      id: ruleId,
+      subjectId: this.coder.id,
+      capabilityId,
+      conditions: ruleConds,
+      sessionId,
+    });
+
+    const added = this.grantbound.policy.list().find(p => p.id === ruleId);
+    if (scope === 'workspace' && added && this.store.persistence.savePolicy) {
+      await this.store.persistence.savePolicy(added);
+    }
+
+    return {
+      id: ruleId,
+      capabilityId,
+      commandPrefix: cmdPrefix || undefined,
+      pathPrefix: pathPrefix || undefined,
+      scope,
+      sessionId,
+      priority: added?.priority ?? (scope === 'session' ? 26 : 25),
+      persisted: scope === 'workspace',
+    };
+  }
+
+  async deleteAllowlistRule(ruleId: string): Promise<boolean> {
+    if (!ruleId.startsWith('allowlist-')) return false;
+    return this.removePolicy(ruleId);
+  }
+
+  // ---- Receipts, Resources, Delegations, Subagents, Views ----
 
   listReceipts(): Receipt[] {
     return this.store.receiptSink.all();
@@ -254,6 +491,311 @@ export class HarnessSessionController {
     return [...this.views];
   }
 
+  // ---- Connectors (MCP Servers in .harness/mcp.json) ----
+
+  private async probeAndMountConnector(name: string, cfg: McpServerConfig): Promise<ConnectorRuntimeStatus> {
+    if (cfg.enabled === false) {
+      return { status: 'disabled', tools: [], checkedAt: new Date().toISOString() };
+    }
+    const secrets = this.getSecrets();
+    const target = `mcp:${name}`;
+    try {
+      const resolvedUrl = secrets.interpolate(cfg.url, target);
+      const resolvedHeaders: Record<string, string> = {};
+      for (const [k, v] of Object.entries(cfg.headers ?? {})) {
+        resolvedHeaders[k] = secrets.interpolate(v, target);
+      }
+      // Verify the endpoint actually responds to MCP tools/list before marking connected
+      const probeRes = await fetch(resolvedUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...resolvedHeaders },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!probeRes.ok) {
+        return {
+          status: 'error',
+          tools: [],
+          error: `MCP endpoint returned HTTP ${probeRes.status}`,
+          checkedAt: new Date().toISOString(),
+        };
+      }
+      const probeJson = await probeRes.json().catch(() => null) as { error?: { message?: string } } | null;
+      if (probeJson?.error) {
+        return {
+          status: 'error',
+          tools: [],
+          error: probeJson.error.message ?? 'MCP endpoint returned JSON-RPC error',
+          checkedAt: new Date().toISOString(),
+        };
+      }
+      const mounted = await mountSingleMcpServer(name, cfg, this.grantbound, this.coder.id, secrets);
+      const tools = mounted.capabilities.map(c => c.id);
+      return {
+        status: 'connected',
+        tools,
+        checkedAt: new Date().toISOString(),
+      };
+    } catch (err) {
+      return {
+        status: 'error',
+        tools: [],
+        error: err instanceof Error ? err.message : String(err),
+        checkedAt: new Date().toISOString(),
+      };
+    }
+  }
+
+  async reloadConnectors(): Promise<ConnectorDto[]> {
+    const file = await readMcpConfigFile(this.workspace);
+    for (const [name, cfg] of Object.entries(file.servers ?? {})) {
+      if (!cfg?.url) continue;
+      const status = await this.probeAndMountConnector(name, cfg);
+      this.connectorStatuses.set(name, status);
+    }
+    return this.listConnectors();
+  }
+
+  async listConnectors(): Promise<ConnectorDto[]> {
+    const file = await readMcpConfigFile(this.workspace);
+    const out: ConnectorDto[] = [];
+    for (const [name, cfg] of Object.entries(file.servers ?? {})) {
+      if (!cfg) continue;
+      const runtimeStatus = this.connectorStatuses.get(name);
+      const enabled = cfg.enabled !== false;
+      out.push({
+        name,
+        url: cfg.url,
+        headers: cfg.headers ?? {},
+        allow: cfg.allow ?? [],
+        defaultConfirmation: cfg.defaultConfirmation ?? 'explicit',
+        enabled,
+        description: cfg.description,
+        status: !enabled ? 'disabled' : (runtimeStatus?.status ?? 'configured'),
+        tools: runtimeStatus?.tools ?? [],
+        error: runtimeStatus?.error,
+        checkedAt: runtimeStatus?.checkedAt,
+      });
+    }
+    return out;
+  }
+
+  async upsertConnector(name: string, config: McpServerConfig): Promise<ConnectorDto> {
+    const cleanName = name.trim();
+    if (!CONNECTOR_NAME_RE.test(cleanName)) {
+      throw new Error('Connector name must be 1–64 alphanumeric, dash, or underscore characters');
+    }
+    const url = String(config.url ?? '').trim();
+    if (!/^https?:\/\//i.test(url) && !url.startsWith('${')) {
+      throw new Error('Connector URL must start with http:// or https:// (or a ${var:...}/${secret:...} reference)');
+    }
+    const defaultConfirmation =
+      config.defaultConfirmation === 'none' || config.defaultConfirmation === 'human_review'
+        ? config.defaultConfirmation
+        : 'explicit';
+    const cleanCfg: McpServerConfig = {
+      url,
+      headers: config.headers && Object.keys(config.headers).length > 0 ? config.headers : undefined,
+      allow: Array.isArray(config.allow) ? config.allow.map(s => s.trim()).filter(Boolean) : [],
+      defaultConfirmation,
+      enabled: config.enabled !== false,
+      description: config.description?.trim() || undefined,
+    };
+
+    const file = await readMcpConfigFile(this.workspace);
+    const servers = { ...(file.servers ?? {}), [cleanName]: cleanCfg };
+    await writeMcpConfigFile(this.workspace, { servers });
+
+    // Remove previous allow policies for this connector namespace before remounting
+    const capPrefix = `${this.coder.id}-cap-${cleanName}.`;
+    for (const pol of this.grantbound.policy.list()) {
+      if (pol.id.startsWith(capPrefix)) {
+        this.grantbound.policy.remove(pol.id);
+      }
+    }
+
+    const status = await this.probeAndMountConnector(cleanName, cleanCfg);
+    this.connectorStatuses.set(cleanName, status);
+
+    const list = await this.listConnectors();
+    return list.find(c => c.name === cleanName)!;
+  }
+
+  async deleteConnector(name: string): Promise<boolean> {
+    const cleanName = name.trim();
+    const file = await readMcpConfigFile(this.workspace);
+    if (!file.servers || !(cleanName in file.servers)) return false;
+    const servers = { ...file.servers };
+    delete servers[cleanName];
+    await writeMcpConfigFile(this.workspace, { servers });
+    this.connectorStatuses.delete(cleanName);
+    const capPrefix = `${this.coder.id}-cap-${cleanName}.`;
+    for (const pol of this.grantbound.policy.list()) {
+      if (pol.id.startsWith(capPrefix)) {
+        this.grantbound.policy.remove(pol.id);
+      }
+    }
+    return true;
+  }
+
+  async testConnector(name: string): Promise<ConnectorDto> {
+    const cleanName = name.trim();
+    const file = await readMcpConfigFile(this.workspace);
+    const cfg = file.servers?.[cleanName];
+    if (!cfg) {
+      throw new Error(`Connector "${cleanName}" not found`);
+    }
+    const status = await this.probeAndMountConnector(cleanName, cfg);
+    this.connectorStatuses.set(cleanName, status);
+    const list = await this.listConnectors();
+    return list.find(c => c.name === cleanName)!;
+  }
+
+  // ---- Memories & Workspace Instructions ----
+
+  async getMemorySnapshot(): Promise<MemorySnapshotDto> {
+    const memory = (await this.store.readMemoryJsonRaw(this.coder.id)) ?? {};
+    const progress = await this.store.readProgressRaw(this.coder.id);
+    const subjects = await this.store.listMemorySubjects();
+    const subagentMemories: Array<{ subject: string; memory: unknown; progress: string }> = [];
+    for (const sub of subjects) {
+      if (sub === this.coder.id) continue;
+      subagentMemories.push({
+        subject: sub,
+        memory: (await this.store.readMemoryJsonRaw(sub)) ?? {},
+        progress: await this.store.readProgressRaw(sub),
+      });
+    }
+    return {
+      subject: this.coder.id,
+      memory,
+      progress,
+      subagentMemories,
+    };
+  }
+
+  async updateMemory(patch: { memory?: unknown; progress?: string; subject?: string }): Promise<MemorySnapshotDto> {
+    const targetSubject = patch.subject?.trim() || this.coder.id;
+    if (patch.memory !== undefined) {
+      await this.store.writeMemoryJson(targetSubject, patch.memory);
+    }
+    if (patch.progress !== undefined) {
+      await this.store.writeProgress(targetSubject, patch.progress);
+    }
+    return this.getMemorySnapshot();
+  }
+
+  async getInstructions(): Promise<InstructionsSnapshotDto> {
+    const state = await loadHarnessState(this.workspace);
+    return {
+      agentsMd: state.agentsMd,
+      systemPrompt: state.prompt,
+      skills: state.skills,
+    };
+  }
+
+  async updateInstructions(patch: { agentsMd?: string; systemPrompt?: string }): Promise<InstructionsSnapshotDto> {
+    if (patch.agentsMd !== undefined) {
+      await this.workspace.writeText('AGENTS.md', patch.agentsMd);
+    }
+    if (patch.systemPrompt !== undefined) {
+      await this.workspace.writeText('.harness/prompt.md', patch.systemPrompt);
+    }
+    return this.getInstructions();
+  }
+
+  // ---- User Settings & Model Reload ----
+
+  async getSettings(): Promise<StudioSettingsDto> {
+    const cfg = await loadUserConfig();
+    const doctor = await runDoctor({ workspaceRoot: this.workspace.root });
+    const recentWorkspaces = Array.isArray(cfg.recentWorkspaces) ? cfg.recentWorkspaces : [];
+    return {
+      config: redactUserConfig(cfg),
+      doctor,
+      recentWorkspaces,
+      activeModelConfigured: Boolean(this.model),
+      workspace: this.workspace.root,
+      workspaceName: basename(this.workspace.root) || this.workspace.root,
+      defaultMode: this.approvalMode,
+    };
+  }
+
+  async updateSettings(patch: {
+    provider?: ProviderKind;
+    model?: string;
+    baseUrl?: string;
+    cliPath?: string;
+    apiKey?: string;
+    approvalMode?: ApprovalMode;
+    osSandbox?: 'auto' | 'off';
+    theme?: 'dark' | 'light';
+    voice?: VoiceConfig;
+  }): Promise<StudioSettingsDto> {
+    const configPatch: Partial<UserConfig> = {};
+    if (
+      patch.provider === 'openai'
+      || patch.provider === 'anthropic'
+      || patch.provider === 'claude-cli'
+      || patch.provider === 'codex-cli'
+    ) {
+      configPatch.provider = patch.provider;
+    }
+    if (patch.model !== undefined) configPatch.model = patch.model.trim();
+    if (patch.baseUrl !== undefined) configPatch.baseUrl = patch.baseUrl.trim();
+    if (patch.cliPath !== undefined) configPatch.cliPath = patch.cliPath.trim();
+    if (patch.approvalMode && isValidMode(patch.approvalMode)) {
+      configPatch.approvalMode = patch.approvalMode;
+      this.setMode(patch.approvalMode);
+    }
+    if (patch.osSandbox === 'auto' || patch.osSandbox === 'off') {
+      configPatch.osSandbox = patch.osSandbox;
+      this.runtime.osSandbox = patch.osSandbox;
+    }
+    if (patch.theme === 'dark' || patch.theme === 'light') {
+      configPatch.theme = patch.theme;
+    }
+    if (patch.voice !== undefined) {
+      const existing = await loadUserConfig();
+      configPatch.voice = { ...(existing.voice ?? {}), ...patch.voice };
+    }
+
+    // Store API keys encrypted in the global vault rather than plaintext config.json
+    if (typeof patch.apiKey === 'string' && patch.apiKey.trim()) {
+      const effectiveProvider = patch.provider ?? (await loadUserConfig()).provider ?? 'openai';
+      if (effectiveProvider === 'anthropic' || effectiveProvider === 'openai') {
+        const secretName = effectiveProvider === 'anthropic' ? 'ANTHROPIC_API_KEY' : 'OPENAI_API_KEY';
+        await this.setSecret(secretName, patch.apiKey.trim(), { scope: 'global', allow: [] });
+      }
+    }
+
+    await saveUserConfig(configPatch);
+
+    if (!this.hasInjectedModel) {
+      const nextModel = createModel(undefined, this.workspace.root);
+      this.model = nextModel;
+      this.runtime.model = nextModel;
+    }
+    return this.getSettings();
+  }
+
+  async transcribeAudio(
+    audio: Buffer,
+    options?: { mimeType?: string; overrideConfig?: Partial<VoiceConfig> },
+  ): Promise<TranscribeResult> {
+    const cfg = await loadUserConfig();
+    const effectiveVoice: VoiceConfig = {
+      ...(cfg.voice ?? {}),
+      ...(options?.overrideConfig ?? {}),
+    };
+    return transcribeAudio(audio, effectiveVoice, {
+      mimeType: options?.mimeType,
+      secrets: this.getSecrets(),
+    });
+  }
+
+  // ---- Encrypted Secrets & Plain Vars ----
+
   private getSecrets(): SecretManager {
     if (!this.runtime.secrets) {
       this.runtime.secrets = new SecretManager(this.workspace.root);
@@ -273,7 +815,7 @@ export class HarnessSessionController {
     const sm = this.getSecrets();
     const meta = await sm.setSecret(name, value, options);
     sm.registerSecretResources(this.grantbound);
-    if (!this.model && (meta.name === 'OPENAI_API_KEY' || meta.name === 'ANTHROPIC_API_KEY')) {
+    if (!this.hasInjectedModel && (meta.name === 'OPENAI_API_KEY' || meta.name === 'ANTHROPIC_API_KEY')) {
       const nextModel = createModel(undefined, this.workspace.root);
       if (nextModel) {
         this.model = nextModel;
@@ -299,17 +841,88 @@ export class HarnessSessionController {
     return this.getSecrets().deleteVar(name, scope);
   }
 
+  // ---- Pending Approvals & Sessions ----
+
   listPendingApprovals(): Array<{ sessionId: string; approval: ApprovalRequest }> {
     return [...this.pendingApprovals.values()].map(p => ({ sessionId: p.sessionId, approval: p.request }));
   }
 
   async listSessions(): Promise<SessionSummary[]> {
-    return this.store.listSessions();
+    const list = await this.store.listSessions(this.coder.id);
+    return list.map(item => ({
+      ...item,
+      approvalMode: this.sessionModes.get(item.runId) ?? item.approvalMode ?? this.approvalMode,
+    }));
+  }
+
+  async createSession(options: { title?: string; approvalMode?: ApprovalMode } = {}): Promise<SessionMeta> {
+    const sessionId = randomUUID();
+    const mode = options.approvalMode && isValidMode(options.approvalMode)
+      ? options.approvalMode
+      : this.approvalMode;
+    this.sessionModes.set(sessionId, mode);
+    applySessionApprovalMode(this.grantbound, sessionId, mode, this.coder.id);
+    return this.store.upsertSessionMeta(this.coder.id, sessionId, {
+      title: options.title?.trim() || undefined,
+      approvalMode: mode,
+    });
+  }
+
+  async getSessionDetail(sessionId: string): Promise<SessionDetailDto> {
+    const [meta, events] = await Promise.all([
+      this.store.getSessionMeta(this.coder.id, sessionId),
+      this.store.readSessionRaw(this.coder.id, sessionId),
+    ]);
+    const customMode = this.sessionModes.get(sessionId) ?? meta?.approvalMode;
+    return {
+      sessionId,
+      title: meta?.title,
+      approvalMode: customMode ?? this.approvalMode,
+      hasCustomMode: Boolean(customMode),
+      events,
+      createdAt: meta?.createdAt,
+      updatedAt: meta?.updatedAt,
+    };
+  }
+
+  async updateSession(
+    sessionId: string,
+    patch: { title?: string; approvalMode?: ApprovalMode },
+  ): Promise<SessionMeta> {
+    if (patch.approvalMode !== undefined) {
+      if (!isValidMode(patch.approvalMode)) {
+        throw new Error('invalid approvalMode');
+      }
+      this.sessionModes.set(sessionId, patch.approvalMode);
+      applySessionApprovalMode(this.grantbound, sessionId, patch.approvalMode, this.coder.id);
+    }
+    return this.store.upsertSessionMeta(this.coder.id, sessionId, {
+      ...(patch.title !== undefined ? { title: patch.title.trim() } : {}),
+      ...(patch.approvalMode !== undefined ? { approvalMode: patch.approvalMode } : {}),
+    });
+  }
+
+  async deleteSession(sessionId: string): Promise<boolean> {
+    this.cancelSession(sessionId);
+    this.sessionModes.delete(sessionId);
+    clearSessionApprovalMode(this.grantbound, sessionId, this.coder.id);
+    // Remove session-scoped allowlist rules belonging to this chat
+    for (const rule of this.listAllowlistRules()) {
+      if (rule.sessionId === sessionId) {
+        this.grantbound.policy.remove(rule.id);
+      }
+    }
+    return this.store.deleteSession(this.coder.id, sessionId);
   }
 
   async forkSession(sourceRunId: string): Promise<{ sessionId: string; copiedEvents: number }> {
     const newId = randomUUID();
     const copiedEvents = await this.store.forkSession(this.coder.id, sourceRunId, newId);
+    const sourceMode = this.sessionModes.get(sourceRunId);
+    if (sourceMode) {
+      this.sessionModes.set(newId, sourceMode);
+      applySessionApprovalMode(this.grantbound, newId, sourceMode, this.coder.id);
+    }
     return { sessionId: newId, copiedEvents };
   }
 
@@ -335,6 +948,7 @@ export class HarnessSessionController {
       reason?: string;
       alwaysAllow?: 'session' | 'workspace';
       commandPrefix?: string;
+      pathPrefix?: string;
     },
   ): Promise<boolean> {
     const pending = this.pendingApprovals.get(requestId);
@@ -342,19 +956,17 @@ export class HarnessSessionController {
     this.pendingApprovals.delete(requestId);
 
     if (decision.approved && decision.alwaysAllow) {
-      const ruleId = `allowlist-${pending.request.capability.id}-${randomUUID().slice(0, 8)}`;
-      const condition = decision.commandPrefix
-        ? conditions.inputPrefix('command', decision.commandPrefix)
-        : undefined;
-      addAllowlistRule(this.grantbound, {
-        id: ruleId,
-        subjectId: this.coder.id,
+      await this.upsertAllowlistRule({
         capabilityId: pending.request.capability.id,
-        condition,
+        commandPrefix: decision.commandPrefix,
+        pathPrefix: decision.pathPrefix,
+        scope: decision.alwaysAllow,
+        sessionId: decision.alwaysAllow === 'session' ? pending.sessionId : undefined,
       });
-      if (decision.alwaysAllow === 'workspace' && this.store.persistence.savePolicy) {
-        const added = this.grantbound.policy.list().find(p => p.id === ruleId);
-        if (added) await this.store.persistence.savePolicy(added);
+      // If this chat was pinned to strict `ask` mode (priority 28), switch the chat to `allowlist` (priority 22)
+      // so the allowlist rule the user just approved takes effect for subsequent calls in this chat.
+      if (this.sessionModes.get(pending.sessionId) === 'ask') {
+        this.setMode('allowlist', pending.sessionId);
       }
     }
 
@@ -390,11 +1002,22 @@ export class HarnessSessionController {
     return true;
   }
 
-  startMessage(options: { sessionId?: string; prompt: string; maxTurns?: number }): { sessionId: string; promise: Promise<LoopResult> } {
+  startMessage(options: {
+    sessionId?: string;
+    prompt: string;
+    maxTurns?: number;
+    approvalMode?: ApprovalMode;
+  }): { sessionId: string; promise: Promise<LoopResult> } {
     const sessionId = options.sessionId ?? randomUUID();
+    if (options.approvalMode && isValidMode(options.approvalMode)) {
+      this.sessionModes.set(sessionId, options.approvalMode);
+      applySessionApprovalMode(this.grantbound, sessionId, options.approvalMode, this.coder.id);
+      void this.store.upsertSessionMeta(this.coder.id, sessionId, { approvalMode: options.approvalMode }).catch(() => {});
+    }
+    const effectiveMode = this.getMode(sessionId);
     const ac = new AbortController();
     this.activeControllers.set(sessionId, ac);
-    this.emit({ type: 'session_started', sessionId, mode: this.approvalMode });
+    this.emit({ type: 'session_started', sessionId, mode: effectiveMode });
 
     const promise = (async (): Promise<LoopResult> => {
       try {
@@ -406,7 +1029,7 @@ export class HarnessSessionController {
           }
         }
         if (!this.model) {
-          throw new Error('MODEL_NOT_CONFIGURED: Set OPENAI_API_KEY or ANTHROPIC_API_KEY (or store in Secrets Vault)');
+          throw new Error('MODEL_NOT_CONFIGURED: Configure an OpenAI or Anthropic API key in Settings → General & Models (or Secrets Vault).');
         }
         const state = await loadHarnessState(this.workspace, this.store, this.coder.id);
         const session = new SessionLog(this.workspace, sessionId, this.store, this.coder.id);

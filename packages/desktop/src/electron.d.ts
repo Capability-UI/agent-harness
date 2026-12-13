@@ -3,6 +3,7 @@
 declare module 'electron' {
   export interface App {
     isPackaged: boolean;
+    dock?: { setIcon(image: string): void };
     whenReady(): Promise<void>;
     quit(): void;
     on(event: string, listener: (...args: unknown[]) => void): this;
@@ -13,6 +14,7 @@ declare module 'electron' {
     minWidth?: number;
     minHeight?: number;
     title?: string;
+    icon?: string;
     backgroundColor?: string;
     webPreferences?: {
       preload?: string;
@@ -51,5 +53,12 @@ declare module 'electron' {
     on(event: string, listener: () => void): this;
     static isSupported(): boolean;
   }
+  export const session: {
+    defaultSession: {
+      setPermissionRequestHandler(
+        handler: (webContents: { getURL(): string }, permission: string, callback: (granted: boolean) => void) => void,
+      ): void;
+    };
+  };
   export const app: App;
 }

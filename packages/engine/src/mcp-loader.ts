@@ -1,4 +1,5 @@
-import { readFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { dirname } from 'node:path';
 import {
   MCPClient,
   mountMCPAsync,
@@ -17,10 +18,33 @@ export interface McpServerConfig {
   headers?: Record<string, string>;
   allow?: string[];
   defaultConfirmation?: 'none' | 'explicit' | 'human_review';
+  enabled?: boolean;
+  description?: string;
 }
 
 export interface McpConfigFile {
   servers?: Record<string, McpServerConfig>;
+}
+
+/** Read `.harness/mcp.json` without interpolating secrets (preserves `${secret:NAME}` placeholders). */
+export async function readMcpConfigFile(workspace: Workspace): Promise<McpConfigFile> {
+  const configPath = workspace.join(HARNESS_DIR, 'mcp.json');
+  try {
+    const raw = await readFile(configPath, 'utf8');
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { servers: {} };
+    const rec = parsed as McpConfigFile;
+    return { servers: rec.servers && typeof rec.servers === 'object' ? rec.servers : {} };
+  } catch {
+    return { servers: {} };
+  }
+}
+
+/** Persist `.harness/mcp.json` cleanly inside the workspace. */
+export async function writeMcpConfigFile(workspace: Workspace, config: McpConfigFile): Promise<void> {
+  const configPath = workspace.join(HARNESS_DIR, 'mcp.json');
+  await mkdir(dirname(configPath), { recursive: true });
+  await writeFile(configPath, `${JSON.stringify({ servers: config.servers ?? {} }, null, 2)}\n`, 'utf8');
 }
 
 /** Create an HTTP JSON-RPC MCPClient for an external streamable-HTTP MCP server. */
@@ -40,6 +64,32 @@ export function createHttpMcpClient(url: string, headers: Record<string, string>
   });
 }
 
+/** Mount a single external MCP server onto Grantbound, applying secret interpolation and allow-list grants. */
+export async function mountSingleMcpServer(
+  namespace: string,
+  cfg: McpServerConfig,
+  grantbound: Grantbound,
+  subjectId = 'agent:coder',
+  secrets: SecretManager,
+): Promise<MountedRemote> {
+  const target = `mcp:${namespace}`;
+  const resolvedUrl = secrets.interpolate(cfg.url, target);
+  const resolvedHeaders: Record<string, string> = {};
+  for (const [k, v] of Object.entries(cfg.headers ?? {})) {
+    resolvedHeaders[k] = secrets.interpolate(v, target);
+  }
+  const client = createHttpMcpClient(resolvedUrl, resolvedHeaders);
+  const mounted = await mountMCPAsync(grantbound, client, {
+    namespace,
+    defaultConfirmation: cfg.defaultConfirmation ?? 'explicit',
+  });
+  if (cfg.allow && cfg.allow.length > 0) {
+    const ids = cfg.allow.map(name => (name.startsWith(`${namespace}.`) ? name : `${namespace}.${name}`));
+    allowCapabilitiesFor(grantbound, subjectId, ids);
+  }
+  return mounted;
+}
+
 /**
  * Load `.harness/mcp.json`, mount each external MCP server onto Grantbound via `mountMCPAsync`,
  * and grant only explicitly allow-listed tools to `subjectId` (deny-by-default otherwise).
@@ -52,38 +102,16 @@ export async function loadAndMountWorkspaceMcp(
   subjectId = 'agent:coder',
   secrets: SecretManager = new SecretManager(workspace.root),
 ): Promise<MountedRemote[]> {
-  const configPath = workspace.join(HARNESS_DIR, 'mcp.json');
-  let raw: string;
-  try {
-    raw = await readFile(configPath, 'utf8');
-  } catch {
-    return [];
-  }
-  let parsed: McpConfigFile;
-  try {
-    parsed = JSON.parse(raw) as McpConfigFile;
-  } catch {
-    return [];
-  }
+  const parsed = await readMcpConfigFile(workspace);
   const mountedList: MountedRemote[] = [];
   for (const [namespace, cfg] of Object.entries(parsed.servers ?? {})) {
-    if (!cfg?.url) continue;
-    const target = `mcp:${namespace}`;
-    const resolvedUrl = secrets.interpolate(cfg.url, target);
-    const resolvedHeaders: Record<string, string> = {};
-    for (const [k, v] of Object.entries(cfg.headers ?? {})) {
-      resolvedHeaders[k] = secrets.interpolate(v, target);
+    if (!cfg?.url || cfg.enabled === false) continue;
+    try {
+      const mounted = await mountSingleMcpServer(namespace, cfg, grantbound, subjectId, secrets);
+      mountedList.push(mounted);
+    } catch {
+      // Keep booting other connectors even if one remote MCP endpoint is temporarily unreachable
     }
-    const client = createHttpMcpClient(resolvedUrl, resolvedHeaders);
-    const mounted = await mountMCPAsync(grantbound, client, {
-      namespace,
-      defaultConfirmation: cfg.defaultConfirmation ?? 'explicit',
-    });
-    if (cfg.allow && cfg.allow.length > 0) {
-      const ids = cfg.allow.map(name => (name.startsWith(`${namespace}.`) ? name : `${namespace}.${name}`));
-      allowCapabilitiesFor(grantbound, subjectId, ids);
-    }
-    mountedList.push(mounted);
   }
   return mountedList;
 }

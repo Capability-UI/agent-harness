@@ -1,0 +1,321 @@
+export type ApprovalMode = 'ask' | 'allowlist' | 'turbo' | 'autonomous';
+export type ProviderKind = 'openai' | 'anthropic' | 'claude-cli' | 'codex-cli';
+export type VoiceEngineKind = 'local-http' | 'local-cli' | 'custom-cmd' | 'browser';
+export type NavSection = 'chat' | 'connectors' | 'memories' | 'settings';
+export type SettingsTab = 'general' | 'voice' | 'permissions' | 'secrets' | 'receipts' | 'advanced';
+
+export interface VoiceConfigDto {
+  engine?: VoiceEngineKind;
+  preset?: string;
+  endpoint?: string;
+  model?: string;
+  binaryPath?: string;
+  modelPath?: string;
+  commandTemplate?: string;
+  language?: string;
+  apiKeySecret?: string;
+  autoSend?: boolean;
+}
+
+export interface DetectedCliProviderDto {
+  id: 'claude-cli' | 'codex-cli';
+  label: string;
+  binary: string;
+  available: boolean;
+  version?: string;
+}
+
+export interface DetectedVoiceBinaryDto {
+  binary: string;
+  label: string;
+  available: boolean;
+  version?: string;
+}
+
+export interface ModeMeta {
+  id: ApprovalMode;
+  label: string;
+  shortLabel: string;
+  tagline: string;
+  description: string;
+  guardrailNote: string;
+  tone: 'neutral' | 'info' | 'warn' | 'danger';
+}
+
+export const APPROVAL_MODES: ModeMeta[] = [
+  {
+    id: 'ask',
+    label: 'Ask every time',
+    shortLabel: 'Ask',
+    tagline: 'Confirm every write, edit, command, and subagent',
+    description:
+      'Read-only tools run freely. Every file edit, file creation, shell command, and subagent call pauses for your explicit approval—even if it matches an allowlist rule.',
+    guardrailNote: 'Strictest interactive mode (Grantbound policy priority 28).',
+    tone: 'neutral',
+  },
+  {
+    id: 'allowlist',
+    label: 'Allowlist',
+    shortLabel: 'Allowlist',
+    tagline: 'Auto-run trusted rules, ask for everything else',
+    description:
+      'Actions matching your Allowlist rules (such as specific tools, command prefixes like "npm test", or paths like "src/") run automatically. Everything else asks for confirmation.',
+    guardrailNote: 'Allowlist rules (priority 25–26) override default prompts (priority 22).',
+    tone: 'info',
+  },
+  {
+    id: 'turbo',
+    label: 'Turbo',
+    shortLabel: 'Turbo',
+    tagline: 'Fast-track workspace edits and shell commands',
+    description:
+      'Auto-approves workspace file writes, edits, shell commands, script execution, and subagents in this chat. External MCP connectors still keep their own confirmation rules.',
+    guardrailNote: 'Priority-50 untrusted-input guardrails remain strictly enforced.',
+    tone: 'warn',
+  },
+  {
+    id: 'autonomous',
+    label: 'Autonomous',
+    shortLabel: 'Autonomous',
+    tagline: 'Run all granted capabilities without prompts',
+    description:
+      'Runs every capability already authorized for this agent in this chat without per-call confirmation prompts. Unauthorized capabilities remain denied by default.',
+    guardrailNote: 'Untrusted external inputs still escalate high-risk tools to human review (priority 50).',
+    tone: 'danger',
+  },
+];
+
+export const MODE_BY_ID: Record<ApprovalMode, ModeMeta> = Object.fromEntries(
+  APPROVAL_MODES.map(m => [m.id, m]),
+) as Record<ApprovalMode, ModeMeta>;
+
+export interface HealthDto {
+  ok: boolean;
+  workspace: string;
+  mode: ApprovalMode;
+  policyVersion: string;
+}
+
+export interface SessionSummaryDto {
+  subject: string;
+  runId: string;
+  title?: string;
+  approvalMode?: ApprovalMode;
+  preview?: string;
+  eventCount: number;
+  firstAt: string;
+  lastAt: string;
+}
+
+export interface SessionEventDto {
+  kind: 'user' | 'assistant' | 'tool' | 'denied' | 'stop';
+  at: string;
+  text?: string;
+  name?: string;
+  input?: unknown;
+  observation?: string;
+  receiptId?: string;
+  status?: string;
+  reason?: string;
+}
+
+export interface SessionDetailDto {
+  sessionId: string;
+  title?: string;
+  approvalMode: ApprovalMode;
+  hasCustomMode: boolean;
+  events: SessionEventDto[];
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface AllowlistRuleDto {
+  id: string;
+  capabilityId: string;
+  commandPrefix?: string;
+  pathPrefix?: string;
+  scope: 'workspace' | 'session';
+  sessionId?: string;
+  priority: number;
+  persisted: boolean;
+}
+
+export interface ConnectorDto {
+  name: string;
+  url: string;
+  headers: Record<string, string>;
+  allow: string[];
+  defaultConfirmation: 'none' | 'explicit' | 'human_review';
+  enabled: boolean;
+  description?: string;
+  status: 'connected' | 'error' | 'disabled' | 'configured';
+  tools: string[];
+  error?: string;
+  checkedAt?: string;
+}
+
+export interface MemorySnapshotDto {
+  subject: string;
+  memory: unknown;
+  progress: string;
+  subagentMemories: Array<{ subject: string; memory: unknown; progress: string }>;
+}
+
+export interface SkillIndexDto {
+  name: string;
+  description: string;
+  path: string;
+}
+
+export interface InstructionsSnapshotDto {
+  agentsMd: string;
+  systemPrompt: string;
+  skills: SkillIndexDto[];
+}
+
+export interface DoctorReportDto {
+  ok: boolean;
+  nodeVersion: string;
+  nodeOk: boolean;
+  sqliteOk: boolean;
+  osSandbox: string;
+  configPath: string;
+  configExists: boolean;
+  providerConfigured: boolean;
+  providerSource: 'env' | 'config' | 'vault' | 'cli' | 'none';
+  detectedClis?: DetectedCliProviderDto[];
+  detectedVoiceBinaries?: DetectedVoiceBinaryDto[];
+  secretsCount: number;
+  varsCount: number;
+  guiBundleFound: boolean;
+  warnings: string[];
+}
+
+export interface StudioSettingsDto {
+  config: {
+    provider?: ProviderKind;
+    apiKey?: string;
+    baseUrl?: string;
+    model?: string;
+    cliPath?: string;
+    approvalMode?: ApprovalMode;
+    osSandbox?: 'auto' | 'off';
+    theme?: 'dark' | 'light';
+    voice?: VoiceConfigDto;
+  };
+  doctor: DoctorReportDto;
+  recentWorkspaces: string[];
+  activeModelConfigured: boolean;
+  workspace: string;
+  workspaceName: string;
+  defaultMode: ApprovalMode;
+}
+
+export interface SecretMetaDto {
+  name: string;
+  scope: 'global' | 'workspace';
+  allow: string[];
+  updatedAt: string;
+  hint: string;
+}
+
+export interface VarDto {
+  name: string;
+  value: string;
+  scope: 'global' | 'workspace';
+}
+
+export interface PendingApproval {
+  sessionId: string;
+  approval: {
+    requestId: string;
+    capability: { id: string; risk: string; uiHints?: { label?: string; previewFormat?: string } };
+    input: unknown;
+    preview: {
+      capability: string;
+      input: unknown;
+      sideEffects: string[];
+      risk: string;
+      uiHints?: { label?: string; previewFormat?: string };
+    };
+  };
+}
+
+export interface PolicyDto {
+  id: string;
+  effect: string;
+  principal: Record<string, unknown>;
+  operation: string | string[];
+  resource: { id: string };
+  priority: number;
+  conditions?: unknown[];
+  obligations?: Array<{ type: string; mode?: string }>;
+}
+
+export interface ReceiptDto {
+  id: string;
+  status: string;
+  actor: { id: string; type: string };
+  onBehalfOf?: { id: string; type: string };
+  approvedBy?: string;
+  capability: string;
+  operation?: string;
+  reversibleBy?: string;
+  createdAt: string;
+  decision: { reasonCode: string };
+}
+
+export interface DelegationDto {
+  id: string;
+  from: { id: string };
+  to: { id: string };
+  capability: string;
+  operations: string[];
+  expiresAt: string;
+}
+
+export interface ResourceDto {
+  id: string;
+  type: string;
+  sensitivity: string;
+  owner?: string;
+  description?: string;
+}
+
+export interface SubagentDto {
+  name: string;
+  id: string;
+  displayName?: string;
+  allow: string[];
+  model?: string;
+}
+
+export interface FeedItem {
+  id: string;
+  kind: 'user' | 'assistant' | 'tool' | 'error';
+  text: string;
+  at?: string;
+  toolName?: string;
+  toolArgs?: string;
+  toolOutput?: string;
+  toolStatus?: 'running' | 'succeeded' | 'denied' | 'failed';
+  receiptId?: string;
+  reversible?: boolean;
+}
+
+export interface DesktopBridge {
+  platform?: string;
+  openWorkspace?: () => Promise<void>;
+  switchWorkspace?: (workspaceDir: string) => Promise<void>;
+}
+
+export interface BeforeInstallPromptEvent extends Event {
+  prompt(): Promise<void>;
+  userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
+}
+
+declare global {
+  interface Window {
+    grantboundDesktop?: DesktopBridge;
+  }
+}

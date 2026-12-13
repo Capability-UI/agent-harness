@@ -9,7 +9,7 @@ export interface AuthorizedCapabilityDto {
   sideEffects: string[];
   confirmation: string;
   uiHints?: { label?: string; group?: string; previewFormat?: string; destructive?: boolean };
-  obligations: Array<{ type: string }>;
+  obligations: Array<{ type: string; mode?: string }>;
   actionToken?: string;
 }
 
@@ -56,34 +56,36 @@ export function GenerativeViewCard({
   const capMap = new Map((authorizedView?.capabilities ?? []).map(c => [c.id, c]));
 
   return (
-    <div className="card" style={{ borderColor: '#58a6ff' }}>
-      <div className="card-header">
+    <div className="panel-card view-card">
+      <div className="panel-card-header">
         <strong>{view.title}</strong>
-        <span className="pill">{view.kind}</span>
+        <span className="badge">{view.kind}</span>
       </div>
-      {view.description && <div style={{ color: 'var(--muted)', fontSize: 12 }}>{view.description}</div>}
+      {view.description && <p className="card-desc">{view.description}</p>}
 
       {view.kind === 'table' && Array.isArray(view.data) && view.data.length > 0 && typeof view.data[0] === 'object' ? (
-        <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
-          <thead>
-            <tr>
-              {Object.keys(view.data[0] as Record<string, unknown>).map(col => (
-                <th key={col} style={{ textAlign: 'left', borderBottom: '1px solid var(--border)', padding: '4px 6px' }}>{col}</th>
-              ))}
-            </tr>
-          </thead>
-          <tbody>
-            {(view.data as Array<Record<string, unknown>>).map((row, idx) => (
-              <tr key={idx}>
-                {Object.values(row).map((val, cIdx) => (
-                  <td key={cIdx} style={{ borderBottom: '1px solid #21262d', padding: '4px 6px' }}>{String(val)}</td>
+        <div className="table-scroll">
+          <table className="data-table">
+            <thead>
+              <tr>
+                {Object.keys(view.data[0] as Record<string, unknown>).map(col => (
+                  <th key={col}>{col}</th>
                 ))}
               </tr>
-            ))}
-          </tbody>
-        </table>
+            </thead>
+            <tbody>
+              {(view.data as Array<Record<string, unknown>>).map((row, idx) => (
+                <tr key={idx}>
+                  {Object.values(row).map((val, cIdx) => (
+                    <td key={cIdx}>{String(val)}</td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
       ) : view.data !== undefined ? (
-        <pre className="code">{JSON.stringify(view.data, null, 2)}</pre>
+        <pre className="code"><code>{JSON.stringify(view.data, null, 2)}</code></pre>
       ) : null}
 
       {view.actions && view.actions.length > 0 && (
@@ -93,7 +95,8 @@ export function GenerativeViewCard({
             return (
               <button
                 key={idx}
-                className="btn accent"
+                type="button"
+                className="btn primary"
                 disabled={!authCap}
                 title={authCap ? `Authorized (${authCap.risk} risk)` : 'Not authorized in current Grantbound AuthorizedView'}
                 onClick={() => onRunAction(act.capabilityId, act.presetInput ?? {}, authCap?.actionToken)}
