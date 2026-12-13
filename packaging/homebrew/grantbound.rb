@@ -1,7 +1,7 @@
 class Grantbound < Formula
   desc "Deny-by-default capability-governed coding agent CLI and Studio"
   homepage "https://github.com/Grantbound/agent-harness"
-  version "0.2.0"
+  version "0.2.1"
   license "MIT"
 
   on_macos do
