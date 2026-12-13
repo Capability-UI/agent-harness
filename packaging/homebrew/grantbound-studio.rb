@@ -1,9 +1,9 @@
 cask "grantbound-studio" do
   arch arm: "arm64", intel: "x64"
 
-  version "0.3.3"
-  sha256 arm:   "f58bf76204b5aa98cf892003763cc05c360dda88cfbc6f770686c3d0f48028b1",
-         intel: "f95b63eea704a4a0e88898c93a2944a86d3bc9bc3f192608f3945ff9f45093ea"
+  version "0.3.4"
+  sha256 arm:   "60fb8817fd38f16878166db7c89b52363ef8573fcfbe608b3c6714b212fcb1a1",
+         intel: "1c38bf3bd08b2685cc536f8a862849b0064a7b11bd35338e872b8a06baed4368"
 
   url "https://github.com/Grantbound/agent-harness/releases/download/v#{version}/grantbound-studio-macos-#{arch}.dmg"
   name "Grantbound Studio"
