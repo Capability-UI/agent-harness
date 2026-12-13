@@ -1,9 +1,9 @@
 cask "grantbound-studio" do
   arch arm: "arm64", intel: "x64"
 
-  version "0.3.2"
-  sha256 arm:   "ad1f4c40a19492c31595dfecedaf5c9254c8068a9f142908c28c4066e5df209b",
-         intel: "5e594cd4671ce9dcc481e6edbe02e2f8fa8f65dd2f9d381cdc34901fa5cf0d79"
+  version "0.3.3"
+  sha256 arm:   "f58bf76204b5aa98cf892003763cc05c360dda88cfbc6f770686c3d0f48028b1",
+         intel: "f95b63eea704a4a0e88898c93a2944a86d3bc9bc3f192608f3945ff9f45093ea"
 
   url "https://github.com/Grantbound/agent-harness/releases/download/v#{version}/grantbound-studio-macos-#{arch}.dmg"
   name "Grantbound Studio"
@@ -16,12 +16,6 @@ cask "grantbound-studio" do
   end
 
   app "Grantbound Studio.app"
-
-  postflight do
-    system_command "/usr/bin/xattr",
-                   args: ["-dr", "com.apple.quarantine", "#{appdir}/Grantbound Studio.app"],
-                   sudo: false
-  end
 
   zap trash: [
     "~/Library/Application Support/Grantbound Studio",
