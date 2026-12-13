@@ -7,6 +7,8 @@ import {
   type AllowlistRuleDto,
   type ApprovalMode,
   type DelegationDto,
+  type PolicyCatalogEntryDto,
+  type PolicyCategory,
   type PolicyDto,
   type ProviderKind,
   type ReceiptDto,
@@ -26,6 +28,7 @@ import {
   KeyIcon,
   MicIcon,
   MoonIcon,
+  PlusIcon,
   SettingsIcon,
   ShieldIcon,
   SunIcon,
@@ -56,6 +59,7 @@ interface SettingsPageProps {
   coderView: AuthorizedViewDto | null;
   allowlistRules: AllowlistRuleDto[];
   policies: PolicyDto[];
+  policyCatalog: PolicyCatalogEntryDto[];
   delegations: DelegationDto[];
   resources: ResourceDto[];
   receipts: ReceiptDto[];
@@ -70,7 +74,10 @@ interface SettingsPageProps {
   onSaveVar: (payload: { name: string; value: string; scope: 'workspace' | 'global' }) => Promise<void>;
   onDeleteVar: (name: string, scope: 'workspace' | 'global') => Promise<void>;
   onReverseReceipt: (id: string) => Promise<void>;
+  onAddPolicy: (policy: PolicyDto, persist: boolean) => Promise<void>;
   onRemovePolicy: (id: string) => Promise<void>;
+  onRestorePolicy: (id: string) => Promise<void>;
+  onRestoreDefaultPolicies: () => Promise<number>;
   onRevokeDelegation: (id: string) => Promise<void>;
 }
 
@@ -172,6 +179,7 @@ export function SettingsPage({
   coderView,
   allowlistRules,
   policies,
+  policyCatalog,
   delegations,
   resources,
   receipts,
@@ -186,7 +194,10 @@ export function SettingsPage({
   onSaveVar,
   onDeleteVar,
   onReverseReceipt,
+  onAddPolicy,
   onRemovePolicy,
+  onRestorePolicy,
+  onRestoreDefaultPolicies,
   onRevokeDelegation,
 }: SettingsPageProps) {
   // General & Models form state
@@ -229,6 +240,20 @@ export function SettingsPage({
 
   // Receipt filter
   const [receiptQuery, setReceiptQuery] = useState('');
+
+  // Policies catalog filter & custom policy form state
+  const [policyQuery, setPolicyQuery] = useState('');
+  const [policyStatusFilter, setPolicyStatusFilter] = useState<'all' | 'active' | 'removed'>('all');
+  const [policyCategoryFilter, setPolicyCategoryFilter] = useState<'all' | PolicyCategory>('all');
+  const [busyPolicyId, setBusyPolicyId] = useState<string | null>(null);
+  const [showAddPolicyForm, setShowAddPolicyForm] = useState(false);
+  const [newPolId, setNewPolId] = useState('');
+  const [newPolEffect, setNewPolEffect] = useState<'allow' | 'deny'>('allow');
+  const [newPolPrincipal, setNewPolPrincipal] = useState('agent:coder');
+  const [newPolOperations, setNewPolOperations] = useState('discover, inspect, execute');
+  const [newPolResourceId, setNewPolResourceId] = useState('workspace.read');
+  const [newPolPriority, setNewPolPriority] = useState('15');
+  const [newPolPersist, setNewPolPersist] = useState(true);
 
   useEffect(() => {
     if (!settings) return;
@@ -406,6 +431,121 @@ export function SettingsPage({
     );
   });
 
+  const effectiveCatalog: PolicyCatalogEntryDto[] =
+    policyCatalog.length > 0
+      ? policyCatalog
+      : policies.map(pol => ({
+          id: pol.id,
+          policy: pol,
+          active: true,
+          builtIn: false,
+          category: 'custom' as const,
+          label: pol.id,
+          description: `${pol.effect} on ${pol.resource.id}`,
+        }));
+
+  const activePolicyCount = effectiveCatalog.filter(e => e.active).length;
+  const removedPolicyCount = effectiveCatalog.length - activePolicyCount;
+  const missingBuiltInCount = effectiveCatalog.filter(e => e.builtIn && !e.active).length;
+
+  const filteredCatalog = effectiveCatalog.filter(entry => {
+    if (policyStatusFilter === 'active' && !entry.active) return false;
+    if (policyStatusFilter === 'removed' && entry.active) return false;
+    if (policyCategoryFilter !== 'all' && entry.category !== policyCategoryFilter) return false;
+    const q = policyQuery.trim().toLowerCase();
+    if (!q) return true;
+    const ops = Array.isArray(entry.policy.operation)
+      ? entry.policy.operation.join(' ')
+      : entry.policy.operation;
+    const principalText = Object.values(entry.policy.principal ?? {}).join(' ');
+    return (
+      entry.id.toLowerCase().includes(q)
+      || entry.label.toLowerCase().includes(q)
+      || entry.description.toLowerCase().includes(q)
+      || entry.category.toLowerCase().includes(q)
+      || entry.policy.resource.id.toLowerCase().includes(q)
+      || ops.toLowerCase().includes(q)
+      || principalText.toLowerCase().includes(q)
+    );
+  });
+
+  const handleTogglePolicy = async (entry: PolicyCatalogEntryDto) => {
+    setFormError(null);
+    setBusyPolicyId(entry.id);
+    try {
+      if (entry.active) {
+        await onRemovePolicy(entry.id);
+        flash(`Removed "${entry.label}" — click Add anytime to re-enable.`);
+      } else {
+        await onRestorePolicy(entry.id);
+        flash(`Added "${entry.label}" back.`);
+      }
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Failed to update policy');
+    } finally {
+      setBusyPolicyId(null);
+    }
+  };
+
+  const handleRestoreDefaults = async () => {
+    setFormError(null);
+    setBusyPolicyId('__restore_defaults__');
+    try {
+      const count = await onRestoreDefaultPolicies();
+      flash(count > 0 ? `Restored ${count} default policy(ies).` : 'All default policies are already active.');
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Failed to restore default policies');
+    } finally {
+      setBusyPolicyId(null);
+    }
+  };
+
+  const handleCreateCustomPolicy = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFormError(null);
+    const resourceId = newPolResourceId.trim();
+    const ops = newPolOperations.split(',').map(s => s.trim()).filter(Boolean);
+    const priority = Number(newPolPriority);
+    if (!resourceId || ops.length === 0 || !Number.isFinite(priority)) {
+      setFormError('Resource ID, at least one operation, and a valid numeric priority are required.');
+      return;
+    }
+    const rawPrincipal = newPolPrincipal.trim() || 'agent:coder';
+    const principal: Record<string, unknown> = rawPrincipal.startsWith('type:')
+      ? { type: rawPrincipal.slice('type:'.length).trim() }
+      : { id: rawPrincipal };
+    const id =
+      newPolId.trim()
+      || `custom-${newPolEffect}-${resourceId.replace(/[^a-zA-Z0-9._-]/g, '_')}-${Date.now().toString(36).slice(-4)}`;
+
+    try {
+      await onAddPolicy(
+        {
+          id,
+          effect: newPolEffect,
+          principal,
+          operation: ops.length === 1 ? ops[0]! : ops,
+          resource: { id: resourceId },
+          priority,
+        },
+        newPolPersist,
+      );
+      setNewPolId('');
+      setShowAddPolicyForm(false);
+      flash(`Added policy "${id}".`);
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Failed to add policy');
+    }
+  };
+
+  const knownResourceSuggestions = Array.from(
+    new Set([
+      ...effectiveCatalog.map(e => e.policy.resource.id),
+      ...(coderView?.capabilities ?? []).map(c => c.id),
+      ...resources.map(r => r.id),
+    ]),
+  ).sort();
+
   return (
     <div className="page-stage">
       <header className="page-header">
@@ -462,6 +602,9 @@ export function SettingsPage({
             onClick={() => onSelectTab('advanced')}
           >
             <ShieldIcon size={15} /> Policies &amp; Resources
+            {effectiveCatalog.length > 0 && (
+              <span className="nav-badge">{activePolicyCount}/{effectiveCatalog.length}</span>
+            )}
           </button>
         </nav>
 
@@ -1144,7 +1287,7 @@ export function SettingsPage({
             </div>
           )}
 
-          {/* ADVANCED: RAW POLICIES, DELEGATIONS, RESOURCES */}
+          {/* ADVANCED: POLICIES CATALOG, DELEGATIONS, RESOURCES */}
           {activeTab === 'advanced' && (
             <div className="stack-list">
               {delegations.length > 0 && (
@@ -1164,27 +1307,242 @@ export function SettingsPage({
                 </div>
               )}
 
-              <div className="section-subhead">
-                <span>Raw Grantbound Policies ({policies.length})</span>
-                <span className="muted-tiny">Prefer the Allowlist tab for editing allowlist rules</span>
-              </div>
-              {policies.map(p => (
-                <div key={p.id} className="rule-card">
-                  <div className="rule-card-body">
-                    <div className="rule-card-title mono">{p.id}</div>
-                    <div className="rule-card-meta">
-                      <span className="badge mono">priority {p.priority}</span>
-                      <span className="muted-tiny">
-                        {p.effect} {Array.isArray(p.operation) ? p.operation.join(', ') : p.operation} on{' '}
-                        <code>{p.resource.id}</code>
-                      </span>
+              <div className="panel-card form-stack">
+                <div className="panel-card-header">
+                  <div>
+                    <strong>Grantbound Policies ({activePolicyCount} active{removedPolicyCount > 0 ? ` · ${removedPolicyCount} removed` : ''})</strong>
+                    <div className="muted-tiny">
+                      All built-in and custom policies are listed below so you can remove or add any policy back in one click.
                     </div>
                   </div>
-                  <button type="button" className="btn subtle" onClick={() => void onRemovePolicy(p.id)}>
-                    Remove
-                  </button>
+                  <div className="row-actions">
+                    {missingBuiltInCount > 0 && (
+                      <button
+                        type="button"
+                        className="btn subtle"
+                        disabled={busyPolicyId !== null}
+                        onClick={() => void handleRestoreDefaults()}
+                      >
+                        <UndoIcon size={13} /> Restore Defaults ({missingBuiltInCount})
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className={`btn ${showAddPolicyForm ? 'subtle' : 'primary'}`}
+                      onClick={() => setShowAddPolicyForm(v => !v)}
+                    >
+                      <PlusIcon size={13} /> {showAddPolicyForm ? 'Cancel' : 'Add Custom Policy'}
+                    </button>
+                  </div>
                 </div>
-              ))}
+
+                {showAddPolicyForm && (
+                  <form className="policy-create-form form-stack" onSubmit={e => void handleCreateCustomPolicy(e)}>
+                    <div className="form-row-2">
+                      <label className="field">
+                        <span>Effect</span>
+                        <select
+                          value={newPolEffect}
+                          onChange={e => setNewPolEffect(e.target.value as 'allow' | 'deny')}
+                        >
+                          <option value="allow">allow</option>
+                          <option value="deny">deny</option>
+                        </select>
+                      </label>
+                      <label className="field">
+                        <span>Principal <em className="muted">(subject ID or <code>type:agent</code>)</em></span>
+                        <input
+                          value={newPolPrincipal}
+                          onChange={e => setNewPolPrincipal(e.target.value)}
+                          placeholder="agent:coder"
+                          required
+                        />
+                      </label>
+                    </div>
+                    <div className="form-row-2">
+                      <label className="field">
+                        <span>Resource / Capability ID</span>
+                        <input
+                          list="policy-resource-suggestions"
+                          value={newPolResourceId}
+                          onChange={e => setNewPolResourceId(e.target.value)}
+                          placeholder="workspace.bash, workspace.write, artifact:file:**"
+                          required
+                        />
+                        <datalist id="policy-resource-suggestions">
+                          {knownResourceSuggestions.map(id => (
+                            <option key={id} value={id} />
+                          ))}
+                        </datalist>
+                      </label>
+                      <label className="field">
+                        <span>Operations <em className="muted">(comma-separated)</em></span>
+                        <input
+                          value={newPolOperations}
+                          onChange={e => setNewPolOperations(e.target.value)}
+                          placeholder="discover, inspect, execute"
+                          required
+                        />
+                      </label>
+                    </div>
+                    <div className="form-row-2">
+                      <label className="field">
+                        <span>Policy ID <em className="muted">(optional — auto-generated if blank)</em></span>
+                        <input
+                          value={newPolId}
+                          onChange={e => setNewPolId(e.target.value)}
+                          placeholder="custom-deny-workspace.bash"
+                        />
+                      </label>
+                      <label className="field">
+                        <span>Priority <em className="muted">(higher wins; taint guard is 50)</em></span>
+                        <input
+                          type="number"
+                          value={newPolPriority}
+                          onChange={e => setNewPolPriority(e.target.value)}
+                          required
+                        />
+                      </label>
+                    </div>
+                    <div className="form-footer">
+                      <label className="checkbox-row">
+                        <input
+                          type="checkbox"
+                          checked={newPolPersist}
+                          onChange={e => setNewPolPersist(e.target.checked)}
+                        />
+                        <span>Persist in workspace database (survives restarts)</span>
+                      </label>
+                      <button type="submit" className="btn primary">Save Policy</button>
+                    </div>
+                  </form>
+                )}
+
+                <div className="filter-row">
+                  <input
+                    value={policyQuery}
+                    onChange={e => setPolicyQuery(e.target.value)}
+                    placeholder="Filter policies by name, ID, resource, or principal…"
+                  />
+                  <span className="muted-tiny">{filteredCatalog.length} / {effectiveCatalog.length}</span>
+                </div>
+
+                <div className="policy-filter-bar">
+                  <div className="chip-row">
+                    <button
+                      type="button"
+                      className={`chip-btn ${policyStatusFilter === 'all' ? 'active' : ''}`}
+                      onClick={() => setPolicyStatusFilter('all')}
+                    >
+                      All ({effectiveCatalog.length})
+                    </button>
+                    <button
+                      type="button"
+                      className={`chip-btn ${policyStatusFilter === 'active' ? 'active' : ''}`}
+                      onClick={() => setPolicyStatusFilter('active')}
+                    >
+                      Active ({activePolicyCount})
+                    </button>
+                    <button
+                      type="button"
+                      className={`chip-btn ${policyStatusFilter === 'removed' ? 'active' : ''}`}
+                      onClick={() => setPolicyStatusFilter('removed')}
+                    >
+                      Removed ({removedPolicyCount})
+                    </button>
+                  </div>
+                  <div className="chip-row">
+                    {(
+                      [
+                        ['all', 'All types'],
+                        ['capability', 'Tools'],
+                        ['guardrail', 'Guardrails'],
+                        ['resource', 'Resources'],
+                        ['mode', 'Mode'],
+                        ['allowlist', 'Allowlist'],
+                        ['custom', 'Custom'],
+                      ] as Array<['all' | PolicyCategory, string]>
+                    ).map(([cat, label]) => {
+                      const count = cat === 'all'
+                        ? effectiveCatalog.length
+                        : effectiveCatalog.filter(e => e.category === cat).length;
+                      if (cat !== 'all' && count === 0) return null;
+                      return (
+                        <button
+                          key={cat}
+                          type="button"
+                          className={`chip-btn ${policyCategoryFilter === cat ? 'active' : ''}`}
+                          onClick={() => setPolicyCategoryFilter(cat)}
+                        >
+                          {label} ({count})
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+
+              {filteredCatalog.length === 0 ? (
+                <div className="empty-card">No policies match the current filter.</div>
+              ) : (
+                filteredCatalog.map(entry => {
+                  const p = entry.policy;
+                  const ops = Array.isArray(p.operation) ? p.operation.join(', ') : p.operation;
+                  const principalText =
+                    typeof p.principal?.id === 'string'
+                      ? p.principal.id
+                      : typeof p.principal?.type === 'string'
+                        ? `type:${p.principal.type}`
+                        : 'any';
+                  const isBusy = busyPolicyId === entry.id || busyPolicyId === '__restore_defaults__';
+                  return (
+                    <div
+                      key={entry.id}
+                      className={`rule-card ${entry.active ? '' : 'inactive'}`}
+                    >
+                      <div className="rule-card-body">
+                        <div className="connector-title-wrap">
+                          <span className={`status-dot ${entry.active ? 'ok' : 'off'}`} />
+                          <span className="rule-card-title">{entry.label}</span>
+                          <span className={`badge ${entry.active ? 'allow' : ''}`}>
+                            {entry.active ? 'Active' : 'Removed'}
+                          </span>
+                          <span className="badge">{entry.category}</span>
+                          <span className={`badge mono ${p.effect === 'deny' ? 'danger' : ''}`}>
+                            {p.effect} · P{p.priority}
+                          </span>
+                        </div>
+                        <div className="muted-tiny">{entry.description}</div>
+                        <div className="rule-card-meta">
+                          <code className="policy-id-chip">{p.id}</code>
+                          <span className="muted-tiny mono">
+                            {principalText} · {ops} → {p.resource.id}
+                          </span>
+                          {(p.obligations?.length ?? 0) > 0 && (
+                            <span className="badge warn">
+                              {p.obligations!.map(o => o.type.replace(/_/g, ' ')).join(', ')}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className={`btn ${entry.active ? 'subtle' : 'primary'}`}
+                        disabled={isBusy}
+                        onClick={() => void handleTogglePolicy(entry)}
+                      >
+                        {entry.active ? (
+                          'Remove'
+                        ) : (
+                          <>
+                            <PlusIcon size={13} /> Add
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  );
+                })
+              )}
 
               <div className="section-subhead">
                 <span>Registered Workspace Resources ({resources.length})</span>

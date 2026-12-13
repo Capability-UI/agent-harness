@@ -425,7 +425,18 @@ export async function startHarnessServer(
       // Policies & Approval Mode
       if (method === 'GET' && path === '/api/policies') {
         const sessionId = urlObj.searchParams.get('sessionId') ?? undefined;
-        sendJson(req, res, 200, { mode: controller.getMode(sessionId), policyVersion: controller.grantbound.policy.version(), policies: controller.listPolicies() }, allowedOrigins);
+        sendJson(
+          req,
+          res,
+          200,
+          {
+            mode: controller.getMode(sessionId),
+            policyVersion: controller.grantbound.policy.version(),
+            policies: controller.listPolicies(),
+            catalog: controller.listPolicyCatalog(),
+          },
+          allowedOrigins,
+        );
         return;
       }
       if (method === 'POST' && path === '/api/policies') {
@@ -439,6 +450,22 @@ export async function startHarnessServer(
         sendJson(req, res, 201, { policyVersion: controller.grantbound.policy.version() }, allowedOrigins);
         return;
       }
+      if (method === 'POST' && path === '/api/policies/restore-defaults') {
+        const restored = await controller.restoreDefaultPolicies();
+        sendJson(
+          req,
+          res,
+          200,
+          {
+            restored,
+            policyVersion: controller.grantbound.policy.version(),
+            policies: controller.listPolicies(),
+            catalog: controller.listPolicyCatalog(),
+          },
+          allowedOrigins,
+        );
+        return;
+      }
       if (method === 'POST' && path === '/api/policies/mode') {
         const body = await readJsonBody(req);
         const mode = String(body.mode ?? '') as ApprovalMode;
@@ -449,6 +476,20 @@ export async function startHarnessServer(
         }
         controller.setMode(mode, sessionId);
         sendJson(req, res, 200, { mode: controller.getMode(sessionId), sessionId, policyVersion: controller.grantbound.policy.version() }, allowedOrigins);
+        return;
+      }
+      const policyRestoreMatch = path.match(/^\/api\/policies\/([^/]+)\/restore$/);
+      if (method === 'POST' && policyRestoreMatch) {
+        const restored = await controller.restorePolicy(decodeURIComponent(policyRestoreMatch[1]!));
+        sendJson(
+          req,
+          res,
+          restored ? 200 : 404,
+          restored
+            ? { restored: true, policy: restored, policyVersion: controller.grantbound.policy.version() }
+            : { restored: false, error: 'policy not found in catalog' },
+          allowedOrigins,
+        );
         return;
       }
       const policyDelMatch = path.match(/^\/api\/policies\/([^/]+)$/);

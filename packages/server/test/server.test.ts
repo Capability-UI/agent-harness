@@ -559,3 +559,84 @@ test('Studio APIs: per-chat approval modes, editable allowlist rules, connectors
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('Policy catalog lists all active and removed policies with one-click restore and restore-defaults', async () => {
+  const root = join(tmpdir(), `harness-polcat-${randomUUID()}`);
+  await mkdir(root, { recursive: true });
+  const controller = await HarnessSessionController.create({ workspaceDir: root, approvalMode: 'ask' });
+  const srv = await startHarnessServer(controller, { port: 0, authToken: '' });
+  try {
+    interface PoliciesRes {
+      policies: Array<{ id: string }>;
+      catalog: Array<{ id: string; active: boolean; builtIn: boolean; category: string; label: string }>;
+    }
+    const initial = await (await fetch(`${srv.url}/api/policies`)).json() as PoliciesRes;
+    assert.ok(initial.catalog.length >= 10, 'catalog should contain all built-in policies');
+    assert.ok(initial.catalog.every(e => e.active), 'all initial catalog policies should be active');
+    const writePolicyId = 'agent:coder-cap-workspace.write';
+    const taintPolicyId = 'taint-guard-workspace.bash';
+    assert.ok(initial.catalog.some(e => e.id === writePolicyId && e.builtIn && e.category === 'capability'));
+    assert.ok(initial.catalog.some(e => e.id === taintPolicyId && e.builtIn && e.category === 'guardrail'));
+
+    // Remove a built-in policy: removed from active policies, stays visible in catalog with active=false
+    const delRes = await fetch(`${srv.url}/api/policies/${encodeURIComponent(writePolicyId)}`, { method: 'DELETE' });
+    assert.equal(delRes.status, 200);
+    const afterRemove = await (await fetch(`${srv.url}/api/policies`)).json() as PoliciesRes;
+    assert.ok(!afterRemove.policies.some(p => p.id === writePolicyId), 'removed policy must not be active');
+    const removedEntry = afterRemove.catalog.find(e => e.id === writePolicyId);
+    assert.ok(removedEntry, 'removed policy must remain in catalog');
+    assert.equal(removedEntry.active, false);
+    assert.equal(removedEntry.builtIn, true);
+
+    // Add it right back via POST /api/policies/:id/restore
+    const restoreRes = await fetch(`${srv.url}/api/policies/${encodeURIComponent(writePolicyId)}/restore`, { method: 'POST' });
+    assert.equal(restoreRes.status, 200);
+    const afterRestore = await (await fetch(`${srv.url}/api/policies`)).json() as PoliciesRes;
+    assert.ok(afterRestore.policies.some(p => p.id === writePolicyId));
+    assert.equal(afterRestore.catalog.find(e => e.id === writePolicyId)?.active, true);
+
+    // Remove two built-in policies and restore all defaults at once
+    await fetch(`${srv.url}/api/policies/${encodeURIComponent(writePolicyId)}`, { method: 'DELETE' });
+    await fetch(`${srv.url}/api/policies/${encodeURIComponent(taintPolicyId)}`, { method: 'DELETE' });
+    const restoreAllRes = await fetch(`${srv.url}/api/policies/restore-defaults`, { method: 'POST' });
+    assert.equal(restoreAllRes.status, 200);
+    const restoreAllBody = await restoreAllRes.json() as { restored: number; catalog: PoliciesRes['catalog'] };
+    assert.equal(restoreAllBody.restored, 2);
+    assert.equal(restoreAllBody.catalog.find(e => e.id === writePolicyId)?.active, true);
+    assert.equal(restoreAllBody.catalog.find(e => e.id === taintPolicyId)?.active, true);
+
+    // Custom policy: add -> remove -> stays in catalog as inactive -> restore works
+    const customId = 'custom-deny-exec-test';
+    const addCustom = await fetch(`${srv.url}/api/policies`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        policy: {
+          id: customId,
+          effect: 'deny',
+          principal: { id: 'agent:coder' },
+          operation: 'execute',
+          resource: { id: 'workspace.exec' },
+          priority: 40,
+        },
+        persist: false,
+      }),
+    });
+    assert.equal(addCustom.status, 201);
+    await fetch(`${srv.url}/api/policies/${encodeURIComponent(customId)}`, { method: 'DELETE' });
+    const afterCustomDel = await (await fetch(`${srv.url}/api/policies`)).json() as PoliciesRes;
+    const customEntry = afterCustomDel.catalog.find(e => e.id === customId);
+    assert.ok(customEntry && !customEntry.active && !customEntry.builtIn && customEntry.category === 'custom');
+
+    const restoreCustom = await fetch(`${srv.url}/api/policies/${encodeURIComponent(customId)}/restore`, { method: 'POST' });
+    assert.equal(restoreCustom.status, 200);
+    const afterCustomRestore = await (await fetch(`${srv.url}/api/policies`)).json() as PoliciesRes;
+    assert.equal(afterCustomRestore.catalog.find(e => e.id === customId)?.active, true);
+  } finally {
+    await srv.close();
+    controller.close();
+    const { rm } = await import('node:fs/promises');
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
