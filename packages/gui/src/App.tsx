@@ -1,147 +1,90 @@
-import React, { useEffect, useState } from 'react';
-import {
-  GenerativeViewCard,
-  type AgentViewDto,
-  type AuthorizedViewDto,
-} from './grantbound-renderer';
-
-type ApprovalMode = 'ask' | 'allowlist' | 'turbo' | 'autonomous';
-type ControlTab = 'view' | 'resources' | 'policies' | 'receipts' | 'secrets';
-
-interface SecretMetaDto {
-  name: string;
-  scope: 'global' | 'workspace';
-  allow: string[];
-  updatedAt: string;
-  hint: string;
-}
-
-interface VarDto {
-  name: string;
-  value: string;
-  scope: 'global' | 'workspace';
-}
-
-interface FeedItem {
-  id: string;
-  kind: 'user' | 'assistant' | 'tool';
-  text: string;
-}
-
-interface PendingApproval {
-  sessionId: string;
-  approval: {
-    requestId: string;
-    capability: { id: string; risk: string };
-    input: unknown;
-    preview: { capability: string; input: unknown; sideEffects: string[]; risk: string; uiHints?: { previewFormat?: string } };
-  };
-}
-
-interface PolicyDto {
-  id: string;
-  effect: string;
-  principal: Record<string, unknown>;
-  operation: string | string[];
-  resource: { id: string };
-  priority: number;
-  obligations?: Array<{ type: string }>;
-}
-
-interface ReceiptDto {
-  id: string;
-  status: string;
-  actor: { id: string; type: string };
-  onBehalfOf?: { id: string; type: string };
-  approvedBy?: string;
-  capability: string;
-  operation?: string;
-  reversibleBy?: string;
-  createdAt: string;
-  decision: { reasonCode: string };
-}
-
-interface DelegationDto {
-  id: string;
-  from: { id: string };
-  to: { id: string };
-  capability: string;
-  operations: string[];
-  expiresAt: string;
-}
-
-interface DesktopBridge {
-  platform?: string;
-  openWorkspace?: () => Promise<void>;
-}
-
-interface BeforeInstallPromptEvent extends Event {
-  prompt(): Promise<void>;
-  userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
-}
-
-declare global {
-  interface Window {
-    grantboundDesktop?: DesktopBridge;
-  }
-}
-
-function apiFetch(input: string, init: RequestInit = {}): Promise<Response> {
-  return fetch(input, { ...init, credentials: 'same-origin' });
-}
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { apiFetch, apiJson, basenamePath, eventsToFeed, summarizeToolAction } from './api';
+import { ChatView } from './components/ChatView';
+import { ConnectorsPage } from './components/ConnectorsPage';
+import { MemoriesPage } from './components/MemoriesPage';
+import { SettingsPage } from './components/SettingsPage';
+import { Sidebar } from './components/Sidebar';
+import type { AgentViewDto, AuthorizedViewDto } from './grantbound-renderer';
+import type {
+  AllowlistRuleDto,
+  ApprovalMode,
+  BeforeInstallPromptEvent,
+  ConnectorDto,
+  DelegationDto,
+  FeedItem,
+  HealthDto,
+  InstructionsSnapshotDto,
+  MemorySnapshotDto,
+  NavSection,
+  PendingApproval,
+  PolicyDto,
+  ReceiptDto,
+  ResourceDto,
+  SecretMetaDto,
+  SessionDetailDto,
+  SessionSummaryDto,
+  SettingsTab,
+  StudioSettingsDto,
+  SubagentDto,
+  VarDto,
+} from './types';
 
 export function App() {
-  const [health, setHealth] = useState<{ workspace: string; mode: ApprovalMode; policyVersion: string } | null>(null);
-  const [view, setView] = useState<AuthorizedViewDto | null>(null);
+  const [theme, setTheme] = useState<'dark' | 'light'>(() => {
+    try {
+      const saved = window.localStorage.getItem('gb-studio-theme');
+      if (saved === 'light' || saved === 'dark') return saved;
+    } catch { /* ignore */ }
+    return 'dark';
+  });
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [nav, setNav] = useState<NavSection>('chat');
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>('general');
+
+  // Core workspace data
+  const [health, setHealth] = useState<HealthDto | null>(null);
+  const [settings, setSettings] = useState<StudioSettingsDto | null>(null);
+  const [sessions, setSessions] = useState<SessionSummaryDto[]>([]);
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [draftMode, setDraftMode] = useState<ApprovalMode>('ask');
+  const [sessionTitle, setSessionTitle] = useState('New Chat');
+  const [chatMode, setChatMode] = useState<ApprovalMode>('ask');
+  const [feed, setFeed] = useState<FeedItem[]>([]);
+  const [streamingText, setStreamingText] = useState('');
+  const [streamingReasoning, setStreamingReasoning] = useState('');
+  const [runningSessions, setRunningSessions] = useState<Set<string>>(() => new Set());
+
+  // Grantbound state
+  const [coderView, setCoderView] = useState<AuthorizedViewDto | null>(null);
   const [humanView, setHumanView] = useState<AuthorizedViewDto | null>(null);
+  const [allowlistRules, setAllowlistRules] = useState<AllowlistRuleDto[]>([]);
   const [policies, setPolicies] = useState<PolicyDto[]>([]);
   const [delegations, setDelegations] = useState<DelegationDto[]>([]);
   const [receipts, setReceipts] = useState<ReceiptDto[]>([]);
-  const [resources, setResources] = useState<Array<{ id: string; type: string; sensitivity: string; owner?: string }>>([]);
+  const [resources, setResources] = useState<ResourceDto[]>([]);
   const [views, setViews] = useState<AgentViewDto[]>([]);
   const [approvals, setApprovals] = useState<PendingApproval[]>([]);
   const [secrets, setSecrets] = useState<SecretMetaDto[]>([]);
   const [vars, setVars] = useState<VarDto[]>([]);
-  const [secName, setSecName] = useState('');
-  const [secValue, setSecValue] = useState('');
-  const [secScope, setSecScope] = useState<'workspace' | 'global'>('workspace');
-  const [secAllow, setSecAllow] = useState('workspace.bash');
-  const [varName, setVarName] = useState('');
-  const [varValue, setVarValue] = useState('');
-  const [varScope, setVarScope] = useState<'workspace' | 'global'>('workspace');
-  const [vaultError, setVaultError] = useState<string | null>(null);
-  const [feed, setFeed] = useState<FeedItem[]>([]);
-  const [streaming, setStreaming] = useState('');
-  const [prompt, setPrompt] = useState('');
-  const [tab, setTab] = useState<ControlTab>('view');
+
+  // Connectors & Memories
+  const [connectors, setConnectors] = useState<ConnectorDto[]>([]);
+  const [memorySnapshot, setMemorySnapshot] = useState<MemorySnapshotDto | null>(null);
+  const [instructions, setInstructions] = useState<InstructionsSnapshotDto | null>(null);
+  const [subagents, setSubagents] = useState<SubagentDto[]>([]);
+
   const [installEvent, setInstallEvent] = useState<BeforeInstallPromptEvent | null>(null);
 
-  const refreshAll = async () => {
-    const [h, v, hv, p, r, res, d, vw, ap, sc, vr] = await Promise.all([
-      apiFetch('/api/health').then(x => x.json()),
-      apiFetch('/api/view').then(x => x.json()),
-      apiFetch('/api/view?subject=human').then(x => x.json()),
-      apiFetch('/api/policies').then(x => x.json()),
-      apiFetch('/api/receipts').then(x => x.json()),
-      apiFetch('/api/resources').then(x => x.json()),
-      apiFetch('/api/delegations').then(x => x.json()),
-      apiFetch('/api/views').then(x => x.json()),
-      apiFetch('/api/approvals').then(x => x.json()),
-      apiFetch('/api/secrets').then(x => x.json()),
-      apiFetch('/api/vars').then(x => x.json()),
-    ]);
-    setHealth(h);
-    setView(v);
-    setHumanView(hv);
-    setPolicies(p.policies ?? []);
-    setReceipts((r.receipts ?? []).slice().reverse());
-    setResources(res.resources ?? []);
-    setDelegations(d.delegations ?? []);
-    setViews(vw.views ?? []);
-    setApprovals(ap.approvals ?? []);
-    setSecrets(sc.secrets ?? []);
-    setVars(vr.vars ?? []);
-  };
+  const activeSessionRef = useRef<string | null>(null);
+  activeSessionRef.current = activeSessionId;
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
+    try {
+      window.localStorage.setItem('gb-studio-theme', theme);
+    } catch { /* ignore */ }
+  }, [theme]);
 
   useEffect(() => {
     const onInstallPrompt = (e: Event) => {
@@ -152,21 +95,185 @@ export function App() {
     return () => window.removeEventListener('beforeinstallprompt', onInstallPrompt);
   }, []);
 
+  const reversibleIds = useMemo(
+    () => new Set(receipts.filter(r => r.reversibleBy && r.status === 'succeeded').map(r => r.id)),
+    [receipts],
+  );
+  const reversibleIdsRef = useRef<Set<string>>(reversibleIds);
+  reversibleIdsRef.current = reversibleIds;
+
+  const refreshAll = useCallback(async (sessionOverride?: string | null) => {
+    const sid = sessionOverride !== undefined ? sessionOverride : activeSessionRef.current;
+    const viewQuery = sid ? `/api/view?sessionId=${encodeURIComponent(sid)}` : '/api/view';
+
+    const [
+      h,
+      cfg,
+      sessRes,
+      v,
+      hv,
+      al,
+      p,
+      r,
+      res,
+      d,
+      vw,
+      ap,
+      sc,
+      vr,
+      conn,
+      mem,
+      inst,
+      sub,
+    ] = await Promise.all([
+      apiJson<HealthDto>('/api/health'),
+      apiJson<StudioSettingsDto>('/api/config').catch(() => null),
+      apiJson<{ sessions: SessionSummaryDto[] }>('/api/sessions').catch(() => ({ sessions: [] })),
+      apiJson<AuthorizedViewDto>(viewQuery).catch(() => null),
+      apiJson<AuthorizedViewDto>('/api/view?subject=human').catch(() => null),
+      apiJson<{ rules: AllowlistRuleDto[] }>('/api/allowlist').catch(() => ({ rules: [] })),
+      apiJson<{ policies: PolicyDto[] }>('/api/policies').catch(() => ({ policies: [] })),
+      apiJson<{ receipts: ReceiptDto[] }>('/api/receipts').catch(() => ({ receipts: [] })),
+      apiJson<{ resources: ResourceDto[] }>('/api/resources').catch(() => ({ resources: [] })),
+      apiJson<{ delegations: DelegationDto[] }>('/api/delegations').catch(() => ({ delegations: [] })),
+      apiJson<{ views: AgentViewDto[] }>('/api/views').catch(() => ({ views: [] })),
+      apiJson<{ approvals: PendingApproval[] }>('/api/approvals').catch(() => ({ approvals: [] })),
+      apiJson<{ secrets: SecretMetaDto[] }>('/api/secrets').catch(() => ({ secrets: [] })),
+      apiJson<{ vars: VarDto[] }>('/api/vars').catch(() => ({ vars: [] })),
+      apiJson<{ connectors: ConnectorDto[] }>('/api/connectors').catch(() => ({ connectors: [] })),
+      apiJson<MemorySnapshotDto>('/api/memory').catch(() => null),
+      apiJson<InstructionsSnapshotDto>('/api/instructions').catch(() => null),
+      apiJson<{ subagents: SubagentDto[] }>('/api/subagents').catch(() => ({ subagents: [] })),
+    ]);
+
+    setHealth(h);
+    if (cfg) {
+      setSettings(cfg);
+      if (cfg.config.theme === 'dark' || cfg.config.theme === 'light') {
+        setTheme(cfg.config.theme);
+      }
+      if (!sid) {
+        setDraftMode(prev => prev || cfg.defaultMode || h.mode);
+      }
+    }
+    setSessions(sessRes.sessions ?? []);
+    setCoderView(v);
+    setHumanView(hv);
+    setAllowlistRules(al.rules ?? []);
+    setPolicies(p.policies ?? []);
+    setReceipts((r.receipts ?? []).slice().reverse());
+    setResources(res.resources ?? []);
+    setDelegations(d.delegations ?? []);
+    setViews(vw.views ?? []);
+    setApprovals(ap.approvals ?? []);
+    setSecrets(sc.secrets ?? []);
+    setVars(vr.vars ?? []);
+    setConnectors(conn.connectors ?? []);
+    setMemorySnapshot(mem);
+    setInstructions(inst);
+    setSubagents(sub.subagents ?? []);
+  }, []);
+
+  const loadSession = useCallback(async (sessionId: string, knownReversible?: Set<string>) => {
+    const detail = await apiJson<SessionDetailDto>(`/api/sessions/${encodeURIComponent(sessionId)}`);
+    setActiveSessionId(sessionId);
+    setSessionTitle(detail.title || 'New Chat');
+    setChatMode(detail.approvalMode);
+    setStreamingText('');
+    setStreamingReasoning('');
+    setFeed(eventsToFeed(detail.events, knownReversible ?? reversibleIdsRef.current));
+    setNav('chat');
+    // Refresh AuthorizedView scoped to this chat
+    const v = await apiJson<AuthorizedViewDto>(`/api/view?sessionId=${encodeURIComponent(sessionId)}`).catch(() => null);
+    if (v) setCoderView(v);
+  }, []);
+
+  // Initial load + SSE event stream
   useEffect(() => {
-    void refreshAll();
+    let mounted = true;
+    void (async () => {
+      await refreshAll(null);
+      if (!mounted) return;
+      const [h, sessRes, recRes] = await Promise.all([
+        apiJson<HealthDto>('/api/health').catch(() => null),
+        apiJson<{ sessions: SessionSummaryDto[] }>('/api/sessions').catch(() => ({ sessions: [] })),
+        apiJson<{ receipts: ReceiptDto[] }>('/api/receipts').catch(() => ({ receipts: [] })),
+      ]);
+      if (!mounted) return;
+      if (h) {
+        setDraftMode(h.mode);
+        setChatMode(h.mode);
+      }
+      const first = (sessRes.sessions ?? [])[0];
+      if (first) {
+        const revSet = new Set(
+          (recRes.receipts ?? []).filter(r => r.reversibleBy && r.status === 'succeeded').map(r => r.id),
+        );
+        await loadSession(first.runId, revSet);
+      }
+    })();
+
     const es = new EventSource('/api/events', { withCredentials: true });
     es.onmessage = ev => {
       try {
         const msg = JSON.parse(ev.data);
-        if (msg.type === 'text_delta') {
-          setStreaming(prev => prev + msg.text);
-        } else if (msg.type === 'tool_start') {
-          setFeed(prev => [...prev, { id: `ts-${msg.callId}`, kind: 'tool', text: `▶ ${msg.name}(${msg.arguments})` }]);
+        const currentSid = activeSessionRef.current;
+
+        if (msg.type === 'session_started' && msg.sessionId) {
+          setRunningSessions(prev => new Set(prev).add(msg.sessionId));
+          if (msg.sessionId === currentSid && msg.mode) {
+            setChatMode(msg.mode as ApprovalMode);
+          }
+        } else if (msg.type === 'text_delta' && msg.sessionId === currentSid) {
+          setStreamingText(prev => prev + msg.text);
+        } else if (msg.type === 'reasoning_delta' && msg.sessionId === currentSid) {
+          setStreamingReasoning(prev => prev + msg.text);
+        } else if (msg.type === 'tool_start' && msg.sessionId === currentSid) {
+          setFeed(prev => [
+            ...prev,
+            {
+              id: `tool-${msg.callId}`,
+              kind: 'tool',
+              text: summarizeToolAction(msg.name, msg.arguments),
+              toolName: msg.name,
+              toolArgs: msg.arguments,
+              toolStatus: 'running',
+            },
+          ]);
         } else if (msg.type === 'tool_end') {
-          setFeed(prev => [...prev, { id: `te-${msg.callId}`, kind: 'tool', text: `✓ ${msg.name} [${msg.receipt.status}] receipt=${msg.receipt.id}` }]);
+          if (msg.sessionId === currentSid) {
+            setFeed(prev => {
+              const idx = prev.findIndex(item => item.id === `tool-${msg.callId}`);
+              const updated: FeedItem = {
+                id: `tool-${msg.callId}`,
+                kind: 'tool',
+                text: summarizeToolAction(msg.name, idx >= 0 ? prev[idx]!.toolArgs : undefined),
+                toolName: msg.name,
+                toolArgs: idx >= 0 ? prev[idx]!.toolArgs : undefined,
+                toolOutput: msg.observation,
+                toolStatus:
+                  msg.receipt?.status === 'succeeded'
+                    ? 'succeeded'
+                    : msg.receipt?.status === 'denied'
+                      ? 'denied'
+                      : 'failed',
+                receiptId: msg.receipt?.id,
+                reversible: Boolean(msg.receipt?.reversibleBy && msg.receipt?.status === 'succeeded'),
+              };
+              if (idx >= 0) {
+                const copy = [...prev];
+                copy[idx] = updated;
+                return copy;
+              }
+              return [...prev, updated];
+            });
+          }
           void refreshAll();
         } else if (msg.type === 'approval_required') {
-          setApprovals(prev => [...prev, { sessionId: msg.sessionId, approval: msg.approval }]);
+          setApprovals(prev => {
+            if (prev.some(a => a.approval.requestId === msg.approval.requestId)) return prev;
+            return [...prev, { sessionId: msg.sessionId, approval: msg.approval }];
+          });
         } else if (msg.type === 'approval_resolved') {
           setApprovals(prev => prev.filter(a => a.approval.requestId !== msg.requestId));
           void refreshAll();
@@ -176,387 +283,450 @@ export function App() {
         } else if (msg.type === 'view_invalidated') {
           void refreshAll();
         } else if (msg.type === 'run_finished') {
-          setStreaming('');
-          if (msg.result?.text) {
-            setFeed(prev => [...prev, { id: `fin-${Date.now()}`, kind: 'assistant', text: msg.result.text }]);
+          if (msg.sessionId) {
+            setRunningSessions(prev => {
+              const next = new Set(prev);
+              next.delete(msg.sessionId);
+              return next;
+            });
+          }
+          if (msg.sessionId === currentSid) {
+            setStreamingText('');
+            setStreamingReasoning('');
+            if (msg.result?.text) {
+              setFeed(prev => [...prev, { id: `fin-${Date.now()}`, kind: 'assistant', text: msg.result.text }]);
+            }
           }
           void refreshAll();
         } else if (msg.type === 'error') {
-          setStreaming('');
-          setFeed(prev => [...prev, { id: `err-${Date.now()}`, kind: 'tool', text: `Error: ${msg.message}` }]);
+          if (msg.sessionId) {
+            setRunningSessions(prev => {
+              const next = new Set(prev);
+              next.delete(msg.sessionId);
+              return next;
+            });
+          }
+          if (!msg.sessionId || msg.sessionId === currentSid) {
+            setStreamingText('');
+            setStreamingReasoning('');
+            setFeed(prev => [...prev, { id: `err-${Date.now()}`, kind: 'error', text: msg.message }]);
+          }
         }
-      } catch { /* ignore parse errors */ }
+      } catch {
+        // ignore SSE parse errors
+      }
     };
-    return () => es.close();
-  }, []);
+    return () => {
+      mounted = false;
+      es.close();
+    };
+  }, [refreshAll, loadSession]);
 
-  const triggerInstall = async () => {
-    if (!installEvent) return;
-    await installEvent.prompt();
-    setInstallEvent(null);
+  // Actions
+  const handleNewChat = () => {
+    const defaultM = settings?.defaultMode ?? health?.mode ?? 'ask';
+    setActiveSessionId(null);
+    setSessionTitle('New Chat');
+    setDraftMode(defaultM);
+    setChatMode(defaultM);
+    setFeed([]);
+    setStreamingText('');
+    setStreamingReasoning('');
+    setNav('chat');
   };
 
-  const sendPrompt = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = prompt.trim();
-    if (!trimmed) return;
+  const handleSendPrompt = async (trimmed: string) => {
+    let targetSessionId = activeSessionId;
+    if (!targetSessionId) {
+      const created = await apiJson<{ session: { runId: string; approvalMode?: ApprovalMode } }>('/api/sessions/new', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          title: trimmed.replace(/\s+/g, ' ').slice(0, 72),
+          approvalMode: draftMode,
+        }),
+      });
+      targetSessionId = created.session.runId;
+      activeSessionRef.current = targetSessionId;
+      setActiveSessionId(targetSessionId);
+      setSessionTitle(trimmed.replace(/\s+/g, ' ').slice(0, 72));
+      setChatMode(created.session.approvalMode ?? draftMode);
+    }
+
     setFeed(prev => [...prev, { id: `u-${Date.now()}`, kind: 'user', text: trimmed }]);
-    setPrompt('');
-    await apiFetch('/api/sessions', {
+    setRunningSessions(prev => new Set(prev).add(targetSessionId!));
+
+    await apiFetch(`/api/sessions/${encodeURIComponent(targetSessionId)}/message`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ prompt: trimmed }),
+      body: JSON.stringify({ prompt: trimmed, approvalMode: chatMode }),
+    });
+    void refreshAll(targetSessionId);
+  };
+
+  const handleCancelRun = async () => {
+    if (!activeSessionId) return;
+    await apiFetch(`/api/sessions/${encodeURIComponent(activeSessionId)}/cancel`, { method: 'POST' });
+    setRunningSessions(prev => {
+      const next = new Set(prev);
+      next.delete(activeSessionId);
+      return next;
     });
   };
 
-  const switchMode = async (mode: ApprovalMode) => {
-    await apiFetch('/api/policies/mode', {
-      method: 'POST',
+  const handleChangeChatMode = async (mode: ApprovalMode) => {
+    setChatMode(mode);
+    if (!activeSessionId) {
+      setDraftMode(mode);
+      return;
+    }
+    await apiJson(`/api/sessions/${encodeURIComponent(activeSessionId)}`, {
+      method: 'PATCH',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ mode }),
+      body: JSON.stringify({ approvalMode: mode }),
     });
-    void refreshAll();
+    await refreshAll(activeSessionId);
   };
 
-  const resolveApproval = async (requestId: string, body: Record<string, unknown>) => {
+  const handleRenameSession = async (sessionId: string, title: string) => {
+    await apiJson(`/api/sessions/${encodeURIComponent(sessionId)}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title }),
+    });
+    if (sessionId === activeSessionId) setSessionTitle(title);
+    await refreshAll();
+  };
+
+  const handleForkSession = async (sessionId: string) => {
+    const res = await apiJson<{ sessionId: string }>(`/api/sessions/${encodeURIComponent(sessionId)}/fork`, {
+      method: 'POST',
+    });
+    await refreshAll(res.sessionId);
+    await loadSession(res.sessionId);
+  };
+
+  const handleDeleteSession = async (sessionId: string) => {
+    await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' });
+    if (sessionId === activeSessionId) {
+      handleNewChat();
+    }
+    await refreshAll();
+  };
+
+  const handleResolveApproval = async (
+    requestId: string,
+    body: {
+      approved: boolean;
+      alwaysAllow?: 'session' | 'workspace';
+      commandPrefix?: string;
+      pathPrefix?: string;
+    },
+  ) => {
     await apiFetch(`/api/approvals/${requestId}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(body),
     });
-    void refreshAll();
+    // Reload active chat mode in case "Always allow" transitioned strict `ask` -> `allowlist`
+    if (activeSessionId) {
+      const detail = await apiJson<SessionDetailDto>(`/api/sessions/${encodeURIComponent(activeSessionId)}`).catch(() => null);
+      if (detail) setChatMode(detail.approvalMode);
+    }
+    await refreshAll();
   };
 
-  const reverseReceipt = async (id: string) => {
-    await apiFetch(`/api/receipts/${id}/reverse`, { method: 'POST' });
-    void refreshAll();
+  const handleReverseReceipt = async (receiptId: string) => {
+    await apiFetch(`/api/receipts/${encodeURIComponent(receiptId)}/reverse`, { method: 'POST' });
+    setFeed(prev =>
+      prev.map(item => (item.receiptId === receiptId ? { ...item, reversible: false } : item)),
+    );
+    await refreshAll();
   };
 
-  const runViewAction = async (capability: string, input: Record<string, unknown>, actionToken?: string) => {
+  const handleRunViewAction = async (capability: string, input: Record<string, unknown>, actionToken?: string) => {
     await apiFetch('/api/actions', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ capability, input, actionToken }),
     });
-    void refreshAll();
+    await refreshAll();
   };
 
-  const saveSecret = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setVaultError(null);
-    const allow = secAllow.split(',').map(s => s.trim()).filter(Boolean);
-    const res = await apiFetch('/api/secrets', {
+  // Allowlist CRUD
+  const handleCreateAllowlistRule = async (input: {
+    capabilityId: string;
+    commandPrefix?: string;
+    pathPrefix?: string;
+    scope: 'workspace' | 'session';
+    sessionId?: string;
+  }) => {
+    await apiJson('/api/allowlist', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ name: secName.trim(), value: secValue, scope: secScope, allow }),
+      body: JSON.stringify(input),
     });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ error: 'Failed to save secret' }));
-      setVaultError(err.error ?? 'Failed to save secret');
-      return;
-    }
-    setSecName('');
-    setSecValue('');
-    void refreshAll();
+    await refreshAll();
   };
 
-  const deleteSecret = async (name: string, scope: 'workspace' | 'global') => {
-    setVaultError(null);
+  const handleUpdateAllowlistRule = async (
+    id: string,
+    input: {
+      capabilityId: string;
+      commandPrefix?: string;
+      pathPrefix?: string;
+      scope: 'workspace' | 'session';
+      sessionId?: string;
+    },
+  ) => {
+    await apiJson(`/api/allowlist/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(input),
+    });
+    await refreshAll();
+  };
+
+  const handleDeleteAllowlistRule = async (id: string) => {
+    await apiFetch(`/api/allowlist/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    await refreshAll();
+  };
+
+  // Connectors CRUD
+  const handleSaveConnector = async (payload: {
+    name: string;
+    url: string;
+    headers: Record<string, string>;
+    allow: string[];
+    defaultConfirmation: 'none' | 'explicit' | 'human_review';
+    enabled: boolean;
+    description?: string;
+    isEdit?: boolean;
+  }) => {
+    const endpoint = payload.isEdit
+      ? `/api/connectors/${encodeURIComponent(payload.name)}`
+      : '/api/connectors';
+    await apiJson(endpoint, {
+      method: payload.isEdit ? 'PUT' : 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    await refreshAll();
+  };
+
+  const handleDeleteConnector = async (name: string) => {
+    await apiFetch(`/api/connectors/${encodeURIComponent(name)}`, { method: 'DELETE' });
+    await refreshAll();
+  };
+
+  const handleTestConnector = async (name: string) => {
+    await apiJson(`/api/connectors/${encodeURIComponent(name)}/test`, { method: 'POST' });
+    await refreshAll();
+  };
+
+  const handleReloadConnectors = async () => {
+    await apiJson('/api/connectors/reload', { method: 'POST' });
+    await refreshAll();
+  };
+
+  // Memories & Instructions
+  const handleSaveMemory = async (patch: { memory?: unknown; progress?: string; subject?: string }) => {
+    const updated = await apiJson<MemorySnapshotDto>('/api/memory', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(patch),
+    });
+    setMemorySnapshot(updated);
+  };
+
+  const handleSaveInstructions = async (patch: { agentsMd?: string; systemPrompt?: string }) => {
+    const updated = await apiJson<InstructionsSnapshotDto>('/api/instructions', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(patch),
+    });
+    setInstructions(updated);
+  };
+
+  // Settings, Secrets, Vars
+  const handleUpdateSettings = async (patch: Parameters<typeof SettingsPage>[0]['onUpdateSettings'] extends (p: infer P) => Promise<void> ? P : never) => {
+    const updated = await apiJson<StudioSettingsDto>('/api/config', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(patch),
+    });
+    setSettings(updated);
+    await refreshAll();
+  };
+
+  const handleSaveSecret = async (payload: { name: string; value: string; scope: 'workspace' | 'global'; allow: string[] }) => {
+    await apiJson('/api/secrets', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    await refreshAll();
+  };
+
+  const handleDeleteSecret = async (name: string, scope: 'workspace' | 'global') => {
     await apiFetch(`/api/secrets/${encodeURIComponent(name)}?scope=${scope}`, { method: 'DELETE' });
-    void refreshAll();
+    await refreshAll();
   };
 
-  const saveVar = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setVaultError(null);
-    const res = await apiFetch('/api/vars', {
+  const handleSaveVar = async (payload: { name: string; value: string; scope: 'workspace' | 'global' }) => {
+    await apiJson('/api/vars', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ name: varName.trim(), value: varValue, scope: varScope }),
+      body: JSON.stringify(payload),
     });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ error: 'Failed to save variable' }));
-      setVaultError(err.error ?? 'Failed to save variable');
-      return;
-    }
-    setVarName('');
-    setVarValue('');
-    void refreshAll();
+    await refreshAll();
   };
 
-  const deleteVar = async (name: string, scope: 'workspace' | 'global') => {
-    setVaultError(null);
+  const handleDeleteVar = async (name: string, scope: 'workspace' | 'global') => {
     await apiFetch(`/api/vars/${encodeURIComponent(name)}?scope=${scope}`, { method: 'DELETE' });
-    void refreshAll();
+    await refreshAll();
   };
+
+  const workspacePath = settings?.workspace ?? health?.workspace ?? '';
+  const workspaceName = settings?.workspaceName ?? basenamePath(workspacePath || 'Workspace');
+  const providerDisplay = (p?: string) =>
+    p === 'claude-cli' ? 'Claude Code CLI' : p === 'codex-cli' ? 'Codex CLI' : p ?? 'model';
+  const modelLabel = settings?.config.model
+    ? `${providerDisplay(settings.config.provider)} · ${settings.config.model}`
+    : settings?.config.provider
+      ? providerDisplay(settings.config.provider)
+      : 'Default model';
+  const modelConfigured = Boolean(settings?.activeModelConfigured ?? settings?.doctor.providerConfigured);
+  const isRunning = Boolean(activeSessionId && runningSessions.has(activeSessionId));
 
   return (
-    <div className="app-shell">
-      <header className="topbar">
-        <div className="brand">
-          <span>Grantbound Studio</span>
-          {health && <span className="pill">{health.workspace}</span>}
-          {health && <span className="pill">{health.policyVersion}</span>}
-          {window.grantboundDesktop?.openWorkspace && (
-            <button className="btn" onClick={() => void window.grantboundDesktop?.openWorkspace?.()}>Open Folder</button>
-          )}
-          {installEvent && (
-            <button className="btn accent" onClick={() => void triggerInstall()}>Install App</button>
-          )}
-        </div>
-        <div className="mode-group">
-          {(['ask', 'allowlist', 'turbo', 'autonomous'] as ApprovalMode[]).map(m => (
-            <button
-              key={m}
-              className={`mode-btn ${health?.mode === m ? 'active' : ''}`}
-              onClick={() => void switchMode(m)}
-            >
-              {m}
-            </button>
-          ))}
-        </div>
-      </header>
+    <div className="studio-shell">
+      <Sidebar
+        collapsed={sidebarCollapsed}
+        onToggleCollapse={() => setSidebarCollapsed(v => !v)}
+        workspacePath={workspacePath}
+        recentWorkspaces={settings?.recentWorkspaces ?? []}
+        sessions={sessions}
+        activeSessionId={activeSessionId}
+        activeNav={nav}
+        connectorsCount={connectors.filter(c => c.enabled).length}
+        pendingApprovalCount={approvals.length}
+        installEvent={installEvent}
+        onTriggerInstall={() => {
+          if (!installEvent) return;
+          void installEvent.prompt().then(() => setInstallEvent(null));
+        }}
+        onNewChat={handleNewChat}
+        onSelectSession={id => void loadSession(id)}
+        onRenameSession={handleRenameSession}
+        onForkSession={handleForkSession}
+        onDeleteSession={handleDeleteSession}
+        onSelectNav={next => setNav(next)}
+        onOpenFolder={window.grantboundDesktop?.openWorkspace ? () => void window.grantboundDesktop?.openWorkspace?.() : undefined}
+        onSwitchWorkspace={window.grantboundDesktop?.switchWorkspace ? dir => void window.grantboundDesktop?.switchWorkspace?.(dir) : undefined}
+      />
 
-      <main className="workspace-grid">
-        {/* Left Pane: Conversation + Approvals + Agent Views */}
-        <section className="pane">
-          <div className="scroll">
-            {approvals.map(({ approval }) => (
-              <div key={approval.requestId} className="approval-card">
-                <div className="card-header">
-                  <strong>Approval Required: {approval.capability.id}</strong>
-                  <span className={`pill ${approval.preview.risk}`}>{approval.preview.risk} risk</span>
-                </div>
-                <div style={{ fontSize: 12, color: 'var(--muted)' }}>
-                  Preview format: {approval.preview.uiHints?.previewFormat ?? 'json'} · Side effects: {approval.preview.sideEffects.join(', ') || 'none'}
-                </div>
-                <pre className="code">{JSON.stringify(approval.input, null, 2)}</pre>
-                <div className="approval-actions">
-                  <button className="btn primary" onClick={() => void resolveApproval(approval.requestId, { approved: true })}>Approve Once</button>
-                  <button className="btn accent" onClick={() => void resolveApproval(approval.requestId, { approved: true, alwaysAllow: 'session' })}>Always Allow (Session)</button>
-                  <button className="btn" onClick={() => void resolveApproval(approval.requestId, { approved: true, alwaysAllow: 'workspace' })}>Persist Allowlist</button>
-                  <button className="btn danger" onClick={() => void resolveApproval(approval.requestId, { approved: false })}>Deny</button>
-                </div>
-              </div>
-            ))}
+      <main className="studio-main">
+        {nav === 'chat' && (
+          <ChatView
+            workspaceName={workspaceName}
+            sessionId={activeSessionId}
+            sessionTitle={sessionTitle}
+            chatMode={chatMode}
+            allowlistCount={allowlistRules.length}
+            modelLabel={modelLabel}
+            modelConfigured={modelConfigured}
+            voiceConfig={settings?.config.voice}
+            isRunning={isRunning}
+            feed={feed}
+            streamingText={streamingText}
+            streamingReasoning={streamingReasoning}
+            approvals={approvals}
+            views={views}
+            humanView={humanView}
+            receipts={receipts}
+            onSendPrompt={handleSendPrompt}
+            onCancelRun={handleCancelRun}
+            onChangeChatMode={handleChangeChatMode}
+            onRenameChat={title => (activeSessionId ? handleRenameSession(activeSessionId, title) : Promise.resolve())}
+            onResolveApproval={handleResolveApproval}
+            onReverseReceipt={handleReverseReceipt}
+            onRunViewAction={handleRunViewAction}
+            onOpenAllowlistSettings={() => {
+              setSettingsTab('permissions');
+              setNav('settings');
+            }}
+            onOpenModelSettings={() => {
+              setSettingsTab('general');
+              setNav('settings');
+            }}
+            onOpenVoiceSettings={() => {
+              setSettingsTab('voice');
+              setNav('settings');
+            }}
+          />
+        )}
 
-            {views.map(v => (
-              <GenerativeViewCard key={v.id} view={v} authorizedView={humanView} onRunAction={(c, i, t) => void runViewAction(c, i, t)} />
-            ))}
+        {nav === 'connectors' && (
+          <ConnectorsPage
+            connectors={connectors}
+            secrets={secrets}
+            onSaveConnector={handleSaveConnector}
+            onDeleteConnector={handleDeleteConnector}
+            onTestConnector={handleTestConnector}
+            onReloadConnectors={handleReloadConnectors}
+            onOpenSecretsSettings={() => {
+              setSettingsTab('secrets');
+              setNav('settings');
+            }}
+          />
+        )}
 
-            {feed.map(item => (
-              <div key={item.id} className={`msg ${item.kind}`}>{item.text}</div>
-            ))}
-            {streaming && <div className="msg assistant">{streaming}▌</div>}
-          </div>
+        {nav === 'memories' && (
+          <MemoriesPage
+            memorySnapshot={memorySnapshot}
+            instructions={instructions}
+            subagents={subagents}
+            onSaveMemory={handleSaveMemory}
+            onSaveInstructions={handleSaveInstructions}
+          />
+        )}
 
-          <form className="composer" onSubmit={e => void sendPrompt(e)}>
-            <input
-              value={prompt}
-              onChange={e => setPrompt(e.target.value)}
-              placeholder="Send a goal to agent:coder..."
-            />
-            <button type="submit" className="btn accent">Send</button>
-          </form>
-        </section>
-
-        {/* Right Pane: Grantbound Control Plane */}
-        <section className="pane">
-          <nav className="tabs">
-            <button className={`tab ${tab === 'view' ? 'active' : ''}`} onClick={() => setTab('view')}>AuthorizedView ({view?.capabilities.length ?? 0})</button>
-            <button className={`tab ${tab === 'resources' ? 'active' : ''}`} onClick={() => setTab('resources')}>Resources ({resources.length})</button>
-            <button className={`tab ${tab === 'policies' ? 'active' : ''}`} onClick={() => setTab('policies')}>Policies ({policies.length})</button>
-            <button className={`tab ${tab === 'receipts' ? 'active' : ''}`} onClick={() => setTab('receipts')}>Receipts ({receipts.length})</button>
-            <button className={`tab ${tab === 'secrets' ? 'active' : ''}`} onClick={() => setTab('secrets')}>Secrets &amp; Vars ({secrets.length + vars.length})</button>
-          </nav>
-
-          <div className="scroll">
-            {tab === 'view' && (view?.capabilities ?? []).map(cap => (
-              <div key={cap.id} className="card">
-                <div className="card-header">
-                  <strong>{cap.id}</strong>
-                  <span className={`pill ${cap.risk}`}>{cap.risk}</span>
-                </div>
-                <div style={{ fontSize: 12, color: 'var(--muted)' }}>{cap.description}</div>
-                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                  <span className="pill">op: {cap.operation}</span>
-                  {cap.obligations.map((o, i) => <span key={i} className="pill medium">{o.type}</span>)}
-                </div>
-              </div>
-            ))}
-
-            {tab === 'resources' && resources.map(res => (
-              <div key={res.id} className="card">
-                <div className="card-header">
-                  <strong>{res.id}</strong>
-                  <span className="pill">{res.type} · {res.sensitivity}</span>
-                </div>
-                {res.owner && <div style={{ fontSize: 12, color: 'var(--muted)' }}>owner: {res.owner}</div>}
-              </div>
-            ))}
-
-            {tab === 'policies' && (
-              <>
-                {delegations.length > 0 && (
-                  <div className="card">
-                    <strong>Active Delegations ({delegations.length})</strong>
-                    {delegations.map(g => (
-                      <div key={g.id} className="card-header">
-                        <span style={{ fontSize: 12 }}>{g.from.id} → {g.to.id} ({g.capability})</span>
-                        <button className="btn danger" onClick={() => void apiFetch(`/api/delegations/${g.id}`, { method: 'DELETE' }).then(() => refreshAll())}>Revoke</button>
-                      </div>
-                    ))}
-                  </div>
-                )}
-                {policies.map(p => (
-                  <div key={p.id} className="card">
-                    <div className="card-header">
-                      <strong>{p.id}</strong>
-                      <div style={{ display: 'flex', gap: 6 }}>
-                        <span className="pill">p={p.priority}</span>
-                        <button className="btn" onClick={() => void apiFetch(`/api/policies/${encodeURIComponent(p.id)}`, { method: 'DELETE' }).then(() => refreshAll())}>Remove</button>
-                      </div>
-                    </div>
-                    <div style={{ fontSize: 12, color: 'var(--muted)' }}>
-                      {p.effect} {Array.isArray(p.operation) ? p.operation.join(',') : p.operation} on {p.resource.id}
-                    </div>
-                  </div>
-                ))}
-              </>
-            )}
-
-            {tab === 'receipts' && receipts.map(rec => (
-              <div key={rec.id} className="card">
-                <div className="card-header">
-                  <strong>{rec.capability}</strong>
-                  <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                    <span className={`pill ${rec.status === 'succeeded' ? 'low' : 'high'}`}>{rec.status}</span>
-                    {rec.reversibleBy && rec.status === 'succeeded' && (
-                      <button className="btn" onClick={() => void reverseReceipt(rec.id)}>Undo</button>
-                    )}
-                  </div>
-                </div>
-                <div style={{ fontSize: 12, color: 'var(--muted)' }}>
-                  actor={rec.actor.id}
-                  {rec.onBehalfOf ? ` · obo=${rec.onBehalfOf.id}` : ''}
-                  {rec.approvedBy ? ` · approvedBy=${rec.approvedBy}` : ''}
-                  {' · '}{rec.decision.reasonCode}
-                </div>
-              </div>
-            ))}
-
-            {tab === 'secrets' && (
-              <>
-                {vaultError && (
-                  <div className="card" style={{ borderColor: '#ef4444', color: '#fca5a5' }}>
-                    {vaultError}
-                  </div>
-                )}
-
-                <div className="card">
-                  <div className="card-header">
-                    <strong>Encrypted Secrets Vault (AES-256-GCM)</strong>
-                    <span className="pill low">never stored in git</span>
-                  </div>
-                  <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 8 }}>
-                    Secrets are encrypted under <code>~/.config/grantbound/</code>, injected only into allowed targets (e.g. <code>workspace.bash</code>, <code>mcp:github</code>), and auto-redacted from tool outputs. Reference in <code>.harness/mcp.json</code> as <code>{'${secret:NAME}'}</code>.
-                  </div>
-                  <form onSubmit={e => void saveSecret(e)} style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                    <div style={{ display: 'flex', gap: 6 }}>
-                      <input
-                        value={secName}
-                        onChange={e => setSecName(e.target.value)}
-                        placeholder="SECRET_NAME (e.g. GITHUB_TOKEN)"
-                        style={{ flex: 1 }}
-                      />
-                      <select value={secScope} onChange={e => setSecScope(e.target.value as 'workspace' | 'global')}>
-                        <option value="workspace">workspace</option>
-                        <option value="global">global</option>
-                      </select>
-                    </div>
-                    <input
-                      type="password"
-                      value={secValue}
-                      onChange={e => setSecValue(e.target.value)}
-                      placeholder="Secret value (write-only, never returned by API)"
-                    />
-                    <div style={{ display: 'flex', gap: 6 }}>
-                      <input
-                        value={secAllow}
-                        onChange={e => setSecAllow(e.target.value)}
-                        placeholder="Allowed targets (comma-separated: workspace.bash,mcp:github)"
-                        style={{ flex: 1 }}
-                      />
-                      <button type="submit" className="btn accent">Save Secret</button>
-                    </div>
-                  </form>
-                </div>
-
-                {secrets.map(s => (
-                  <div key={`${s.scope}:${s.name}`} className="card">
-                    <div className="card-header">
-                      <strong>{s.name}</strong>
-                      <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                        <span className="pill">{s.scope}</span>
-                        <span className="pill low">{s.hint}</span>
-                        <button className="btn danger" onClick={() => void deleteSecret(s.name, s.scope)}>Delete</button>
-                      </div>
-                    </div>
-                    <div style={{ fontSize: 12, color: 'var(--muted)' }}>
-                      allow: {s.allow.length > 0 ? s.allow.join(', ') : '(provider-only)'}
-                    </div>
-                  </div>
-                ))}
-
-                <div className="card">
-                  <div className="card-header">
-                    <strong>Plain Variables</strong>
-                    <span className="pill">non-secret env &amp; templates</span>
-                  </div>
-                  <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 8 }}>
-                    Injected into sandboxed commands and interpolated as <code>{'${var:NAME}'}</code> in <code>.harness/mcp.json</code>.
-                  </div>
-                  <form onSubmit={e => void saveVar(e)} style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                    <div style={{ display: 'flex', gap: 6 }}>
-                      <input
-                        value={varName}
-                        onChange={e => setVarName(e.target.value)}
-                        placeholder="VAR_NAME (e.g. NODE_ENV)"
-                        style={{ flex: 1 }}
-                      />
-                      <select value={varScope} onChange={e => setVarScope(e.target.value as 'workspace' | 'global')}>
-                        <option value="workspace">workspace</option>
-                        <option value="global">global</option>
-                      </select>
-                    </div>
-                    <div style={{ display: 'flex', gap: 6 }}>
-                      <input
-                        value={varValue}
-                        onChange={e => setVarValue(e.target.value)}
-                        placeholder="Variable value"
-                        style={{ flex: 1 }}
-                      />
-                      <button type="submit" className="btn primary">Save Var</button>
-                    </div>
-                  </form>
-                </div>
-
-                {vars.map(v => (
-                  <div key={`${v.scope}:${v.name}`} className="card">
-                    <div className="card-header">
-                      <strong>{v.name}</strong>
-                      <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                        <span className="pill">{v.scope}</span>
-                        <button className="btn danger" onClick={() => void deleteVar(v.name, v.scope)}>Delete</button>
-                      </div>
-                    </div>
-                    <div style={{ fontSize: 12, color: 'var(--muted)' }}>{v.value}</div>
-                  </div>
-                ))}
-              </>
-            )}
-          </div>
-        </section>
+        {nav === 'settings' && (
+          <SettingsPage
+            activeTab={settingsTab}
+            onSelectTab={setSettingsTab}
+            theme={theme}
+            onChangeTheme={setTheme}
+            settings={settings}
+            activeSessionId={activeSessionId}
+            coderView={coderView}
+            allowlistRules={allowlistRules}
+            policies={policies}
+            delegations={delegations}
+            resources={resources}
+            receipts={receipts}
+            secrets={secrets}
+            vars={vars}
+            onUpdateSettings={handleUpdateSettings}
+            onCreateAllowlistRule={handleCreateAllowlistRule}
+            onUpdateAllowlistRule={handleUpdateAllowlistRule}
+            onDeleteAllowlistRule={handleDeleteAllowlistRule}
+            onSaveSecret={handleSaveSecret}
+            onDeleteSecret={handleDeleteSecret}
+            onSaveVar={handleSaveVar}
+            onDeleteVar={handleDeleteVar}
+            onReverseReceipt={handleReverseReceipt}
+            onRemovePolicy={async id => {
+              await apiFetch(`/api/policies/${encodeURIComponent(id)}`, { method: 'DELETE' });
+              await refreshAll();
+            }}
+            onRevokeDelegation={async id => {
+              await apiFetch(`/api/delegations/${encodeURIComponent(id)}`, { method: 'DELETE' });
+              await refreshAll();
+            }}
+          />
+        )}
       </main>
     </div>
   );

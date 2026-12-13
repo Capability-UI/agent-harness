@@ -1,0 +1,147 @@
+import type { AllowlistRuleDto, FeedItem, SessionEventDto } from './types';
+
+export function apiFetch(input: string, init: RequestInit = {}): Promise<Response> {
+  return fetch(input, { ...init, credentials: 'same-origin' });
+}
+
+export async function apiJson<T>(input: string, init: RequestInit = {}): Promise<T> {
+  const res = await apiFetch(input, init);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const msg = typeof (data as { error?: unknown }).error === 'string'
+      ? (data as { error: string }).error
+      : `Request failed (${res.status})`;
+    throw new Error(msg);
+  }
+  return data as T;
+}
+
+const CAPABILITY_LABELS: Record<string, string> = {
+  'workspace.read': 'Read file',
+  'workspace.write': 'Write file',
+  'workspace.edit': 'Edit file',
+  'workspace.revert': 'Revert file change',
+  'workspace.glob': 'Find files',
+  'workspace.grep': 'Search code',
+  'workspace.bash': 'Run shell command',
+  'workspace.exec': 'Execute script',
+  'harness.subagent.run': 'Run subagent',
+  'harness.memory.append_progress': 'Append progress note',
+  'harness.memory.write': 'Save memory',
+  'harness.view.emit': 'Render interactive view',
+};
+
+export function formatCapabilityLabel(id: string): string {
+  if (CAPABILITY_LABELS[id]) return CAPABILITY_LABELS[id];
+  const parts = id.split('.');
+  if (parts.length >= 2) {
+    return `${parts[0]} · ${parts.slice(1).join(' ')}`;
+  }
+  return id;
+}
+
+export function describeAllowlistRule(rule: AllowlistRuleDto): string {
+  const base = formatCapabilityLabel(rule.capabilityId);
+  const clauses: string[] = [];
+  if (rule.commandPrefix) clauses.push(`command starts with "${rule.commandPrefix}"`);
+  if (rule.pathPrefix) clauses.push(`path starts with "${rule.pathPrefix}"`);
+  if (clauses.length === 0) return `Always allow ${base}`;
+  return `Always allow ${base} when ${clauses.join(' and ')}`;
+}
+
+export function suggestCommandPrefix(command: string): string {
+  const trimmed = command.trim();
+  if (!trimmed) return '';
+  const tokens = trimmed.split(/\s+/);
+  if (tokens.length === 1) return tokens[0]!;
+  // For common two-word CLI prefixes like `npm test`, `npm run`, `git status`, `cargo test`, `pnpm test`
+  if (['npm', 'npx', 'pnpm', 'yarn', 'git', 'cargo', 'go', 'docker', 'kubectl', 'python', 'python3'].includes(tokens[0]!)) {
+    return `${tokens[0]} ${tokens[1]}`;
+  }
+  return tokens[0]!;
+}
+
+export function summarizeToolAction(name: string, rawArgs?: string): string {
+  const label = formatCapabilityLabel(name);
+  if (!rawArgs) return label;
+  try {
+    const parsed = JSON.parse(rawArgs) as Record<string, unknown>;
+    if (typeof parsed.path === 'string' && parsed.path) return `${label} ${parsed.path}`;
+    if (typeof parsed.command === 'string' && parsed.command) {
+      const cmd = parsed.command.length > 64 ? `${parsed.command.slice(0, 64)}…` : parsed.command;
+      return `${label}: ${cmd}`;
+    }
+    if (typeof parsed.pattern === 'string' && parsed.pattern) return `${label} "${parsed.pattern}"`;
+    if (typeof parsed.name === 'string' && parsed.name) return `${label} ${parsed.name}`;
+  } catch {
+    // ignore invalid JSON
+  }
+  return label;
+}
+
+export function formatRelativeTime(iso: string | undefined): string {
+  if (!iso) return '';
+  const ts = new Date(iso).getTime();
+  if (!Number.isFinite(ts)) return '';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 45) return 'just now';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  const diffDay = Math.floor(diffHr / 24);
+  if (diffDay < 7) return `${diffDay}d ago`;
+  return new Date(ts).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+}
+
+export function groupDateBucket(iso: string): string {
+  const d = new Date(iso);
+  const now = new Date();
+  const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const t = d.getTime();
+  if (t >= startToday) return 'Today';
+  if (t >= startToday - 86_400_000) return 'Yesterday';
+  if (t >= startToday - 7 * 86_400_000) return 'Previous 7 days';
+  return 'Earlier';
+}
+
+export function eventsToFeed(events: SessionEventDto[], reversibleReceiptIds: Set<string>): FeedItem[] {
+  const out: FeedItem[] = [];
+  events.forEach((ev, idx) => {
+    if (ev.kind === 'user' && ev.text) {
+      out.push({ id: `ev-u-${idx}`, kind: 'user', text: ev.text, at: ev.at });
+    } else if (ev.kind === 'assistant' && ev.text) {
+      out.push({ id: `ev-a-${idx}`, kind: 'assistant', text: ev.text, at: ev.at });
+    } else if (ev.kind === 'tool' && ev.name) {
+      const argsStr = ev.input !== undefined ? JSON.stringify(ev.input, null, 2) : undefined;
+      out.push({
+        id: `ev-t-${idx}-${ev.receiptId ?? idx}`,
+        kind: 'tool',
+        text: summarizeToolAction(ev.name, argsStr),
+        at: ev.at,
+        toolName: ev.name,
+        toolArgs: argsStr,
+        toolOutput: ev.observation,
+        toolStatus: ev.status === 'succeeded' ? 'succeeded' : ev.status === 'denied' ? 'denied' : 'failed',
+        receiptId: ev.receiptId,
+        reversible: Boolean(ev.receiptId && reversibleReceiptIds.has(ev.receiptId)),
+      });
+    } else if (ev.kind === 'denied' && ev.name) {
+      out.push({
+        id: `ev-d-${idx}`,
+        kind: 'tool',
+        text: `${formatCapabilityLabel(ev.name)} denied (${ev.reason ?? 'blocked'})`,
+        at: ev.at,
+        toolName: ev.name,
+        toolStatus: 'denied',
+      });
+    }
+  });
+  return out;
+}
+
+export function basenamePath(fullPath: string): string {
+  const cleaned = fullPath.replace(/[\\/]+$/, '');
+  const parts = cleaned.split(/[\\/]/);
+  return parts[parts.length - 1] || fullPath;
+}

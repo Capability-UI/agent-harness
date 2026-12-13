@@ -12,6 +12,7 @@ import {
   type SqlClient,
 } from '@grantbound/core';
 import type { FileCheckpoint } from './checkpoints.js';
+import type { ApprovalMode } from './grants.js';
 import { memoryResourceId, registerMemoryResource, registerSessionResource, sessionResourceId } from './resources.js';
 import type { Workspace } from './workspace.js';
 
@@ -33,6 +34,15 @@ create table if not exists harness_sessions (
   at text not null,
   primary key(subject, run_id, seq)
 );
+create table if not exists harness_session_meta (
+  subject text not null,
+  run_id text not null,
+  title text,
+  approval_mode text,
+  created_at text not null,
+  updated_at text not null,
+  primary key(subject, run_id)
+);
 create table if not exists harness_checkpoints (
   id text primary key,
   receipt_id text,
@@ -44,9 +54,21 @@ create table if not exists harness_checkpoints (
 create index if not exists harness_checkpoints_receipt on harness_checkpoints(receipt_id);
 `;
 
+export interface SessionMeta {
+  subject: string;
+  runId: string;
+  title?: string;
+  approvalMode?: ApprovalMode;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface SessionSummary {
   subject: string;
   runId: string;
+  title?: string;
+  approvalMode?: ApprovalMode;
+  preview?: string;
   eventCount: number;
   firstAt: string;
   lastAt: string;
@@ -65,10 +87,15 @@ export interface GrantboundStore {
   /** Grantbound-governed reads (route through grantbound.read when Grantbound is attached). */
   readProgress(requester: string, owner: string): Promise<string>;
   appendProgress(subject: string, text: string): Promise<void>;
+  writeProgress(subject: string, text: string): Promise<void>;
   readMemoryJson(requester: string, owner: string): Promise<unknown>;
   writeMemoryJson(subject: string, value: unknown): Promise<void>;
+  listMemorySubjects(): Promise<string[]>;
   appendSessionEvent(subject: string, runId: string, event: unknown): Promise<void>;
   readSession(requester: string, owner: string, runId: string): Promise<unknown[]>;
+  getSessionMeta(owner: string, runId: string): Promise<SessionMeta | undefined>;
+  upsertSessionMeta(owner: string, runId: string, patch: { title?: string; approvalMode?: ApprovalMode }): Promise<SessionMeta>;
+  deleteSession(owner: string, runId: string): Promise<boolean>;
   listSessions(subject?: string): Promise<SessionSummary[]>;
   forkSession(owner: string, sourceRunId: string, newRunId: string): Promise<number>;
   saveCheckpoint(cp: FileCheckpoint): Promise<void>;
@@ -222,6 +249,13 @@ export function openGrantboundStore(workspace: Workspace): GrantboundStore {
       }
     },
 
+    async writeProgress(subject: string, text: string): Promise<void> {
+      await upsertMemoryRow(subject, 'progress', text);
+      if (attachedCup && !attachedCup.getResource(memoryResourceId(subject))) {
+        registerMemoryResource(attachedCup, store, subject);
+      }
+    },
+
     async readMemoryJson(requester: string, owner: string): Promise<unknown> {
       if (attachedCup) {
         const resId = memoryResourceId(owner);
@@ -248,11 +282,33 @@ export function openGrantboundStore(workspace: Workspace): GrantboundStore {
       }
     },
 
+    async listMemorySubjects(): Promise<string[]> {
+      const { rows } = await client.query<{ subject: string }>(
+        'select distinct subject from harness_memory order by subject asc',
+        [],
+      );
+      return rows.map(r => r.subject);
+    },
+
     async appendSessionEvent(subject: string, runId: string, event: unknown): Promise<void> {
+      const at = nowIso();
       await client.query(
         `insert into harness_sessions(subject, run_id, seq, event, at)
          values(?, ?, coalesce((select max(seq) from harness_sessions where subject = ? and run_id = ?), 0) + 1, ?, ?)`,
-        [subject, runId, subject, runId, JSON.stringify(event), nowIso()],
+        [subject, runId, subject, runId, JSON.stringify(event), at],
+      );
+      // Auto-populate session title from first user prompt if none set
+      const ev = event as { kind?: string; text?: string } | null;
+      const autoTitle = ev?.kind === 'user' && typeof ev.text === 'string' && ev.text.trim()
+        ? ev.text.trim().replace(/\s+/g, ' ').slice(0, 72)
+        : null;
+      await client.query(
+        `insert into harness_session_meta(subject, run_id, title, approval_mode, created_at, updated_at)
+         values(?, ?, ?, null, ?, ?)
+         on conflict(subject, run_id) do update set
+           title = coalesce(harness_session_meta.title, excluded.title),
+           updated_at = excluded.updated_at`,
+        [subject, runId, autoTitle, at, at],
       );
       if (attachedCup && !attachedCup.getResource(sessionResourceId(subject, runId))) {
         registerSessionResource(attachedCup, store, subject, runId);
@@ -278,25 +334,146 @@ export function openGrantboundStore(workspace: Workspace): GrantboundStore {
       return store.readSessionRaw(owner, runId);
     },
 
-    async listSessions(subject?: string): Promise<SessionSummary[]> {
-      const sql = subject
-        ? 'select subject, run_id, count(*) as cnt, min(at) as first_at, max(at) as last_at from harness_sessions where subject = ? group by subject, run_id order by last_at desc'
-        : 'select subject, run_id, count(*) as cnt, min(at) as first_at, max(at) as last_at from harness_sessions group by subject, run_id order by last_at desc';
-      const { rows } = await client.query<{ subject: string; run_id: string; cnt: number | bigint; first_at: string; last_at: string }>(
-        sql,
-        subject ? [subject] : [],
+    async getSessionMeta(owner: string, runId: string): Promise<SessionMeta | undefined> {
+      const { rows } = await client.query<{
+        subject: string;
+        run_id: string;
+        title: string | null;
+        approval_mode: string | null;
+        created_at: string;
+        updated_at: string;
+      }>(
+        'select subject, run_id, title, approval_mode, created_at, updated_at from harness_session_meta where subject = ? and run_id = ? limit 1',
+        [owner, runId],
       );
-      return rows.map(row => ({
+      const row = rows[0];
+      if (!row) return undefined;
+      return {
         subject: row.subject,
         runId: row.run_id,
-        eventCount: Number(row.cnt),
-        firstAt: row.first_at,
-        lastAt: row.last_at,
-      }));
+        title: row.title ?? undefined,
+        approvalMode: (row.approval_mode as ApprovalMode | null) ?? undefined,
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+      };
+    },
+
+    async upsertSessionMeta(
+      owner: string,
+      runId: string,
+      patch: { title?: string; approvalMode?: ApprovalMode },
+    ): Promise<SessionMeta> {
+      const existing = await store.getSessionMeta(owner, runId);
+      const now = nowIso();
+      const nextTitle = patch.title !== undefined ? patch.title : existing?.title;
+      const nextMode = patch.approvalMode !== undefined ? patch.approvalMode : existing?.approvalMode;
+      const createdAt = existing?.createdAt ?? now;
+      await client.query(
+        `insert into harness_session_meta(subject, run_id, title, approval_mode, created_at, updated_at)
+         values(?, ?, ?, ?, ?, ?)
+         on conflict(subject, run_id) do update set
+           title = excluded.title,
+           approval_mode = excluded.approval_mode,
+           updated_at = excluded.updated_at`,
+        [owner, runId, nextTitle ?? null, nextMode ?? null, createdAt, now],
+      );
+      return {
+        subject: owner,
+        runId,
+        title: nextTitle,
+        approvalMode: nextMode,
+        createdAt,
+        updatedAt: now,
+      };
+    },
+
+    async deleteSession(owner: string, runId: string): Promise<boolean> {
+      const existingEvents = await store.readSessionRaw(owner, runId);
+      const existingMeta = await store.getSessionMeta(owner, runId);
+      await client.query('delete from harness_sessions where subject = ? and run_id = ?', [owner, runId]);
+      await client.query('delete from harness_session_meta where subject = ? and run_id = ?', [owner, runId]);
+      return existingEvents.length > 0 || Boolean(existingMeta);
+    },
+
+    async listSessions(subject?: string): Promise<SessionSummary[]> {
+      const whereClause = subject ? 'where subject = ?' : '';
+      const params = subject ? [subject] : [];
+      const [eventAgg, metaRows] = await Promise.all([
+        client.query<{ subject: string; run_id: string; cnt: number | bigint; first_at: string; last_at: string }>(
+          `select subject, run_id, count(*) as cnt, min(at) as first_at, max(at) as last_at
+           from harness_sessions ${whereClause} group by subject, run_id`,
+          params,
+        ),
+        client.query<{ subject: string; run_id: string; title: string | null; approval_mode: string | null; created_at: string; updated_at: string }>(
+          `select subject, run_id, title, approval_mode, created_at, updated_at
+           from harness_session_meta ${whereClause}`,
+          params,
+        ),
+      ]);
+
+      const byKey = new Map<string, SessionSummary>();
+      for (const row of metaRows.rows) {
+        const key = `${row.subject}:${row.run_id}`;
+        byKey.set(key, {
+          subject: row.subject,
+          runId: row.run_id,
+          title: row.title ?? undefined,
+          approvalMode: (row.approval_mode as ApprovalMode | null) ?? undefined,
+          eventCount: 0,
+          firstAt: row.created_at,
+          lastAt: row.updated_at,
+        });
+      }
+      for (const row of eventAgg.rows) {
+        const key = `${row.subject}:${row.run_id}`;
+        const existing = byKey.get(key);
+        const lastAt = existing && existing.lastAt > row.last_at ? existing.lastAt : row.last_at;
+        const firstAt = existing && existing.firstAt < row.first_at ? existing.firstAt : row.first_at;
+        byKey.set(key, {
+          subject: row.subject,
+          runId: row.run_id,
+          title: existing?.title,
+          approvalMode: existing?.approvalMode,
+          eventCount: Number(row.cnt),
+          firstAt,
+          lastAt,
+        });
+      }
+
+      // Fill missing title/preview for legacy sessions that predate harness_session_meta
+      const summaries = [...byKey.values()].sort((a, b) => b.lastAt.localeCompare(a.lastAt));
+      for (const summary of summaries) {
+        if (!summary.title && summary.eventCount > 0) {
+          const { rows } = await client.query<{ event: string }>(
+            'select event from harness_sessions where subject = ? and run_id = ? order by seq asc limit 5',
+            [summary.subject, summary.runId],
+          );
+          for (const r of rows) {
+            try {
+              const parsed = JSON.parse(r.event) as { kind?: string; text?: string };
+              if (parsed.kind === 'user' && parsed.text) {
+                summary.title = parsed.text.trim().replace(/\s+/g, ' ').slice(0, 72);
+                summary.preview = summary.title;
+                break;
+              }
+            } catch { /* ignore */ }
+          }
+        } else if (summary.title) {
+          summary.preview = summary.title;
+        }
+      }
+      return summaries;
     },
 
     async forkSession(owner: string, sourceRunId: string, newRunId: string): Promise<number> {
       const events = await store.readSessionRaw(owner, sourceRunId);
+      const sourceMeta = await store.getSessionMeta(owner, sourceRunId);
+      if (sourceMeta) {
+        await store.upsertSessionMeta(owner, newRunId, {
+          title: sourceMeta.title ? `${sourceMeta.title} (Fork)` : undefined,
+          approvalMode: sourceMeta.approvalMode,
+        });
+      }
       for (const ev of events) {
         await store.appendSessionEvent(owner, newRunId, ev);
       }

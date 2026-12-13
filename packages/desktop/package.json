@@ -1,6 +1,6 @@
 {
   "name": "@grantbound/harness-desktop",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Installable desktop app (macOS/Windows/Linux) for Grantbound Studio running HarnessSessionController in-process.",
   "author": "Grantbound <hello@grantbound.com>",
   "homepage": "https://grantbound.com",
@@ -29,8 +29,10 @@
     "productName": "Grantbound Studio",
     "npmRebuild": false,
     "directories": {
+      "buildResources": "build",
       "output": "release"
     },
+    "icon": "build/icon.png",
     "files": [
       "dist/main.mjs",
       "dist/preload.cjs",
@@ -40,9 +42,14 @@
       {
         "from": "../gui/dist",
         "to": "gui"
+      },
+      {
+        "from": "build/icon.png",
+        "to": "icon.png"
       }
     ],
     "mac": {
+      "icon": "build/icon.icns",
       "category": "public.app-category.developer-tools",
       "artifactName": "grantbound-studio-macos-${arch}.${ext}",
       "hardenedRuntime": false,
@@ -66,6 +73,7 @@
       ]
     },
     "win": {
+      "icon": "build/icon.ico",
       "artifactName": "grantbound-studio-win-${arch}.${ext}",
       "target": [
         {
@@ -81,6 +89,7 @@
       "allowToChangeInstallationDirectory": true
     },
     "linux": {
+      "icon": "build/icon.png",
       "executableName": "grantbound-studio",
       "category": "Development",
       "maintainer": "Grantbound <hello@grantbound.com>",

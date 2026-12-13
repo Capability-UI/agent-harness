@@ -17,8 +17,11 @@ import type { Workspace } from './workspace.js';
 
 export type { HarnessRuntime } from './runtime.js';
 export {
+  GUARDED_CAPABILITIES,
   allowCapabilitiesFor,
   applyApprovalMode,
+  applySessionApprovalMode,
+  clearSessionApprovalMode,
   addAllowlistRule,
   installDefaultResourcePolicies,
   installSubagentResourcePolicies,

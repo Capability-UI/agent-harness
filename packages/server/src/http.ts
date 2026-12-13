@@ -3,10 +3,11 @@ import { readFile, stat } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { extname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { createMCPServer, type MCPRequest, type Policy } from '@grantbound/core';
-import type { ApprovalMode, SecretScope } from '@grantbound/harness-engine';
+import type { ApprovalMode, McpServerConfig, ProviderKind, SecretScope, VoiceConfig } from '@grantbound/harness-engine';
 import type { HarnessSessionController } from './controller.js';
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
+const MAX_AUDIO_BYTES = 25 * 1024 * 1024;
 const LOCALHOST_ORIGIN_RE = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i;
 const SESSION_COOKIE_NAME = 'gb_session';
 
@@ -36,7 +37,7 @@ function setCors(req: IncomingMessage, res: ServerResponse, allowedOrigins?: str
     res.setHeader('access-control-allow-credentials', 'true');
     res.setHeader('vary', 'Origin');
   }
-  res.setHeader('access-control-allow-methods', 'GET,POST,DELETE,OPTIONS');
+  res.setHeader('access-control-allow-methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
   res.setHeader('access-control-allow-headers', 'content-type,authorization');
 }
 
@@ -52,18 +53,22 @@ class HttpClientError extends Error {
   }
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+async function readRawBody(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<Buffer> {
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of req) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buf.length;
-    if (total > MAX_BODY_BYTES) {
+    if (total > maxBytes) {
       throw new HttpClientError(413, 'payload_too_large');
     }
     chunks.push(buf);
   }
-  const raw = Buffer.concat(chunks).toString('utf8').trim();
+  return Buffer.concat(chunks);
+}
+
+async function readJsonBody(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<Record<string, unknown>> {
+  const raw = (await readRawBody(req, maxBytes)).toString('utf8').trim();
   if (!raw) return {};
   try {
     const parsed = JSON.parse(raw) as unknown;
@@ -225,11 +230,12 @@ export async function startHarnessServer(
         return;
       }
 
-      // Live Grantbound AuthorizedView
+      // Live Grantbound AuthorizedView (supports optional per-chat sessionId)
       if (method === 'GET' && path === '/api/view') {
         const subject = urlObj.searchParams.get('subject') === 'human' ? 'human' : 'coder';
         const goal = urlObj.searchParams.get('goal') ?? undefined;
-        const view = await controller.getAuthorizedView(subject, goal);
+        const sessionId = urlObj.searchParams.get('sessionId') ?? undefined;
+        const view = await controller.getAuthorizedView(subject, goal, sessionId);
         sendJson(req, res, 200, view, allowedOrigins);
         return;
       }
@@ -242,7 +248,7 @@ export async function startHarnessServer(
           'cache-control': 'no-cache',
           connection: 'keep-alive',
         });
-        res.write(`data: ${JSON.stringify({ type: 'connected', mode: controller.getMode(), policyVersion: controller.grantbound.policy.version() })}\n\n`);
+        res.write(`data: ${JSON.stringify({ type: 'connected', mode: controller.getMode(filterSessionId), policyVersion: controller.grantbound.policy.version() })}\n\n`);
         const unsub = controller.subscribe(event => {
           if (filterSessionId && 'sessionId' in event && event.sessionId && event.sessionId !== filterSessionId) return;
           res.write(`data: ${JSON.stringify(event)}\n\n`);
@@ -251,9 +257,23 @@ export async function startHarnessServer(
         return;
       }
 
-      // Sessions
+      // Sessions (list, create empty, start message, read detail, rename/change mode, delete, cancel, fork)
       if (method === 'GET' && path === '/api/sessions') {
         sendJson(req, res, 200, { sessions: await controller.listSessions() }, allowedOrigins);
+        return;
+      }
+      if (method === 'POST' && path === '/api/sessions/new') {
+        const body = await readJsonBody(req);
+        const mode = typeof body.approvalMode === 'string' ? (body.approvalMode as ApprovalMode) : undefined;
+        if (mode && !['autonomous', 'ask', 'allowlist', 'turbo'].includes(mode)) {
+          sendJson(req, res, 400, { error: 'invalid approvalMode' }, allowedOrigins);
+          return;
+        }
+        const session = await controller.createSession({
+          title: typeof body.title === 'string' ? body.title : undefined,
+          approvalMode: mode,
+        });
+        sendJson(req, res, 201, { session }, allowedOrigins);
         return;
       }
       if (method === 'POST' && path === '/api/sessions') {
@@ -263,10 +283,16 @@ export async function startHarnessServer(
           sendJson(req, res, 400, { error: 'prompt is required' }, allowedOrigins);
           return;
         }
+        const approvalMode = typeof body.approvalMode === 'string' ? (body.approvalMode as ApprovalMode) : undefined;
+        if (approvalMode && !['autonomous', 'ask', 'allowlist', 'turbo'].includes(approvalMode)) {
+          sendJson(req, res, 400, { error: 'invalid approvalMode' }, allowedOrigins);
+          return;
+        }
         const { sessionId, promise } = controller.startMessage({
           sessionId: typeof body.sessionId === 'string' ? body.sessionId : undefined,
           prompt,
           maxTurns: typeof body.maxTurns === 'number' ? body.maxTurns : undefined,
+          approvalMode,
         });
         // Prevent unhandled rejection when caller streams asynchronously
         promise.catch(() => {});
@@ -278,10 +304,16 @@ export async function startHarnessServer(
         const body = await readJsonBody(req);
         const prompt = String(body.prompt ?? '').trim();
         if (!prompt) { sendJson(req, res, 400, { error: 'prompt is required' }, allowedOrigins); return; }
+        const approvalMode = typeof body.approvalMode === 'string' ? (body.approvalMode as ApprovalMode) : undefined;
+        if (approvalMode && !['autonomous', 'ask', 'allowlist', 'turbo'].includes(approvalMode)) {
+          sendJson(req, res, 400, { error: 'invalid approvalMode' }, allowedOrigins);
+          return;
+        }
         const { sessionId, promise } = controller.startMessage({
-          sessionId: msgMatch[1],
+          sessionId: decodeURIComponent(msgMatch[1]!),
           prompt,
           maxTurns: typeof body.maxTurns === 'number' ? body.maxTurns : undefined,
+          approvalMode,
         });
         promise.catch(() => {});
         sendJson(req, res, 202, { sessionId }, allowedOrigins);
@@ -289,13 +321,38 @@ export async function startHarnessServer(
       }
       const cancelMatch = path.match(/^\/api\/sessions\/([^/]+)\/cancel$/);
       if (method === 'POST' && cancelMatch) {
-        sendJson(req, res, 200, { cancelled: controller.cancelSession(cancelMatch[1]!) }, allowedOrigins);
+        sendJson(req, res, 200, { cancelled: controller.cancelSession(decodeURIComponent(cancelMatch[1]!)) }, allowedOrigins);
         return;
       }
       const forkMatch = path.match(/^\/api\/sessions\/([^/]+)\/fork$/);
       if (method === 'POST' && forkMatch) {
-        sendJson(req, res, 201, await controller.forkSession(forkMatch[1]!), allowedOrigins);
+        sendJson(req, res, 201, await controller.forkSession(decodeURIComponent(forkMatch[1]!)), allowedOrigins);
         return;
+      }
+      const sessionItemMatch = path.match(/^\/api\/sessions\/([^/]+)$/);
+      if (sessionItemMatch) {
+        const sid = decodeURIComponent(sessionItemMatch[1]!);
+        if (method === 'GET') {
+          sendJson(req, res, 200, await controller.getSessionDetail(sid), allowedOrigins);
+          return;
+        }
+        if (method === 'PATCH') {
+          const body = await readJsonBody(req);
+          const title = typeof body.title === 'string' ? body.title : undefined;
+          const approvalMode = typeof body.approvalMode === 'string' ? (body.approvalMode as ApprovalMode) : undefined;
+          if (approvalMode && !['autonomous', 'ask', 'allowlist', 'turbo'].includes(approvalMode)) {
+            sendJson(req, res, 400, { error: 'invalid approvalMode' }, allowedOrigins);
+            return;
+          }
+          const session = await controller.updateSession(sid, { title, approvalMode });
+          sendJson(req, res, 200, { session, policyVersion: controller.grantbound.policy.version() }, allowedOrigins);
+          return;
+        }
+        if (method === 'DELETE') {
+          const deleted = await controller.deleteSession(sid);
+          sendJson(req, res, deleted ? 200 : 404, { deleted }, allowedOrigins);
+          return;
+        }
       }
 
       // Approvals
@@ -311,14 +368,64 @@ export async function startHarnessServer(
           reason: typeof body.reason === 'string' ? body.reason : undefined,
           alwaysAllow: body.alwaysAllow === 'session' || body.alwaysAllow === 'workspace' ? body.alwaysAllow : undefined,
           commandPrefix: typeof body.commandPrefix === 'string' ? body.commandPrefix : undefined,
+          pathPrefix: typeof body.pathPrefix === 'string' ? body.pathPrefix : undefined,
         });
         sendJson(req, res, resolved ? 200 : 404, { resolved }, allowedOrigins);
         return;
       }
 
+      // First-class Allowlist Rules CRUD
+      if (method === 'GET' && path === '/api/allowlist') {
+        sendJson(req, res, 200, { rules: controller.listAllowlistRules(), policyVersion: controller.grantbound.policy.version() }, allowedOrigins);
+        return;
+      }
+      if (method === 'POST' && path === '/api/allowlist') {
+        const body = await readJsonBody(req);
+        try {
+          const rule = await controller.upsertAllowlistRule({
+            capabilityId: String(body.capabilityId ?? ''),
+            commandPrefix: typeof body.commandPrefix === 'string' ? body.commandPrefix : undefined,
+            pathPrefix: typeof body.pathPrefix === 'string' ? body.pathPrefix : undefined,
+            scope: body.scope === 'session' ? 'session' : 'workspace',
+            sessionId: typeof body.sessionId === 'string' ? body.sessionId : undefined,
+          });
+          sendJson(req, res, 201, { rule, policyVersion: controller.grantbound.policy.version() }, allowedOrigins);
+        } catch (err) {
+          sendJson(req, res, 400, { error: err instanceof Error ? err.message : 'invalid allowlist rule' }, allowedOrigins);
+        }
+        return;
+      }
+      const allowlistItemMatch = path.match(/^\/api\/allowlist\/([^/]+)$/);
+      if (allowlistItemMatch) {
+        const ruleId = decodeURIComponent(allowlistItemMatch[1]!);
+        if (method === 'PUT') {
+          const body = await readJsonBody(req);
+          try {
+            const rule = await controller.upsertAllowlistRule({
+              id: ruleId,
+              capabilityId: String(body.capabilityId ?? ''),
+              commandPrefix: typeof body.commandPrefix === 'string' ? body.commandPrefix : undefined,
+              pathPrefix: typeof body.pathPrefix === 'string' ? body.pathPrefix : undefined,
+              scope: body.scope === 'session' ? 'session' : 'workspace',
+              sessionId: typeof body.sessionId === 'string' ? body.sessionId : undefined,
+            });
+            sendJson(req, res, 200, { rule, policyVersion: controller.grantbound.policy.version() }, allowedOrigins);
+          } catch (err) {
+            sendJson(req, res, 400, { error: err instanceof Error ? err.message : 'invalid allowlist rule' }, allowedOrigins);
+          }
+          return;
+        }
+        if (method === 'DELETE') {
+          const removed = await controller.deleteAllowlistRule(ruleId);
+          sendJson(req, res, removed ? 200 : 404, { removed, policyVersion: controller.grantbound.policy.version() }, allowedOrigins);
+          return;
+        }
+      }
+
       // Policies & Approval Mode
       if (method === 'GET' && path === '/api/policies') {
-        sendJson(req, res, 200, { mode: controller.getMode(), policyVersion: controller.grantbound.policy.version(), policies: controller.listPolicies() }, allowedOrigins);
+        const sessionId = urlObj.searchParams.get('sessionId') ?? undefined;
+        sendJson(req, res, 200, { mode: controller.getMode(sessionId), policyVersion: controller.grantbound.policy.version(), policies: controller.listPolicies() }, allowedOrigins);
         return;
       }
       if (method === 'POST' && path === '/api/policies') {
@@ -335,18 +442,184 @@ export async function startHarnessServer(
       if (method === 'POST' && path === '/api/policies/mode') {
         const body = await readJsonBody(req);
         const mode = String(body.mode ?? '') as ApprovalMode;
+        const sessionId = typeof body.sessionId === 'string' && body.sessionId.trim() ? body.sessionId.trim() : undefined;
         if (!['autonomous', 'ask', 'allowlist', 'turbo'].includes(mode)) {
           sendJson(req, res, 400, { error: 'invalid mode' }, allowedOrigins);
           return;
         }
-        controller.setMode(mode);
-        sendJson(req, res, 200, { mode: controller.getMode(), policyVersion: controller.grantbound.policy.version() }, allowedOrigins);
+        controller.setMode(mode, sessionId);
+        sendJson(req, res, 200, { mode: controller.getMode(sessionId), sessionId, policyVersion: controller.grantbound.policy.version() }, allowedOrigins);
         return;
       }
       const policyDelMatch = path.match(/^\/api\/policies\/([^/]+)$/);
       if (method === 'DELETE' && policyDelMatch) {
         const removed = await controller.removePolicy(decodeURIComponent(policyDelMatch[1]!));
         sendJson(req, res, removed ? 200 : 404, { removed, policyVersion: controller.grantbound.policy.version() }, allowedOrigins);
+        return;
+      }
+
+      // Connectors (MCP Servers)
+      if (method === 'GET' && path === '/api/connectors') {
+        sendJson(req, res, 200, { connectors: await controller.listConnectors() }, allowedOrigins);
+        return;
+      }
+      if (method === 'POST' && path === '/api/connectors/reload') {
+        sendJson(req, res, 200, { connectors: await controller.reloadConnectors() }, allowedOrigins);
+        return;
+      }
+      if (method === 'POST' && path === '/api/connectors') {
+        const body = await readJsonBody(req);
+        const name = typeof body.name === 'string' ? body.name.trim() : '';
+        try {
+          const connector = await controller.upsertConnector(name, {
+            url: String(body.url ?? ''),
+            headers: body.headers && typeof body.headers === 'object' && !Array.isArray(body.headers)
+              ? (body.headers as Record<string, string>)
+              : undefined,
+            allow: Array.isArray(body.allow) ? body.allow.map(String) : undefined,
+            defaultConfirmation: body.defaultConfirmation as McpServerConfig['defaultConfirmation'],
+            enabled: body.enabled !== false,
+            description: typeof body.description === 'string' ? body.description : undefined,
+          });
+          sendJson(req, res, 201, { connector }, allowedOrigins);
+        } catch (err) {
+          sendJson(req, res, 400, { error: err instanceof Error ? err.message : 'invalid connector' }, allowedOrigins);
+        }
+        return;
+      }
+      const connectorTestMatch = path.match(/^\/api\/connectors\/([^/]+)\/test$/);
+      if (method === 'POST' && connectorTestMatch) {
+        try {
+          const connector = await controller.testConnector(decodeURIComponent(connectorTestMatch[1]!));
+          sendJson(req, res, 200, { connector }, allowedOrigins);
+        } catch (err) {
+          sendJson(req, res, 404, { error: err instanceof Error ? err.message : 'connector not found' }, allowedOrigins);
+        }
+        return;
+      }
+      const connectorItemMatch = path.match(/^\/api\/connectors\/([^/]+)$/);
+      if (connectorItemMatch) {
+        const name = decodeURIComponent(connectorItemMatch[1]!);
+        if (method === 'PUT') {
+          const body = await readJsonBody(req);
+          try {
+            const connector = await controller.upsertConnector(name, {
+              url: String(body.url ?? ''),
+              headers: body.headers && typeof body.headers === 'object' && !Array.isArray(body.headers)
+                ? (body.headers as Record<string, string>)
+                : undefined,
+              allow: Array.isArray(body.allow) ? body.allow.map(String) : undefined,
+              defaultConfirmation: body.defaultConfirmation as McpServerConfig['defaultConfirmation'],
+              enabled: body.enabled !== false,
+              description: typeof body.description === 'string' ? body.description : undefined,
+            });
+            sendJson(req, res, 200, { connector }, allowedOrigins);
+          } catch (err) {
+            sendJson(req, res, 400, { error: err instanceof Error ? err.message : 'invalid connector' }, allowedOrigins);
+          }
+          return;
+        }
+        if (method === 'DELETE') {
+          const deleted = await controller.deleteConnector(name);
+          sendJson(req, res, deleted ? 200 : 404, { deleted }, allowedOrigins);
+          return;
+        }
+      }
+
+      // Memories & Project Instructions
+      if (method === 'GET' && path === '/api/memory') {
+        sendJson(req, res, 200, await controller.getMemorySnapshot(), allowedOrigins);
+        return;
+      }
+      if (method === 'PUT' && path === '/api/memory') {
+        const body = await readJsonBody(req);
+        const snapshot = await controller.updateMemory({
+          memory: 'memory' in body ? body.memory : undefined,
+          progress: typeof body.progress === 'string' ? body.progress : undefined,
+          subject: typeof body.subject === 'string' ? body.subject : undefined,
+        });
+        sendJson(req, res, 200, snapshot, allowedOrigins);
+        return;
+      }
+      if (method === 'GET' && path === '/api/instructions') {
+        sendJson(req, res, 200, await controller.getInstructions(), allowedOrigins);
+        return;
+      }
+      if (method === 'PUT' && path === '/api/instructions') {
+        const body = await readJsonBody(req);
+        const instructions = await controller.updateInstructions({
+          agentsMd: typeof body.agentsMd === 'string' ? body.agentsMd : undefined,
+          systemPrompt: typeof body.systemPrompt === 'string' ? body.systemPrompt : undefined,
+        });
+        sendJson(req, res, 200, instructions, allowedOrigins);
+        return;
+      }
+
+      // Studio Settings & User Config
+      if (method === 'GET' && path === '/api/config') {
+        sendJson(req, res, 200, await controller.getSettings(), allowedOrigins);
+        return;
+      }
+      if (method === 'PUT' && path === '/api/config') {
+        const body = await readJsonBody(req);
+        const validProviders: ProviderKind[] = ['openai', 'anthropic', 'claude-cli', 'codex-cli'];
+        const provider = typeof body.provider === 'string' && validProviders.includes(body.provider as ProviderKind)
+          ? (body.provider as ProviderKind)
+          : undefined;
+        const voice = body.voice && typeof body.voice === 'object' && !Array.isArray(body.voice)
+          ? (body.voice as VoiceConfig)
+          : undefined;
+        const settings = await controller.updateSettings({
+          provider,
+          model: typeof body.model === 'string' ? body.model : undefined,
+          baseUrl: typeof body.baseUrl === 'string' ? body.baseUrl : undefined,
+          cliPath: typeof body.cliPath === 'string' ? body.cliPath : undefined,
+          apiKey: typeof body.apiKey === 'string' ? body.apiKey : undefined,
+          approvalMode: typeof body.approvalMode === 'string' ? (body.approvalMode as ApprovalMode) : undefined,
+          osSandbox: body.osSandbox === 'auto' || body.osSandbox === 'off' ? body.osSandbox : undefined,
+          theme: body.theme === 'dark' || body.theme === 'light' ? body.theme : undefined,
+          voice,
+        });
+        sendJson(req, res, 200, settings, allowedOrigins);
+        return;
+      }
+
+      // Local Voice / Speech-to-Text Transcription (Parakeet, Cohere, Whisper, Local CLI)
+      if (method === 'POST' && path === '/api/voice/transcribe') {
+        const contentType = String(req.headers['content-type'] ?? '').toLowerCase();
+        let audioBuf: Buffer;
+        let mimeType = 'audio/wav';
+        let overrideConfig: Partial<VoiceConfig> | undefined;
+
+        if (contentType.includes('application/json')) {
+          const body = await readJsonBody(req, MAX_AUDIO_BYTES);
+          const b64 = typeof body.audioBase64 === 'string' ? body.audioBase64.trim() : '';
+          if (!b64) {
+            sendJson(req, res, 400, { error: 'audioBase64 is required' }, allowedOrigins);
+            return;
+          }
+          audioBuf = Buffer.from(b64, 'base64');
+          if (typeof body.mimeType === 'string' && body.mimeType.trim()) {
+            mimeType = body.mimeType.trim();
+          }
+          if (body.config && typeof body.config === 'object' && !Array.isArray(body.config)) {
+            overrideConfig = body.config as Partial<VoiceConfig>;
+          }
+        } else {
+          audioBuf = await readRawBody(req, MAX_AUDIO_BYTES);
+          if (contentType) mimeType = contentType.split(';')[0]!.trim();
+        }
+
+        if (audioBuf.length === 0) {
+          sendJson(req, res, 400, { error: 'empty audio payload' }, allowedOrigins);
+          return;
+        }
+        try {
+          const result = await controller.transcribeAudio(audioBuf, { mimeType, overrideConfig });
+          sendJson(req, res, 200, result, allowedOrigins);
+        } catch (err) {
+          sendJson(req, res, 502, { error: err instanceof Error ? err.message : 'Transcription failed' }, allowedOrigins);
+        }
         return;
       }
 

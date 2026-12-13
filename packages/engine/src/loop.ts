@@ -164,6 +164,7 @@ export async function runAgentLoop(options: {
         purpose: 'coding',
         channel,
         workspace: workspace.root,
+        sessionId: session.id,
         taint: [...sessionTaint],
         onBehalfOf,
       },
@@ -351,6 +352,7 @@ async function dispatchTool(options: {
     purpose: 'coding',
     channel,
     workspace: workspace.root,
+    sessionId: session.id,
     taint: [...sessionTaint],
     onBehalfOf,
   };
@@ -369,39 +371,46 @@ async function dispatchTool(options: {
         purpose: 'coding',
         context,
       });
-      preparedRequestId = prepared.request.requestId;
-      const approval = await callbacks.onApprovalRequired({
-        requestId: prepared.request.requestId ?? call.id,
-        capability: authorizedCap,
-        input,
-        inputHash: prepared.inputHash,
-        preview: prepared.preview,
-        obligations: prepared.obligations,
-      });
-      if (!approval.approved) {
-        const observation = `User denied ${call.name}: ${approval.reason ?? 'rejected'}`;
-        messages.push({ role: 'tool', content: observation, toolCallId: call.id });
-        await session.append({ kind: 'denied', at: nowIso(), name: call.name, reason: 'USER_DENIED' });
-        return true;
-      }
-      confirmation = approval.confirmation;
-      // If policyVersion changed during approval (e.g. "Always Allow" added a new allowlist policy),
-      // refresh the AuthorizedView and re-bind preparedRequestId/confirmation to the current policyVersion.
-      if (grantbound.policy.version() !== policyVersionBefore) {
-        const refreshed = await refreshView();
-        authorizedCap = refreshed.byId.get(call.name);
-        const rePrepared = await grantbound.prepare({
-          subject: coder,
-          capability: call.name,
+      const preparedNeedsConfirmation =
+        authorizedCap.confirmation !== 'none'
+        || prepared.obligations.some(
+          o => o.type === 'require_confirmation' || o.type === 'preview_changes' || o.type === 'human_review',
+        );
+      if (preparedNeedsConfirmation) {
+        preparedRequestId = prepared.request.requestId;
+        const approval = await callbacks.onApprovalRequired({
+          requestId: prepared.request.requestId ?? call.id,
+          capability: authorizedCap,
           input,
-          purpose: 'coding',
-          context,
+          inputHash: prepared.inputHash,
+          preview: prepared.preview,
+          obligations: prepared.obligations,
         });
-        preparedRequestId = rePrepared.request.requestId;
-        confirmation = {
-          ...approval.confirmation,
-          inputHash: rePrepared.inputHash,
-        };
+        if (!approval.approved) {
+          const observation = `User denied ${call.name}: ${approval.reason ?? 'rejected'}`;
+          messages.push({ role: 'tool', content: observation, toolCallId: call.id });
+          await session.append({ kind: 'denied', at: nowIso(), name: call.name, reason: 'USER_DENIED' });
+          return true;
+        }
+        confirmation = approval.confirmation;
+        // If policyVersion changed during approval (e.g. "Always Allow" added a new allowlist policy),
+        // refresh the AuthorizedView and re-bind preparedRequestId/confirmation to the current policyVersion.
+        if (grantbound.policy.version() !== policyVersionBefore) {
+          const refreshed = await refreshView();
+          authorizedCap = refreshed.byId.get(call.name);
+          const rePrepared = await grantbound.prepare({
+            subject: coder,
+            capability: call.name,
+            input,
+            purpose: 'coding',
+            context,
+          });
+          preparedRequestId = rePrepared.request.requestId;
+          confirmation = {
+            ...approval.confirmation,
+            inputHash: rePrepared.inputHash,
+          };
+        }
       }
     } catch {
       // Fall through to executeWithResult so Grantbound produces the authoritative denied receipt

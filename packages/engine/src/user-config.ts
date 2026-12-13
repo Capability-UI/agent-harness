@@ -1,18 +1,26 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { dirname, join, posix } from 'node:path';
+import { dirname, join, posix, resolve } from 'node:path';
+import { detectLocalCliProviders, type CliProviderKind, type DetectedCliProvider } from './cli-provider.js';
 import type { ApprovalMode } from './grants.js';
 import { detectOsSandbox, type OsSandboxKind } from './sandbox.js';
+import { detectLocalVoiceBinaries, type DetectedVoiceBinary, type VoiceConfig } from './voice.js';
+
+export type ProviderKind = 'openai' | 'anthropic' | CliProviderKind;
 
 export interface UserConfig {
-  provider?: 'openai' | 'anthropic';
+  provider?: ProviderKind;
   apiKey?: string;
   baseUrl?: string;
   model?: string;
+  cliPath?: string;
   approvalMode?: ApprovalMode;
   osSandbox?: 'auto' | 'off';
   defaultPort?: number;
+  recentWorkspaces?: string[];
+  theme?: 'dark' | 'light';
+  voice?: VoiceConfig;
 }
 
 export function userConfigDir(env: NodeJS.ProcessEnv = process.env): string {
@@ -68,6 +76,15 @@ export async function saveUserConfig(patch: Partial<UserConfig>, env: NodeJS.Pro
   return { path, config: next };
 }
 
+export async function addRecentWorkspace(workspaceDir: string, env: NodeJS.ProcessEnv = process.env): Promise<string[]> {
+  const normalized = resolve(workspaceDir);
+  const existing = await loadUserConfig(env);
+  const prev = Array.isArray(existing.recentWorkspaces) ? existing.recentWorkspaces : [];
+  const next = [normalized, ...prev.filter(p => p && resolve(p) !== normalized)].slice(0, 12);
+  await saveUserConfig({ recentWorkspaces: next }, env);
+  return next;
+}
+
 export function redactUserConfig(config: UserConfig): Record<string, unknown> {
   return {
     ...config,
@@ -86,7 +103,9 @@ export interface DoctorReport {
   configPath: string;
   configExists: boolean;
   providerConfigured: boolean;
-  providerSource: 'env' | 'config' | 'vault' | 'none';
+  providerSource: 'env' | 'config' | 'vault' | 'cli' | 'none';
+  detectedClis: DetectedCliProvider[];
+  detectedVoiceBinaries: DetectedVoiceBinary[];
   secretsCount: number;
   varsCount: number;
   guiBundleFound: boolean;
@@ -117,26 +136,36 @@ export async function runDoctor(options: { guiDistDir?: string; env?: NodeJS.Pro
   const configPath = userConfigPath(env);
   const configExists = existsSync(configPath);
   const userCfg = loadUserConfigSync(env);
+  const customBins = (userCfg.provider === 'claude-cli' || userCfg.provider === 'codex-cli') && userCfg.cliPath
+    ? { [userCfg.provider]: userCfg.cliPath }
+    : undefined;
+  const detectedClis = detectLocalCliProviders(customBins);
+  const detectedVoiceBinaries = detectLocalVoiceBinaries();
+
   const { SecretManager } = await import('./secrets.js');
   const sm = new SecretManager(options.workspaceRoot, env);
   const secretsCount = sm.listSecrets().length;
   const varsCount = sm.listVars().length;
+  const isCliProvider = userCfg.provider === 'claude-cli' || userCfg.provider === 'codex-cli';
+  const cliReady = isCliProvider && Boolean(detectedClis.find(c => c.id === userCfg.provider && c.available));
   const hasEnvKey = Boolean(env.OPENAI_API_KEY || env.ANTHROPIC_API_KEY);
   const hasCfgKey = Boolean(userCfg.apiKey);
   const hasVaultKey = Boolean(
     sm.getSecretForTarget('OPENAI_API_KEY', 'internal:provider')
     || sm.getSecretForTarget('ANTHROPIC_API_KEY', 'internal:provider'),
   );
-  const providerConfigured = hasEnvKey || hasCfgKey || hasVaultKey;
-  const providerSource: DoctorReport['providerSource'] = hasEnvKey
-    ? 'env'
-    : hasCfgKey
-      ? 'config'
-      : hasVaultKey
-        ? 'vault'
-        : 'none';
+  const providerConfigured = cliReady || hasEnvKey || hasCfgKey || hasVaultKey;
+  const providerSource: DoctorReport['providerSource'] = cliReady
+    ? 'cli'
+    : hasEnvKey
+      ? 'env'
+      : hasCfgKey
+        ? 'config'
+        : hasVaultKey
+          ? 'vault'
+          : 'none';
   if (!providerConfigured) {
-    warnings.push('No API key configured. Run `grantbound login`, `grantbound secret set OPENAI_API_KEY`, or set OPENAI_API_KEY / ANTHROPIC_API_KEY.');
+    warnings.push('No model provider configured. Select Claude Code CLI / Codex CLI, run `grantbound login`, or add an API key in Settings.');
   }
 
   const guiBundleFound = options.guiDistDir ? existsSync(join(options.guiDistDir, 'index.html')) : false;
@@ -154,6 +183,8 @@ export async function runDoctor(options: { guiDistDir?: string; env?: NodeJS.Pro
     configExists,
     providerConfigured,
     providerSource,
+    detectedClis,
+    detectedVoiceBinaries,
     secretsCount,
     varsCount,
     guiBundleFound,

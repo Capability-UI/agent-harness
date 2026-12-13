@@ -10,13 +10,13 @@ import {
 
 export type ApprovalMode = 'autonomous' | 'ask' | 'allowlist' | 'turbo';
 
-const GUARDED_CAPABILITIES = [
+export const GUARDED_CAPABILITIES = [
   'workspace.write',
   'workspace.edit',
   'workspace.bash',
   'workspace.exec',
   'harness.subagent.run',
-];
+] as const;
 
 /** Grant a subject discover/inspect/execute/delegate allow policies for a set of
  * capability ids. Deny-by-default ensures the subject gets nothing beyond
@@ -70,7 +70,7 @@ export function installDefaultResourcePolicies(grantbound: Grantbound, coderId: 
 
   // Information-flow taint guardrail: if session context is tainted by untrusted external data,
   // require explicit human_review before running shell, exec, or spawning subagents for ANY agent
-  // (priority 50 > normal 10 and > turbo 30).
+  // (priority 50 > normal 10 and > turbo 30 / session modes 22-35).
   for (const capId of ['workspace.bash', 'workspace.exec', 'harness.subagent.run']) {
     grantbound.policy.replace({
       id: `taint-guard-${capId}`,
@@ -105,7 +105,7 @@ export function installSubagentResourcePolicies(grantbound: Grantbound, subagent
   });
 }
 
-/** Express approval mode purely as Grantbound policies + obligations (no ad-hoc bypasses). */
+/** Express workspace-default approval mode purely as Grantbound policies + obligations (no ad-hoc bypasses). */
 export function applyApprovalMode(grantbound: Grantbound, mode: ApprovalMode, subjectId = 'agent:coder'): void {
   // Clear prior mode policies
   for (const capId of GUARDED_CAPABILITIES) {
@@ -146,6 +146,98 @@ export function applyApprovalMode(grantbound: Grantbound, mode: ApprovalMode, su
   // 'autonomous' relies on the base priority-10 allow policies with no confirmation obligations
 }
 
+/** Remove all per-session approval mode policies for a given chat sessionId. */
+export function clearSessionApprovalMode(
+  grantbound: Grantbound,
+  sessionId: string,
+  subjectId = 'agent:coder',
+): void {
+  const prefix = `session-mode-${subjectId}-${sessionId}-`;
+  for (const pol of grantbound.policy.list()) {
+    if (pol.id.startsWith(prefix)) {
+      grantbound.policy.remove(pol.id);
+    }
+  }
+}
+
+/**
+ * Express a per-chat approval mode purely as declarative Grantbound policies conditioned on
+ * `context.sessionId === sessionId`, strictly below the priority-50 taint guardrail.
+ *
+ * Priority hierarchy (all < 50 taint guard):
+ * - 10: base capability allow
+ * - 20: workspace default mode (ask/allowlist)
+ * - 22: per-chat `allowlist` mode (asks unless matched by workspace allowlist [25] or chat allowlist [26])
+ * - 25: persisted workspace allowlist rules
+ * - 26: per-chat allowlist rules
+ * - 28: per-chat `ask` mode (asks on every guarded capability, even if on allowlist)
+ * - 30: workspace default `turbo` mode
+ * - 32: per-chat `turbo` mode (auto-allows GUARDED_CAPABILITIES only)
+ * - 35: per-chat `autonomous` mode (auto-allows all already-granted capabilities for subjectId)
+ * - 50: external-input taint guard (always escalates shell/exec/subagent to human_review)
+ */
+export function applySessionApprovalMode(
+  grantbound: Grantbound,
+  sessionId: string,
+  mode: ApprovalMode,
+  subjectId = 'agent:coder',
+): void {
+  clearSessionApprovalMode(grantbound, sessionId, subjectId);
+  const sessionCond: DeclarativeCondition = { field: 'context.sessionId', op: 'eq', value: sessionId };
+
+  if (mode === 'ask' || mode === 'allowlist') {
+    const priority = mode === 'ask' ? 28 : 22;
+    for (const capId of GUARDED_CAPABILITIES) {
+      grantbound.policy.replace({
+        id: `session-mode-${subjectId}-${sessionId}-${capId}`,
+        effect: 'allow',
+        principal: { id: subjectId },
+        operation: 'execute',
+        resource: { id: capId },
+        conditions: [sessionCond],
+        obligations: capId === 'workspace.write' || capId === 'workspace.edit'
+          ? [previewChanges(), requireConfirmation('preview')]
+          : [requireConfirmation('explicit')],
+        priority,
+      });
+    }
+  } else if (mode === 'turbo') {
+    for (const capId of GUARDED_CAPABILITIES) {
+      grantbound.policy.replace({
+        id: `session-mode-${subjectId}-${sessionId}-${capId}`,
+        effect: 'allow',
+        principal: { id: subjectId },
+        operation: 'execute',
+        resource: { id: capId },
+        conditions: [sessionCond],
+        obligations: [],
+        priority: 32,
+      });
+    }
+  } else if (mode === 'autonomous') {
+    // Scope strictly to capabilities already granted to subjectId (never '**')
+    const basePrefix = `${subjectId}-cap-`;
+    const grantedCaps = new Set<string>(GUARDED_CAPABILITIES);
+    for (const pol of grantbound.policy.list()) {
+      if (pol.id.startsWith(basePrefix) && pol.effect === 'allow') {
+        grantedCaps.add(pol.resource.id);
+      }
+    }
+    for (const capId of grantedCaps) {
+      grantbound.policy.replace({
+        id: `session-mode-${subjectId}-${sessionId}-${capId}`,
+        effect: 'allow',
+        principal: { id: subjectId },
+        operation: 'execute',
+        resource: { id: capId },
+        conditions: [sessionCond],
+        obligations: [],
+        priority: 35,
+      });
+    }
+  }
+}
+
 /** Add a declarative Grantbound allowlist rule (e.g. always allow `workspace.write` or `workspace.bash` with prefix `npm test`). */
 export function addAllowlistRule(
   grantbound: Grantbound,
@@ -154,17 +246,25 @@ export function addAllowlistRule(
     subjectId?: string;
     capabilityId: string;
     condition?: DeclarativeCondition;
+    conditions?: DeclarativeCondition[];
+    sessionId?: string;
     priority?: number;
   },
 ): void {
+  const ruleConditions: DeclarativeCondition[] = [];
+  if (options.condition) ruleConditions.push(options.condition);
+  if (options.conditions) ruleConditions.push(...options.conditions);
+  if (options.sessionId) {
+    ruleConditions.push({ field: 'context.sessionId', op: 'eq', value: options.sessionId });
+  }
   grantbound.policy.replace({
     id: options.id,
     effect: 'allow',
     principal: { id: options.subjectId ?? 'agent:coder' },
     operation: 'execute',
     resource: { id: options.capabilityId },
-    conditions: options.condition ? [options.condition] : [],
+    conditions: ruleConditions,
     obligations: [],
-    priority: options.priority ?? 25,
+    priority: options.priority ?? (options.sessionId ? 26 : 25),
   });
 }

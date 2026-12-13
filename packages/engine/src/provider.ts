@@ -1,8 +1,9 @@
 import { AnthropicModel } from './anthropic-provider.js';
+import { CliModel } from './cli-provider.js';
 import { DEFAULT_MODEL } from './constants.js';
 import type { ChatMessage, ToolCall } from './context.js';
 import { SecretManager } from './secrets.js';
-import { loadUserConfigSync } from './user-config.js';
+import { loadUserConfigSync, type ProviderKind } from './user-config.js';
 
 export interface ToolSpec {
   name: string;
@@ -360,10 +361,11 @@ export class OpenAiCompatibleModel implements LanguageModel {
 }
 
 export interface ModelConfig {
-  provider?: 'openai' | 'anthropic';
+  provider?: ProviderKind;
   apiKey: string;
   baseUrl: string;
   model: string;
+  cliPath?: string;
 }
 
 export function resolveModelConfig(overrides?: Partial<ModelConfig>, workspaceRoot?: string): ModelConfig | undefined {
@@ -372,8 +374,15 @@ export function resolveModelConfig(overrides?: Partial<ModelConfig>, workspaceRo
   const vaultAnthropicKey = vault.getSecretForTarget('ANTHROPIC_API_KEY', 'internal:provider');
   const vaultOpenAiKey = vault.getSecretForTarget('OPENAI_API_KEY', 'internal:provider');
 
-  const provider =
+  // Respect explicit saved CLI provider even if ambient env vars exist (unless caller explicitly passed overrides.provider or overrides.apiKey)
+  const savedCliProvider =
+    !overrides?.provider && !overrides?.apiKey && (saved.provider === 'claude-cli' || saved.provider === 'codex-cli')
+      ? saved.provider
+      : undefined;
+
+  const provider: ProviderKind =
     overrides?.provider
+    ?? savedCliProvider
     ?? (process.env.ANTHROPIC_API_KEY && !overrides?.apiKey && !process.env.OPENAI_API_KEY
       ? 'anthropic'
       : !process.env.OPENAI_API_KEY && !overrides?.apiKey && saved.provider
@@ -381,6 +390,17 @@ export function resolveModelConfig(overrides?: Partial<ModelConfig>, workspaceRo
         : !process.env.OPENAI_API_KEY && !overrides?.apiKey && !saved.apiKey && vaultAnthropicKey && !vaultOpenAiKey
           ? 'anthropic'
           : 'openai');
+
+  if (provider === 'claude-cli' || provider === 'codex-cli') {
+    return {
+      provider,
+      apiKey: '',
+      baseUrl: '',
+      model: overrides?.model ?? (saved.provider === provider ? saved.model : undefined) ?? '',
+      cliPath: overrides?.cliPath ?? (saved.provider === provider ? saved.cliPath : undefined),
+    };
+  }
+
   if (provider === 'anthropic') {
     const apiKey =
       overrides?.apiKey
@@ -411,6 +431,14 @@ export function resolveModelConfig(overrides?: Partial<ModelConfig>, workspaceRo
 export function createModel(overrides?: Partial<ModelConfig>, workspaceRoot?: string): LanguageModel | undefined {
   const config = resolveModelConfig(overrides, workspaceRoot);
   if (!config) return undefined;
+  if (config.provider === 'claude-cli' || config.provider === 'codex-cli') {
+    return new CliModel({
+      provider: config.provider,
+      model: config.model || undefined,
+      binaryPath: config.cliPath,
+      cwd: workspaceRoot,
+    });
+  }
   if (config.provider === 'anthropic') {
     return new AnthropicModel(config);
   }
