@@ -1,7 +1,8 @@
 import { execFile, spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { homedir, tmpdir } from 'node:os';
+import { isAbsolute, join } from 'node:path';
 import type { SecretManager } from './secrets.js';
 
 export type VoiceEngineKind = 'local-http' | 'local-cli' | 'custom-cmd' | 'browser';
@@ -23,6 +24,7 @@ export interface DetectedVoiceBinary {
   binary: string;
   label: string;
   available: boolean;
+  path?: string;
   version?: string;
 }
 
@@ -41,6 +43,64 @@ export interface TranscribeOptions {
   execFileFn?: (binary: string, args: string[], timeoutMs: number) => Promise<{ stdout: string; stderr: string }>;
 }
 
+export function voiceDataDir(env: NodeJS.ProcessEnv = process.env): string {
+  const base = env.GRANTBOUND_CONFIG_DIR
+    || (env.XDG_CONFIG_HOME ? join(env.XDG_CONFIG_HOME, 'grantbound') : join(homedir(), '.config', 'grantbound'));
+  return join(base, 'voice');
+}
+
+export function voiceModelsDir(env: NodeJS.ProcessEnv = process.env): string {
+  return join(voiceDataDir(env), 'models');
+}
+
+export function voiceVenvDir(env: NodeJS.ProcessEnv = process.env): string {
+  return join(voiceDataDir(env), 'venv');
+}
+
+export function voiceVenvBinDir(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string {
+  return join(voiceVenvDir(env), platform === 'win32' ? 'Scripts' : 'bin');
+}
+
+/**
+ * Resolve a CLI binary across Grantbound's managed voice venv, standard macOS/Linux
+ * Homebrew/local bin directories (which Electron apps launched from Finder miss in PATH),
+ * and the current process PATH.
+ */
+export function resolveVoiceBinary(
+  binary: string,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string | null {
+  const trimmed = binary.trim();
+  if (!trimmed) return null;
+  if (isAbsolute(trimmed) || trimmed.includes('/') || trimmed.includes('\\')) {
+    return existsSync(trimmed) ? trimmed : null;
+  }
+
+  const exts = platform === 'win32' ? ['', '.exe', '.cmd', '.bat'] : [''];
+  const searchDirs: string[] = [
+    voiceVenvBinDir(env, platform),
+    join(homedir(), '.local', 'bin'),
+  ];
+  if (platform === 'darwin') {
+    searchDirs.push('/opt/homebrew/bin', '/usr/local/bin');
+  } else if (platform !== 'win32') {
+    searchDirs.push('/usr/local/bin', '/usr/bin');
+  }
+  const pathSep = platform === 'win32' ? ';' : ':';
+  for (const dir of (env.PATH ?? '').split(pathSep)) {
+    if (dir && !searchDirs.includes(dir)) searchDirs.push(dir);
+  }
+
+  for (const dir of searchDirs) {
+    for (const ext of exts) {
+      const candidate = join(dir, `${trimmed}${ext}`);
+      if (existsSync(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
 const KNOWN_VOICE_BINARIES: Array<{ binary: string; label: string }> = [
   { binary: 'parakeet-mlx', label: 'Parakeet MLX (Apple Silicon)' },
   { binary: 'whisper-cli', label: 'whisper.cpp CLI' },
@@ -48,9 +108,13 @@ const KNOWN_VOICE_BINARIES: Array<{ binary: string; label: string }> = [
   { binary: 'whisper', label: 'OpenAI Whisper CLI' },
 ];
 
-/** Probe PATH for locally installed speech-to-text CLIs (Parakeet MLX, whisper.cpp, mlx_whisper, whisper). */
-export function detectLocalVoiceBinaries(): DetectedVoiceBinary[] {
+/** Probe managed venv, Homebrew/local paths, and PATH for locally installed speech-to-text CLIs. */
+export function detectLocalVoiceBinaries(env: NodeJS.ProcessEnv = process.env): DetectedVoiceBinary[] {
   return KNOWN_VOICE_BINARIES.map(item => {
+    const resolved = resolveVoiceBinary(item.binary, env);
+    if (resolved) {
+      return { binary: item.binary, label: item.label, available: true, path: resolved };
+    }
     try {
       const res = spawnSync(item.binary, ['--help'], {
         encoding: 'utf8',
@@ -253,7 +317,8 @@ export async function transcribeAudio(
       }
     }
 
-    const { stdout } = await execImpl(binary, args, timeoutMs);
+    const execBinary = options.execFileFn ? binary : (resolveVoiceBinary(binary) ?? binary);
+    const { stdout } = await execImpl(execBinary, args, timeoutMs);
     let transcript = cleanTranscriptText(stdout);
 
     // Many CLIs (parakeet-mlx, mlx_whisper, whisper) write a `.txt` sidecar in tmpDir

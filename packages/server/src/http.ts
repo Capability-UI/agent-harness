@@ -664,6 +664,54 @@ export async function startHarnessServer(
         return;
       }
 
+      // 1-Click Local Voice / Speech Model Catalog, Download & Auto-Configure
+      if (method === 'GET' && path === '/api/voice/models') {
+        sendJson(req, res, 200, await controller.getVoiceModels(), allowedOrigins);
+        return;
+      }
+      if (method === 'POST' && path === '/api/voice/models/install') {
+        const body = await readJsonBody(req);
+        const modelId = typeof body.modelId === 'string' ? body.modelId.trim() : '';
+        if (!modelId) {
+          sendJson(req, res, 400, { error: 'modelId is required' }, allowedOrigins);
+          return;
+        }
+        try {
+          const job = controller.startVoiceModelInstall(modelId, {
+            autoConfigure: body.autoConfigure !== false,
+          });
+          sendJson(req, res, 202, { job }, allowedOrigins);
+        } catch (err) {
+          sendJson(req, res, 400, { error: err instanceof Error ? err.message : 'Failed to start download' }, allowedOrigins);
+        }
+        return;
+      }
+      if (method === 'POST' && path === '/api/voice/models/cancel') {
+        sendJson(req, res, 200, { cancelled: controller.cancelVoiceModelInstall() }, allowedOrigins);
+        return;
+      }
+      if (method === 'POST' && path === '/api/voice/models/use') {
+        const body = await readJsonBody(req);
+        const modelId = typeof body.modelId === 'string' ? body.modelId.trim() : '';
+        if (!modelId) {
+          sendJson(req, res, 400, { error: 'modelId is required' }, allowedOrigins);
+          return;
+        }
+        try {
+          const settings = await controller.useVoiceModel(modelId);
+          sendJson(req, res, 200, { settings, ...(await controller.getVoiceModels()) }, allowedOrigins);
+        } catch (err) {
+          sendJson(req, res, 400, { error: err instanceof Error ? err.message : 'Failed to activate voice model' }, allowedOrigins);
+        }
+        return;
+      }
+      const voiceModelDelMatch = path.match(/^\/api\/voice\/models\/([^/]+)$/);
+      if (method === 'DELETE' && voiceModelDelMatch) {
+        const removed = await controller.removeVoiceModel(decodeURIComponent(voiceModelDelMatch[1]!));
+        sendJson(req, res, removed ? 200 : 404, { removed, ...(await controller.getVoiceModels()) }, allowedOrigins);
+        return;
+      }
+
       // Receipts & Reversal (Undo)
       if (method === 'GET' && path === '/api/receipts') {
         sendJson(req, res, 200, { receipts: controller.listReceipts() }, allowedOrigins);

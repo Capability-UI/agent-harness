@@ -22,8 +22,13 @@ import {
   createDefaultHooks,
   createHarnessCup,
   createModel,
+  deleteVoiceModel,
+  detectVoicePrerequisites,
   ensureHarnessLayout,
+  getVoiceConfigForModel,
+  installVoiceModel,
   listSubagents,
+  listVoiceModels,
   loadHarnessState,
   loadUserConfig,
   mountSingleMcpServer,
@@ -37,6 +42,7 @@ import {
   SecretManager,
   SessionLog,
   transcribeAudio,
+  VOICE_MODEL_CATALOG,
   Workspace,
   writeMcpConfigFile,
   type AgentGeneratedView,
@@ -59,6 +65,10 @@ import {
   type TranscribeResult,
   type UserConfig,
   type VoiceConfig,
+  type VoiceInstallerOptions,
+  type VoiceInstallProgress,
+  type VoiceModelStatus,
+  type VoicePrerequisites,
 } from '@grantbound/harness-engine';
 
 export type HarnessStreamEvent =
@@ -143,6 +153,12 @@ export interface StudioSettingsDto {
   workspace: string;
   workspaceName: string;
   defaultMode: ApprovalMode;
+}
+
+export interface VoiceModelsSnapshotDto {
+  models: VoiceModelStatus[];
+  activeJob: VoiceInstallProgress | null;
+  prerequisites: VoicePrerequisites;
 }
 
 interface ConnectorRuntimeStatus {
@@ -313,6 +329,8 @@ export class HarnessSessionController {
   private readonly connectorStatuses = new Map<string, ConnectorRuntimeStatus>();
   private readonly builtInPolicies = new Map<string, Policy>();
   private readonly removedPolicies = new Map<string, Policy>();
+  private voiceInstallJob: VoiceInstallProgress | null = null;
+  private voiceInstallAbort: AbortController | null = null;
   private readonly listeners = new Set<(event: HarnessStreamEvent) => void>();
   private readonly views: AgentGeneratedView[] = [];
   private readonly unsubView: () => void;
@@ -995,6 +1013,119 @@ export class HarnessSessionController {
       mimeType: options?.mimeType,
       secrets: this.getSecrets(),
     });
+  }
+
+  async getVoiceModels(): Promise<VoiceModelsSnapshotDto> {
+    const cfg = await loadUserConfig();
+    return {
+      models: listVoiceModels(cfg.voice),
+      activeJob: this.voiceInstallJob,
+      prerequisites: detectVoicePrerequisites(),
+    };
+  }
+
+  startVoiceModelInstall(
+    modelId: string,
+    options: { autoConfigure?: boolean; installerOptions?: VoiceInstallerOptions } = {},
+  ): VoiceInstallProgress {
+    const def = VOICE_MODEL_CATALOG.find(m => m.id === modelId);
+    if (!def) {
+      throw new Error(`Unknown voice model "${modelId}"`);
+    }
+    if (this.voiceInstallAbort && this.voiceInstallJob && !['done', 'error', 'idle'].includes(this.voiceInstallJob.phase)) {
+      if (this.voiceInstallJob.modelId === modelId) {
+        return this.voiceInstallJob;
+      }
+      throw new Error(`Another speech model install (${this.voiceInstallJob.modelId}) is already in progress.`);
+    }
+
+    const abort = new AbortController();
+    this.voiceInstallAbort = abort;
+    const now = new Date().toISOString();
+    this.voiceInstallJob = {
+      modelId,
+      phase: 'preparing',
+      percent: 1,
+      message: `Starting setup for ${def.name}…`,
+      startedAt: now,
+      updatedAt: now,
+    };
+
+    const autoConfigure = options.autoConfigure !== false;
+    void (async () => {
+      try {
+        const installedCfg = await installVoiceModel(modelId, {
+          ...(options.installerOptions ?? {}),
+          signal: abort.signal,
+          onProgress: progress => {
+            this.voiceInstallJob = progress;
+          },
+        });
+        if (autoConfigure) {
+          const existing = await loadUserConfig();
+          const mergedVoice: VoiceConfig = {
+            ...installedCfg,
+            ...(existing.voice?.autoSend !== undefined ? { autoSend: existing.voice.autoSend } : {}),
+          };
+          await saveUserConfig({ voice: mergedVoice });
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.voiceInstallJob = {
+          modelId,
+          phase: 'error',
+          percent: 0,
+          message: msg,
+          error: msg,
+          startedAt: this.voiceInstallJob?.startedAt ?? now,
+          updatedAt: new Date().toISOString(),
+        };
+      } finally {
+        if (this.voiceInstallAbort === abort) {
+          this.voiceInstallAbort = null;
+        }
+      }
+    })();
+
+    return this.voiceInstallJob;
+  }
+
+  cancelVoiceModelInstall(): boolean {
+    if (!this.voiceInstallAbort) return false;
+    this.voiceInstallAbort.abort();
+    this.voiceInstallAbort = null;
+    if (this.voiceInstallJob) {
+      this.voiceInstallJob = {
+        ...this.voiceInstallJob,
+        phase: 'error',
+        message: 'Download cancelled.',
+        error: 'Download cancelled.',
+        updatedAt: new Date().toISOString(),
+      };
+    }
+    return true;
+  }
+
+  async useVoiceModel(modelId: string): Promise<StudioSettingsDto> {
+    const existing = await loadUserConfig();
+    const models = listVoiceModels(existing.voice);
+    const target = models.find(m => m.id === modelId);
+    if (!target) {
+      throw new Error(`Unknown voice model "${modelId}"`);
+    }
+    if (!target.installed) {
+      throw new Error(`Voice model "${target.name}" is not downloaded yet. Click Download & Configure first.`);
+    }
+    const nextVoice: VoiceConfig = {
+      ...getVoiceConfigForModel(modelId),
+      ...(existing.voice?.autoSend !== undefined ? { autoSend: existing.voice.autoSend } : {}),
+    };
+    await saveUserConfig({ voice: nextVoice });
+    return this.getSettings();
+  }
+
+  async removeVoiceModel(modelId: string): Promise<boolean> {
+    return deleteVoiceModel(modelId);
   }
 
   // ---- Encrypted Secrets & Plain Vars ----

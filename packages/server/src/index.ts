@@ -10,5 +10,6 @@ export {
   type PolicyCategory,
   type SessionDetailDto,
   type StudioSettingsDto,
+  type VoiceModelsSnapshotDto,
 } from './controller.js';
 export { startHarnessServer, type HarnessHttpServer } from './http.js';

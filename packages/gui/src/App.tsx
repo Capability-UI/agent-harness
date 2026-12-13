@@ -727,6 +727,7 @@ export function App() {
             secrets={secrets}
             vars={vars}
             onUpdateSettings={handleUpdateSettings}
+            onRefreshSettings={() => refreshAll()}
             onCreateAllowlistRule={handleCreateAllowlistRule}
             onUpdateAllowlistRule={handleUpdateAllowlistRule}
             onDeleteAllowlistRule={handleDeleteAllowlistRule}
