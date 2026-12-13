@@ -6,6 +6,8 @@ export {
   type HarnessStreamEvent,
   type InstructionsSnapshotDto,
   type MemorySnapshotDto,
+  type PolicyCatalogEntry,
+  type PolicyCategory,
   type SessionDetailDto,
   type StudioSettingsDto,
 } from './controller.js';

@@ -75,6 +75,18 @@ export type HarnessStreamEvent =
   | { type: 'run_finished'; sessionId: string; result: LoopResult }
   | { type: 'error'; sessionId?: string; message: string };
 
+export type PolicyCategory = 'capability' | 'guardrail' | 'resource' | 'mode' | 'allowlist' | 'custom';
+
+export interface PolicyCatalogEntry {
+  id: string;
+  policy: Policy;
+  active: boolean;
+  builtIn: boolean;
+  category: PolicyCategory;
+  label: string;
+  description: string;
+}
+
 export interface AllowlistRuleDto {
   id: string;
   capabilityId: string;
@@ -158,6 +170,102 @@ export interface ControllerOptions {
 const VALID_MODES: ApprovalMode[] = ['autonomous', 'ask', 'allowlist', 'turbo'];
 const CONNECTOR_NAME_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 
+const POLICY_CATEGORY_ORDER: Record<PolicyCategory, number> = {
+  capability: 0,
+  guardrail: 1,
+  resource: 2,
+  mode: 3,
+  allowlist: 4,
+  custom: 5,
+};
+
+const CAPABILITY_FRIENDLY_NAMES: Record<string, string> = {
+  'workspace.read': 'Read File',
+  'workspace.write': 'Write File',
+  'workspace.edit': 'Edit File',
+  'workspace.list': 'List Directory',
+  'workspace.grep': 'Search Files',
+  'workspace.glob': 'Find Files',
+  'workspace.bash': 'Run Shell Command',
+  'workspace.exec': 'Execute Script',
+  'workspace.git_status': 'Git Status',
+  'workspace.git_diff': 'Git Diff',
+  'harness.subagent.run': 'Delegate Subagent',
+};
+
+function friendlyTarget(id: string): string {
+  return CAPABILITY_FRIENDLY_NAMES[id] ?? id;
+}
+
+function describePolicy(policy: Policy): { category: PolicyCategory; label: string; description: string } {
+  const ops = Array.isArray(policy.operation) ? policy.operation.join(', ') : policy.operation;
+  const principal = policy.principal;
+  const principalLabel =
+    principal && 'id' in principal && typeof principal.id === 'string'
+      ? principal.id
+      : principal && 'type' in principal && typeof principal.type === 'string'
+        ? `any ${principal.type}`
+        : principal && 'role' in principal && typeof principal.role === 'string'
+          ? `role:${principal.role}`
+          : 'subject';
+
+  if (policy.id.startsWith('taint-guard-')) {
+    const capId = policy.resource.id;
+    return {
+      category: 'guardrail',
+      label: `Taint Guardrail: ${friendlyTarget(capId)}`,
+      description: `Escalates ${capId} to explicit human review whenever untrusted external data taints the chat.`,
+    };
+  }
+  if (policy.id.includes('-cap-')) {
+    const capId = policy.resource.id;
+    return {
+      category: 'capability',
+      label: `Tool Access: ${friendlyTarget(capId)}`,
+      description: `Allows ${principalLabel} to ${ops} ${capId}.`,
+    };
+  }
+  if (policy.id.endsWith('-owner-all')) {
+    return {
+      category: 'resource',
+      label: `Owner Full Access (${principalLabel})`,
+      description: `Grants local owner ${principalLabel} full control across all workspace capabilities and resources.`,
+    };
+  }
+  if (policy.id.includes('-res-')) {
+    return {
+      category: 'resource',
+      label: `Resource Access: ${policy.resource.id}`,
+      description: `Allows ${principalLabel} to ${ops} matching ${policy.resource.id}.`,
+    };
+  }
+  if (policy.id.startsWith('session-mode-') || policy.id.startsWith('mode-')) {
+    const capId = policy.resource.id;
+    const isSession = policy.id.startsWith('session-mode-');
+    const requiresConfirm = (policy.obligations ?? []).length > 0;
+    return {
+      category: 'mode',
+      label: `${isSession ? 'Chat' : 'Workspace'} Mode: ${friendlyTarget(capId)}`,
+      description: requiresConfirm
+        ? `Requires confirmation before ${principalLabel} executes ${capId}.`
+        : `Auto-approves ${capId} without per-call confirmation (still subject to priority-50 guardrails).`,
+    };
+  }
+  if (policy.id.startsWith('allowlist-')) {
+    const capId = policy.resource.id;
+    return {
+      category: 'allowlist',
+      label: `Allowlist: ${friendlyTarget(capId)}`,
+      description: `Auto-allows ${capId} when matching its allowlist conditions.`,
+    };
+  }
+  return {
+    category: 'custom',
+    label: policy.id,
+    description: `${policy.effect === 'deny' ? 'Denies' : 'Allows'} ${principalLabel} to ${ops} on ${policy.resource.id}.`,
+  };
+}
+
 function isValidMode(value: unknown): value is ApprovalMode {
   return typeof value === 'string' && VALID_MODES.includes(value as ApprovalMode);
 }
@@ -203,6 +311,8 @@ export class HarnessSessionController {
   private readonly activeControllers = new Map<string, AbortController>();
   private readonly sessionModes = new Map<string, ApprovalMode>();
   private readonly connectorStatuses = new Map<string, ConnectorRuntimeStatus>();
+  private readonly builtInPolicies = new Map<string, Policy>();
+  private readonly removedPolicies = new Map<string, Policy>();
   private readonly listeners = new Set<(event: HarnessStreamEvent) => void>();
   private readonly views: AgentGeneratedView[] = [];
   private readonly unsubView: () => void;
@@ -251,6 +361,9 @@ export class HarnessSessionController {
       approvalMode: mode,
       osSandbox: options.osSandbox ?? 'off',
     });
+    // Snapshot all default built-in policies before hydrating user/persisted policies
+    const initialBuiltIns = grantbound.policy.list();
+
     await grantbound.hydrate();
     await registerWorkspaceResources(grantbound, workspace, store);
 
@@ -269,12 +382,17 @@ export class HarnessSessionController {
       options.verifyOnStopCommand,
     );
 
+    for (const pol of initialBuiltIns) {
+      controller.builtInPolicies.set(pol.id, pol);
+    }
+
     // Hydrate per-chat approval modes from SQLite so chat policies survive restarts
     const savedSessions = await store.listSessions(coder.id).catch(() => []);
     for (const sess of savedSessions) {
       if (sess.approvalMode && isValidMode(sess.approvalMode)) {
         controller.sessionModes.set(sess.runId, sess.approvalMode);
         applySessionApprovalMode(grantbound, sess.runId, sess.approvalMode, coder.id);
+        controller.syncBuiltInPoliciesByPrefix(`session-mode-${coder.id}-${sess.runId}-`);
       }
     }
 
@@ -285,6 +403,20 @@ export class HarnessSessionController {
     await addRecentWorkspace(workspace.root).catch(() => {});
 
     return controller;
+  }
+
+  private syncBuiltInPoliciesByPrefix(prefix: string): void {
+    for (const id of [...this.builtInPolicies.keys()]) {
+      if (id.startsWith(prefix)) this.builtInPolicies.delete(id);
+    }
+    for (const id of [...this.removedPolicies.keys()]) {
+      if (id.startsWith(prefix)) this.removedPolicies.delete(id);
+    }
+    for (const pol of this.grantbound.policy.list()) {
+      if (pol.id.startsWith(prefix)) {
+        this.builtInPolicies.set(pol.id, pol);
+      }
+    }
   }
 
   private emit(event: HarnessStreamEvent): void {
@@ -310,12 +442,15 @@ export class HarnessSessionController {
     if (sessionId) {
       this.sessionModes.set(sessionId, mode);
       applySessionApprovalMode(this.grantbound, sessionId, mode, this.coder.id);
+      this.syncBuiltInPoliciesByPrefix(`session-mode-${this.coder.id}-${sessionId}-`);
       void this.store.upsertSessionMeta(this.coder.id, sessionId, { approvalMode: mode }).catch(() => {});
       return;
     }
     this.approvalMode = mode;
     this.runtime.approvalMode = mode;
     applyApprovalMode(this.grantbound, mode, this.coder.id);
+    this.syncBuiltInPoliciesByPrefix(`mode-${this.coder.id}-`);
+    this.syncBuiltInPoliciesByPrefix(`mode-turbo-${this.coder.id}`);
   }
 
   async getAuthorizedView(
@@ -340,6 +475,40 @@ export class HarnessSessionController {
     return this.grantbound.policy.list();
   }
 
+  listPolicyCatalog(): PolicyCatalogEntry[] {
+    const activePolicies = this.grantbound.policy.list();
+    const activeById = new Map<string, Policy>(activePolicies.map(p => [p.id, p]));
+    const allIds = new Set<string>([
+      ...activeById.keys(),
+      ...this.builtInPolicies.keys(),
+      ...this.removedPolicies.keys(),
+    ]);
+
+    const entries: PolicyCatalogEntry[] = [];
+    for (const id of allIds) {
+      const activePol = activeById.get(id);
+      const pol = activePol ?? this.removedPolicies.get(id) ?? this.builtInPolicies.get(id);
+      if (!pol) continue;
+      const meta = describePolicy(pol);
+      entries.push({
+        id: pol.id,
+        policy: pol,
+        active: Boolean(activePol),
+        builtIn: this.builtInPolicies.has(id),
+        category: meta.category,
+        label: meta.label,
+        description: meta.description,
+      });
+    }
+
+    entries.sort((a, b) => {
+      const catDiff = POLICY_CATEGORY_ORDER[a.category] - POLICY_CATEGORY_ORDER[b.category];
+      if (catDiff !== 0) return catDiff;
+      return a.id.localeCompare(b.id);
+    });
+    return entries;
+  }
+
   async addPolicy(policy: Policy, persist = false): Promise<void> {
     if (
       !policy
@@ -359,17 +528,49 @@ export class HarnessSessionController {
       throw new Error('INVALID_POLICY: id, effect, principal, operation, resource.id, and finite priority are required');
     }
     this.grantbound.policy.replace(policy);
+    this.removedPolicies.delete(policy.id);
     if (persist && this.store.persistence.savePolicy) {
       await this.store.persistence.savePolicy(policy);
     }
   }
 
   async removePolicy(policyId: string): Promise<boolean> {
+    const existing = this.grantbound.policy.list().find(p => p.id === policyId);
     const removed = this.grantbound.policy.remove(policyId);
+    if (removed && existing) {
+      this.removedPolicies.set(policyId, existing);
+    }
     if (this.store.persistence.deletePolicy) {
       await this.store.persistence.deletePolicy(policyId);
     }
     return removed;
+  }
+
+  async restorePolicy(policyId: string): Promise<Policy | null> {
+    const existing = this.grantbound.policy.list().find(p => p.id === policyId);
+    if (existing) {
+      this.removedPolicies.delete(policyId);
+      return existing;
+    }
+    const candidate = this.removedPolicies.get(policyId) ?? this.builtInPolicies.get(policyId);
+    if (!candidate) return null;
+    const shouldPersist =
+      candidate.id.startsWith('allowlist-') && !candidate.id.startsWith('allowlist-session-');
+    await this.addPolicy(candidate, shouldPersist);
+    return candidate;
+  }
+
+  async restoreDefaultPolicies(): Promise<number> {
+    const activeIds = new Set(this.grantbound.policy.list().map(p => p.id));
+    let restored = 0;
+    for (const [id, pol] of this.builtInPolicies) {
+      if (!activeIds.has(id)) {
+        this.grantbound.policy.replace(pol);
+        this.removedPolicies.delete(id);
+        restored += 1;
+      }
+    }
+    return restored;
   }
 
   // ---- First-class Allowlist Rules CRUD (compiled 100% into Grantbound policies) ----
@@ -530,6 +731,7 @@ export class HarnessSessionController {
         };
       }
       const mounted = await mountSingleMcpServer(name, cfg, this.grantbound, this.coder.id, secrets);
+      this.syncBuiltInPoliciesByPrefix(`${this.coder.id}-cap-${name}.`);
       const tools = mounted.capabilities.map(c => c.id);
       return {
         status: 'connected',
@@ -635,6 +837,7 @@ export class HarnessSessionController {
         this.grantbound.policy.remove(pol.id);
       }
     }
+    this.syncBuiltInPoliciesByPrefix(capPrefix);
     return true;
   }
 
@@ -895,6 +1098,7 @@ export class HarnessSessionController {
       }
       this.sessionModes.set(sessionId, patch.approvalMode);
       applySessionApprovalMode(this.grantbound, sessionId, patch.approvalMode, this.coder.id);
+      this.syncBuiltInPoliciesByPrefix(`session-mode-${this.coder.id}-${sessionId}-`);
     }
     return this.store.upsertSessionMeta(this.coder.id, sessionId, {
       ...(patch.title !== undefined ? { title: patch.title.trim() } : {}),
@@ -906,10 +1110,12 @@ export class HarnessSessionController {
     this.cancelSession(sessionId);
     this.sessionModes.delete(sessionId);
     clearSessionApprovalMode(this.grantbound, sessionId, this.coder.id);
+    this.syncBuiltInPoliciesByPrefix(`session-mode-${this.coder.id}-${sessionId}-`);
     // Remove session-scoped allowlist rules belonging to this chat
     for (const rule of this.listAllowlistRules()) {
       if (rule.sessionId === sessionId) {
         this.grantbound.policy.remove(rule.id);
+        this.removedPolicies.delete(rule.id);
       }
     }
     return this.store.deleteSession(this.coder.id, sessionId);
@@ -922,6 +1128,7 @@ export class HarnessSessionController {
     if (sourceMode) {
       this.sessionModes.set(newId, sourceMode);
       applySessionApprovalMode(this.grantbound, newId, sourceMode, this.coder.id);
+      this.syncBuiltInPoliciesByPrefix(`session-mode-${this.coder.id}-${newId}-`);
     }
     return { sessionId: newId, copiedEvents };
   }

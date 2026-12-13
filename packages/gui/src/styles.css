@@ -1728,6 +1728,38 @@ code,
   border-color: var(--accent);
 }
 
+.rule-card.inactive {
+  border-style: dashed;
+  background: var(--surface-alt);
+  opacity: 0.82;
+}
+
+.rule-card.inactive:hover {
+  opacity: 1;
+}
+
+.policy-filter-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.policy-create-form {
+  padding: 12px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+}
+
+.policy-id-chip {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border-soft);
+  color: var(--text-2);
+}
+
 .rule-card-body {
   flex: 1;
   min-width: 0;

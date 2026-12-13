@@ -62,7 +62,11 @@ const hasNotarizeCreds = Boolean(
 const macSigningArgs = [];
 if (process.platform === 'darwin') {
   if (hasMacCert) {
-    macSigningArgs.push('-c.mac.hardenedRuntime=true');
+    macSigningArgs.push(
+      '-c.mac.hardenedRuntime=true',
+      '-c.mac.entitlements=build/entitlements.mac.plist',
+      '-c.mac.entitlementsInherit=build/entitlements.mac.plist',
+    );
     if (hasNotarizeCreds) {
       macSigningArgs.push('-c.mac.notarize=true');
     }

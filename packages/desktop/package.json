@@ -1,6 +1,6 @@
 {
   "name": "@grantbound/harness-desktop",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Installable desktop app (macOS/Windows/Linux) for Grantbound Studio running HarnessSessionController in-process.",
   "author": "Grantbound <hello@grantbound.com>",
   "homepage": "https://grantbound.com",
@@ -55,6 +55,9 @@
       "hardenedRuntime": false,
       "gatekeeperAssess": false,
       "notarize": false,
+      "extendInfo": {
+        "NSMicrophoneUsageDescription": "Grantbound Studio uses your microphone for local voice dictation."
+      },
       "target": [
         {
           "target": "dmg",

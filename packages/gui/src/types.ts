@@ -252,6 +252,18 @@ export interface PolicyDto {
   obligations?: Array<{ type: string; mode?: string }>;
 }
 
+export type PolicyCategory = 'capability' | 'guardrail' | 'resource' | 'mode' | 'allowlist' | 'custom';
+
+export interface PolicyCatalogEntryDto {
+  id: string;
+  policy: PolicyDto;
+  active: boolean;
+  builtIn: boolean;
+  category: PolicyCategory;
+  label: string;
+  description: string;
+}
+
 export interface ReceiptDto {
   id: string;
   status: string;

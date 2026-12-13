@@ -18,6 +18,7 @@ import type {
   MemorySnapshotDto,
   NavSection,
   PendingApproval,
+  PolicyCatalogEntryDto,
   PolicyDto,
   ReceiptDto,
   ResourceDto,
@@ -60,6 +61,7 @@ export function App() {
   const [humanView, setHumanView] = useState<AuthorizedViewDto | null>(null);
   const [allowlistRules, setAllowlistRules] = useState<AllowlistRuleDto[]>([]);
   const [policies, setPolicies] = useState<PolicyDto[]>([]);
+  const [policyCatalog, setPolicyCatalog] = useState<PolicyCatalogEntryDto[]>([]);
   const [delegations, setDelegations] = useState<DelegationDto[]>([]);
   const [receipts, setReceipts] = useState<ReceiptDto[]>([]);
   const [resources, setResources] = useState<ResourceDto[]>([]);
@@ -132,7 +134,10 @@ export function App() {
       apiJson<AuthorizedViewDto>(viewQuery).catch(() => null),
       apiJson<AuthorizedViewDto>('/api/view?subject=human').catch(() => null),
       apiJson<{ rules: AllowlistRuleDto[] }>('/api/allowlist').catch(() => ({ rules: [] })),
-      apiJson<{ policies: PolicyDto[] }>('/api/policies').catch(() => ({ policies: [] })),
+      apiJson<{ policies: PolicyDto[]; catalog?: PolicyCatalogEntryDto[] }>('/api/policies').catch(() => ({
+        policies: [],
+        catalog: [],
+      })),
       apiJson<{ receipts: ReceiptDto[] }>('/api/receipts').catch(() => ({ receipts: [] })),
       apiJson<{ resources: ResourceDto[] }>('/api/resources').catch(() => ({ resources: [] })),
       apiJson<{ delegations: DelegationDto[] }>('/api/delegations').catch(() => ({ delegations: [] })),
@@ -161,6 +166,18 @@ export function App() {
     setHumanView(hv);
     setAllowlistRules(al.rules ?? []);
     setPolicies(p.policies ?? []);
+    setPolicyCatalog(
+      p.catalog
+      ?? (p.policies ?? []).map(pol => ({
+        id: pol.id,
+        policy: pol,
+        active: true,
+        builtIn: false,
+        category: 'custom' as const,
+        label: pol.id,
+        description: `${pol.effect} on ${pol.resource.id}`,
+      })),
+    );
     setReceipts((r.receipts ?? []).slice().reverse());
     setResources(res.resources ?? []);
     setDelegations(d.delegations ?? []);
@@ -703,6 +720,7 @@ export function App() {
             coderView={coderView}
             allowlistRules={allowlistRules}
             policies={policies}
+            policyCatalog={policyCatalog}
             delegations={delegations}
             resources={resources}
             receipts={receipts}
@@ -717,9 +735,35 @@ export function App() {
             onSaveVar={handleSaveVar}
             onDeleteVar={handleDeleteVar}
             onReverseReceipt={handleReverseReceipt}
+            onAddPolicy={async (policy, persist) => {
+              const res = await apiFetch('/api/policies', {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ policy, persist }),
+              });
+              if (!res.ok) {
+                const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` })) as { error?: string };
+                throw new Error(err.error ?? `HTTP ${res.status}`);
+              }
+              await refreshAll();
+            }}
             onRemovePolicy={async id => {
               await apiFetch(`/api/policies/${encodeURIComponent(id)}`, { method: 'DELETE' });
               await refreshAll();
+            }}
+            onRestorePolicy={async id => {
+              const res = await apiFetch(`/api/policies/${encodeURIComponent(id)}/restore`, { method: 'POST' });
+              if (!res.ok) {
+                const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` })) as { error?: string };
+                throw new Error(err.error ?? `HTTP ${res.status}`);
+              }
+              await refreshAll();
+            }}
+            onRestoreDefaultPolicies={async () => {
+              const res = await apiFetch('/api/policies/restore-defaults', { method: 'POST' });
+              const data = await res.json().catch(() => ({ restored: 0 })) as { restored?: number };
+              await refreshAll();
+              return data.restored ?? 0;
             }}
             onRevokeDelegation={async id => {
               await apiFetch(`/api/delegations/${encodeURIComponent(id)}`, { method: 'DELETE' });
