@@ -1,7 +1,6 @@
 {
   "name": "@grantbound/harness-desktop",
-  "version": "0.2.0",
-  "author": "Grantbound <team@grantbound.com>",
+  "version": "0.2.1",
   "description": "Installable desktop app (macOS/Windows/Linux) for Grantbound Studio running HarnessSessionController in-process.",
   "author": "Grantbound <hello@grantbound.com>",
   "homepage": "https://grantbound.com",
@@ -14,7 +13,8 @@
     "check": "tsc -p tsconfig.json --noEmit",
     "start": "npm run build && electron dist/main.mjs",
     "pack": "npm run build && node scripts/run-builder.mjs --dir",
-    "dist": "npm run build && node scripts/run-builder.mjs"
+    "dist": "npm run build && node scripts/run-builder.mjs",
+    "verify:mac": "node scripts/verify-mac-bundle.mjs"
   },
   "dependencies": {},
   "devDependencies": {
@@ -45,6 +45,9 @@
     "mac": {
       "category": "public.app-category.developer-tools",
       "artifactName": "grantbound-studio-macos-${arch}.${ext}",
+      "hardenedRuntime": false,
+      "gatekeeperAssess": false,
+      "notarize": false,
       "target": [
         {
           "target": "dmg",

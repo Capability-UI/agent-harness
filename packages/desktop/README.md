@@ -11,11 +11,19 @@ Requires Electron >= 35 (Node >= 22.5 for built-in `node:sqlite`):
 npm run build:all
 
 # Install desktop packager tools (only needed when building native installers):
-npm install --no-save -w @grantbound/harness-desktop electron@^35.0.0 electron-builder@^25.1.8
+npm install --no-save -w @grantbound/harness-desktop electron@^35.0.0 electron-builder@^26.18.0
 
 # Launch locally:
 npm run start -w @grantbound/harness-desktop
 
 # Build native installer (.dmg / .exe / .AppImage):
 npm run dist -w @grantbound/harness-desktop
+
+# Verify macOS .dmg integrity and inside-out code signatures (macOS only):
+npm run verify:mac -w @grantbound/harness-desktop
 ```
+
+## macOS Code Signing
+
+- **Default (open-source CI without an Apple Developer ID certificate):** `scripts/run-builder.mjs` ad-hoc signs the full `.app` bundle inside-out (`mac.identity: "-"`, `hardenedRuntime: false`), binding `Info.plist` and sealing `extraResources/gui` so macOS verifies the bundle cleanly instead of reporting it as damaged. Because ad-hoc builds are not Apple-notarized, first launch after a browser download can be approved via **System Settings -> Privacy & Security -> Open Anyway** or `xattr -dr com.apple.quarantine "/Applications/Grantbound Studio.app"`.
+- **Developer ID + Notarization:** Set `CSC_LINK` and `CSC_KEY_PASSWORD` (plus `APPLE_ID` / `APPLE_APP_SPECIFIC_PASSWORD` / `APPLE_TEAM_ID` or App Store Connect API key env vars) and `run-builder.mjs` automatically enables Hardened Runtime and notarization.
