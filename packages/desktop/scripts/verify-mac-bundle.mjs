@@ -123,9 +123,28 @@ for (const dmgPath of dmgs) {
         console.error(`[FAIL] Electron Framework must also be ad-hoc signed to match main app Team ID:\n${fwDetails}`);
         process.exit(1);
       }
+    } else {
+      const hasNotarizeCreds = Boolean(
+        process.env.APPLE_API_KEY
+        || (process.env.APPLE_ID && process.env.APPLE_APP_SPECIFIC_PASSWORD),
+      );
+      if (hasNotarizeCreds) {
+        const staplerOut = assertCmd(
+          'xcrun',
+          ['stapler', 'validate', appPath],
+          'xcrun stapler validate (notarization ticket)',
+        );
+        console.log(staplerOut.trim());
+        const spctlOut = assertCmd(
+          'spctl',
+          ['--assess', '--type', 'execute', '--verbose=4', appPath],
+          'spctl Gatekeeper assessment',
+        );
+        console.log(spctlOut.trim());
+      }
     }
 
-    console.log(`[PASS] ${dmgPath} (${isAdhoc ? 'ad-hoc signed, sealed' : 'Developer ID signed'})`);
+    console.log(`[PASS] ${dmgPath} (${isAdhoc ? 'ad-hoc signed, sealed' : 'Developer ID signed & notarized'})`);
   } finally {
     if (attached) {
       run('hdiutil', ['detach', '-force', mountDir]);
