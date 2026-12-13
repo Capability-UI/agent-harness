@@ -149,7 +149,7 @@ app.whenReady().then(async () => {
   session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
     const url = webContents.getURL();
     const isLocalStudio = /^http:\/\/127\.0\.0\.1:\d+\//.test(url);
-    callback(isLocalStudio && (permission === 'media' || permission === 'audioCapture'));
+    callback(isLocalStudio && permission === 'media');
   });
   const initialWorkspace = resolveInitialWorkspace();
   await createMainWindow(initialWorkspace);
