@@ -61,13 +61,13 @@ CHECKSUMS_PATH="${TMP_DIR}/checksums.txt"
 
 echo "Downloading Grantbound Studio Desktop (${DMG_ASSET})..."
 if [ -t 2 ]; then
-  curl -fL --progress-bar "${RELEASE_BASE}/${DMG_ASSET}" -o "$DMG_PATH"
+  curl --proto '=https' --tlsv1.2 -fL --progress-bar "${RELEASE_BASE}/${DMG_ASSET}" -o "$DMG_PATH"
 else
-  curl -fsSL "${RELEASE_BASE}/${DMG_ASSET}" -o "$DMG_PATH"
+  curl --proto '=https' --tlsv1.2 -fsSL "${RELEASE_BASE}/${DMG_ASSET}" -o "$DMG_PATH"
 fi
 
 echo "Verifying SHA-256 checksum..."
-curl -fsSL "${RELEASE_BASE}/checksums.txt" -o "$CHECKSUMS_PATH"
+curl --proto '=https' --tlsv1.2 -fsSL "${RELEASE_BASE}/checksums.txt" -o "$CHECKSUMS_PATH"
 EXPECTED="$(grep "[[:space:]]${DMG_ASSET}\$" "$CHECKSUMS_PATH" | awk '{print $1}' | head -n 1 || true)"
 if [ -z "$EXPECTED" ]; then
   echo "Error: Could not find ${DMG_ASSET} in checksums.txt." >&2
@@ -99,16 +99,21 @@ STAGING_APP="${INSTALL_DIR}/.${APP_NAME}.new.$$"
 echo "Installing ${APP_NAME} to ${INSTALL_DIR}..."
 rm -rf "$STAGING_APP"
 ditto "$SRC_APP" "$STAGING_APP"
+
+if command -v codesign >/dev/null 2>&1; then
+  echo "Verifying app bundle signature before installation..."
+  if ! codesign --verify --deep --strict "$STAGING_APP"; then
+    rm -rf "$STAGING_APP"
+    echo "Error: App bundle code signature verification failed!" >&2
+    exit 1
+  fi
+fi
+
 rm -rf "$DEST_APP"
 mv "$STAGING_APP" "$DEST_APP"
 
 if command -v xattr >/dev/null 2>&1; then
   xattr -dr com.apple.quarantine "$DEST_APP" 2>/dev/null || true
-fi
-
-if command -v codesign >/dev/null 2>&1; then
-  echo "Verifying app bundle signature..."
-  codesign --verify --deep --strict "$DEST_APP"
 fi
 
 hdiutil detach "$MNT_DIR" >/dev/null 2>&1 || hdiutil detach -force "$MNT_DIR" >/dev/null 2>&1 || true

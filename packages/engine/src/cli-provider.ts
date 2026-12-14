@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { basename, isAbsolute } from 'node:path';
 import type { ChatMessage, ToolCall } from './context.js';
 import type { AssistantTurn, LanguageModel, StreamOptions, TokenUsage, ToolSpec } from './provider.js';
 
@@ -40,16 +41,58 @@ const CLI_LABEL: Record<CliProviderKind, string> = {
   'codex-cli': 'Codex CLI',
 };
 
+const CLI_PATH_FORBIDDEN_RE = /[\x00-\x1f\x7f;&|`$<>]/;
+const KNOWN_CLI_BASENAMES = new Set(['claude', 'claude.exe', 'claude.cmd', 'codex', 'codex.exe', 'codex.cmd']);
+
+/** Validate a custom CLI provider binary path (rejects control chars, shell metacharacters, traversal, and unknown executables). */
+export function validateCliBinaryPath(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new Error('INVALID_CLI_PATH: cliPath cannot be empty');
+  }
+  if (CLI_PATH_FORBIDDEN_RE.test(trimmed)) {
+    throw new Error('INVALID_CLI_PATH: cliPath contains forbidden characters');
+  }
+  if (trimmed.split(/[\\/]/).includes('..')) {
+    throw new Error('INVALID_CLI_PATH: path traversal segments are not allowed');
+  }
+  const base = basename(trimmed).toLowerCase();
+  if (!KNOWN_CLI_BASENAMES.has(base)) {
+    throw new Error(`INVALID_CLI_PATH: "${base}" must be a known Claude or Codex CLI executable`);
+  }
+  if ((trimmed.includes('/') || trimmed.includes('\\')) && !isAbsolute(trimmed)) {
+    throw new Error('INVALID_CLI_PATH: custom CLI paths with separators must be absolute');
+  }
+  return trimmed;
+}
+
+function sanitizeCliProviderEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const clean: NodeJS.ProcessEnv = { ...env };
+  delete clean.GRANTBOUND_MASTER_KEY;
+  delete clean.GRANTBOUND_SERVER_TOKEN;
+  return clean;
+}
+
 /** Probe whether `claude` and `codex` CLIs are installed and callable on PATH. */
 export function detectLocalCliProviders(customBinaries?: Partial<Record<CliProviderKind, string>>): DetectedCliProvider[] {
   const providers: CliProviderKind[] = ['claude-cli', 'codex-cli'];
+  const cleanEnv = sanitizeCliProviderEnv(process.env);
   return providers.map(id => {
-    const binary = customBinaries?.[id]?.trim() || DEFAULT_BINARY[id];
+    const rawBin = customBinaries?.[id]?.trim();
+    let binary = DEFAULT_BINARY[id];
+    if (rawBin) {
+      try {
+        binary = validateCliBinaryPath(rawBin);
+      } catch {
+        return { id, label: CLI_LABEL[id], binary: rawBin, available: false };
+      }
+    }
     try {
       const res = spawnSync(binary, ['--version'], {
         encoding: 'utf8',
         timeout: 3000,
         stdio: ['ignore', 'pipe', 'pipe'],
+        env: cleanEnv,
       });
       if (!res.error && res.status === 0) {
         const versionLine = `${res.stdout ?? ''}\n${res.stderr ?? ''}`
@@ -186,7 +229,7 @@ function defaultRunProcess(req: {
     const child = spawn(req.binary, req.args, {
       cwd: req.cwd,
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env },
+      env: sanitizeCliProviderEnv(process.env),
     });
 
     let stdout = '';
@@ -338,7 +381,10 @@ export class CliModel implements LanguageModel {
 
   constructor(options: CliModelOptions) {
     this.provider = options.provider;
-    this.binary = options.binaryPath?.trim() || DEFAULT_BINARY[options.provider];
+    const rawBin = options.binaryPath?.trim();
+    this.binary = rawBin
+      ? (options.runner ? rawBin : validateCliBinaryPath(rawBin))
+      : DEFAULT_BINARY[options.provider];
     this.model = options.model?.trim() || undefined;
     this.cwd = options.cwd;
     this.timeoutMs = options.timeoutMs ?? 180_000;

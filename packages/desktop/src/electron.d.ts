@@ -23,8 +23,18 @@ declare module 'electron' {
       sandbox?: boolean;
     };
   }
+  export interface NavigationEvent {
+    preventDefault(): void;
+  }
+  export interface WebContents {
+    getURL(): string;
+    on(event: 'will-navigate', listener: (event: NavigationEvent, url: string) => void): this;
+    on(event: string, listener: (...args: unknown[]) => void): this;
+    setWindowOpenHandler(handler: (details: { url: string }) => { action: 'allow' | 'deny' }): void;
+  }
   export class BrowserWindow {
     constructor(options?: BrowserWindowOptions);
+    readonly webContents: WebContents;
     loadURL(url: string): Promise<void>;
     isFocused(): boolean;
     focus(): void;
@@ -38,14 +48,20 @@ declare module 'electron' {
   export const dialog: {
     showOpenDialog(window: BrowserWindow, options: { properties: string[]; title?: string }): Promise<OpenDialogResult>;
   };
+  export interface IpcMainInvokeEvent {
+    senderFrame?: { url?: string } | null;
+  }
   export const ipcMain: {
-    handle(channel: string, listener: (...args: unknown[]) => Promise<unknown> | unknown): void;
+    handle(channel: string, listener: (event: IpcMainInvokeEvent, ...args: unknown[]) => Promise<unknown> | unknown): void;
   };
   export const ipcRenderer: {
     invoke(channel: string, ...args: unknown[]): Promise<unknown>;
   };
   export const contextBridge: {
     exposeInMainWorld(apiKey: string, api: unknown): void;
+  };
+  export const shell: {
+    openExternal(url: string): Promise<void>;
   };
   export class Notification {
     constructor(options: { title: string; body: string });

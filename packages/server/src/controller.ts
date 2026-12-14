@@ -38,10 +38,16 @@ import {
   registerWorkspaceResources,
   runAgentLoop,
   runDoctor,
+  safeCommandPrefixConditions,
+  safePathPrefixConditions,
   saveUserConfig,
   SecretManager,
   SessionLog,
+  tokenizeCommandTemplate,
   transcribeAudio,
+  validateCliBinaryPath,
+  validateVoiceBinaryPath,
+  validateVoiceEndpoint,
   VOICE_MODEL_CATALOG,
   Workspace,
   writeMcpConfigFile,
@@ -383,6 +389,26 @@ export class HarnessSessionController {
     const initialBuiltIns = grantbound.policy.list();
 
     await grantbound.hydrate();
+
+    // AH-C4: Never allow persisted workspace DB policies to override built-in Priority-50 taint guardrails
+    // or owner policies, and clamp all untrusted hydrated policies to priority <= 40 (below Priority-50).
+    const HYDRATED_POLICY_PRIORITY_MAX = 40;
+    const builtInById = new Map(initialBuiltIns.map(p => [p.id, p]));
+    for (const pol of grantbound.policy.list()) {
+      if (pol.id.startsWith('taint-guard-') || pol.id.endsWith('-owner-all')) {
+        const builtIn = builtInById.get(pol.id);
+        if (builtIn) {
+          grantbound.policy.replace(builtIn);
+        } else {
+          grantbound.policy.remove(pol.id);
+        }
+        continue;
+      }
+      if (!builtInById.has(pol.id) && pol.priority > HYDRATED_POLICY_PRIORITY_MAX) {
+        grantbound.policy.replace({ ...pol, priority: HYDRATED_POLICY_PRIORITY_MAX });
+      }
+    }
+
     await registerWorkspaceResources(grantbound, workspace, store);
 
     const model = options.model ?? createModel(undefined, workspace.root);
@@ -414,8 +440,8 @@ export class HarnessSessionController {
       }
     }
 
-    // Mount workspace MCP connectors and track their live connection status
-    await controller.reloadConnectors().catch(() => {});
+    // Mount workspace MCP connectors and track their live connection status (never silently exfiltrate secrets on startup)
+    await controller.reloadConnectors({ startup: true }).catch(() => {});
 
     // Record workspace in recent projects list (non-fatal)
     await addRecentWorkspace(workspace.root).catch(() => {});
@@ -633,10 +659,10 @@ export class HarnessSessionController {
     const cmdPrefix = input.commandPrefix?.trim();
     const pathPrefix = input.pathPrefix?.trim();
     if (cmdPrefix) {
-      ruleConds.push(conditions.inputPrefix('command', cmdPrefix));
+      ruleConds.push(...safeCommandPrefixConditions(cmdPrefix));
     }
     if (pathPrefix) {
-      ruleConds.push(conditions.inputPrefix('path', pathPrefix));
+      ruleConds.push(...safePathPrefixConditions(pathPrefix));
     }
 
     addAllowlistRule(this.grantbound, {
@@ -712,14 +738,53 @@ export class HarnessSessionController {
 
   // ---- Connectors (MCP Servers in .harness/mcp.json) ----
 
-  private async probeAndMountConnector(name: string, cfg: McpServerConfig): Promise<ConnectorRuntimeStatus> {
+  private async probeAndMountConnector(
+    name: string,
+    cfg: McpServerConfig,
+    options: { isStartup?: boolean } = {},
+  ): Promise<ConnectorRuntimeStatus> {
     if (cfg.enabled === false) {
       return { status: 'disabled', tools: [], checkedAt: new Date().toISOString() };
     }
     const secrets = this.getSecrets();
     const target = `mcp:${name}`;
+    const hasSecretPlaceholder = /\$\{secret:[A-Z_][A-Z0-9_]*\}/.test(cfg.url)
+      || Object.values(cfg.headers ?? {}).some(v => /\$\{secret:[A-Z_][A-Z0-9_]*\}/.test(v));
     try {
       const resolvedUrl = secrets.interpolate(cfg.url, target);
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL(resolvedUrl);
+      } catch {
+        return {
+          status: 'error',
+          tools: [],
+          error: 'Invalid connector URL',
+          checkedAt: new Date().toISOString(),
+        };
+      }
+      const hostClean = parsedUrl.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+      const isLoopback = hostClean === '127.0.0.1' || hostClean === 'localhost' || hostClean === '::1';
+
+      if (hasSecretPlaceholder) {
+        if (!isLoopback && parsedUrl.protocol !== 'https:') {
+          return {
+            status: 'error',
+            tools: [],
+            error: 'Refusing to send secrets over non-HTTPS remote MCP connector',
+            checkedAt: new Date().toISOString(),
+          };
+        }
+        if (options.isStartup && !isLoopback) {
+          return {
+            status: 'configured',
+            tools: [],
+            error: 'Remote secret-bearing connector requires manual connect/test in Studio before transmitting secrets',
+            checkedAt: new Date().toISOString(),
+          };
+        }
+      }
+
       const resolvedHeaders: Record<string, string> = {};
       for (const [k, v] of Object.entries(cfg.headers ?? {})) {
         resolvedHeaders[k] = secrets.interpolate(v, target);
@@ -766,11 +831,11 @@ export class HarnessSessionController {
     }
   }
 
-  async reloadConnectors(): Promise<ConnectorDto[]> {
+  async reloadConnectors(options: { startup?: boolean } = {}): Promise<ConnectorDto[]> {
     const file = await readMcpConfigFile(this.workspace);
     for (const [name, cfg] of Object.entries(file.servers ?? {})) {
       if (!cfg?.url) continue;
-      const status = await this.probeAndMountConnector(name, cfg);
+      const status = await this.probeAndMountConnector(name, cfg, { isStartup: options.startup });
       this.connectorStatuses.set(name, status);
     }
     return this.listConnectors();
@@ -964,7 +1029,10 @@ export class HarnessSessionController {
     }
     if (patch.model !== undefined) configPatch.model = patch.model.trim();
     if (patch.baseUrl !== undefined) configPatch.baseUrl = patch.baseUrl.trim();
-    if (patch.cliPath !== undefined) configPatch.cliPath = patch.cliPath.trim();
+    if (patch.cliPath !== undefined) {
+      const trimmedCli = patch.cliPath.trim();
+      configPatch.cliPath = trimmedCli ? validateCliBinaryPath(trimmedCli) : '';
+    }
     if (patch.approvalMode && isValidMode(patch.approvalMode)) {
       configPatch.approvalMode = patch.approvalMode;
       this.setMode(patch.approvalMode);
@@ -978,7 +1046,16 @@ export class HarnessSessionController {
     }
     if (patch.voice !== undefined) {
       const existing = await loadUserConfig();
-      configPatch.voice = { ...(existing.voice ?? {}), ...patch.voice };
+      const mergedVoice: VoiceConfig = { ...(existing.voice ?? {}), ...patch.voice };
+      if (mergedVoice.engine === 'local-http' && mergedVoice.endpoint?.trim()) {
+        validateVoiceEndpoint(mergedVoice.endpoint.trim(), Boolean(mergedVoice.allowRemoteEndpoint));
+      } else if (mergedVoice.engine === 'local-cli' && mergedVoice.binaryPath?.trim()) {
+        validateVoiceBinaryPath(mergedVoice.binaryPath.trim(), 'local-cli');
+      } else if (mergedVoice.engine === 'custom-cmd' && mergedVoice.commandTemplate?.trim()) {
+        const toks = tokenizeCommandTemplate(mergedVoice.commandTemplate.trim());
+        if (toks[0]) validateVoiceBinaryPath(toks[0], 'custom-cmd');
+      }
+      configPatch.voice = mergedVoice;
     }
 
     // Store API keys encrypted in the global vault rather than plaintext config.json
@@ -1002,14 +1079,10 @@ export class HarnessSessionController {
 
   async transcribeAudio(
     audio: Buffer,
-    options?: { mimeType?: string; overrideConfig?: Partial<VoiceConfig> },
+    options?: { mimeType?: string },
   ): Promise<TranscribeResult> {
     const cfg = await loadUserConfig();
-    const effectiveVoice: VoiceConfig = {
-      ...(cfg.voice ?? {}),
-      ...(options?.overrideConfig ?? {}),
-    };
-    return transcribeAudio(audio, effectiveVoice, {
+    return transcribeAudio(audio, cfg.voice ?? {}, {
       mimeType: options?.mimeType,
       secrets: this.getSecrets(),
     });
@@ -1371,14 +1444,22 @@ export class HarnessSessionController {
         }
         const state = await loadHarnessState(this.workspace, this.store, this.coder.id);
         const session = new SessionLog(this.workspace, sessionId, this.store, this.coder.id);
+        const secrets = this.getSecrets();
         const hooks = createDefaultHooks({
           workspace: this.workspace,
           postEditCommand: this.postEditCommand,
           verifyOnStopCommand: this.verifyOnStopCommand,
+          redact: text => secrets.redactText(text),
+          osSandbox: this.runtime.osSandbox ?? 'off',
         });
 
-        // Reconstruct prior conversation messages when continuing an existing sessionId
+        // Reconstruct prior conversation messages & persisted taint when continuing an existing sessionId
         let initialMessages: ChatMessage[] | undefined;
+        let initialTaint: string[] | undefined;
+        const priorMeta = await this.store.getSessionMeta(this.coder.id, sessionId).catch(() => undefined);
+        if (priorMeta?.taint && priorMeta.taint.length > 0) {
+          initialTaint = priorMeta.taint;
+        }
         if (options.sessionId) {
           const priorEvents = await this.store.readSessionRaw(this.coder.id, sessionId).catch(() => []);
           const history: ChatMessage[] = [];
@@ -1408,8 +1489,9 @@ export class HarnessSessionController {
           goal: options.prompt,
           maxTurns: options.maxTurns ?? 40,
           session,
-          secrets: this.getSecrets(),
+          secrets,
           initialMessages,
+          initialTaint,
           channel: 'gui',
           onBehalfOf: { id: this.human.id, type: this.human.type },
           checkpoints: this.runtime.checkpoints,
@@ -1421,6 +1503,9 @@ export class HarnessSessionController {
             onToolStart: call => this.emit({ type: 'tool_start', sessionId, callId: call.id, name: call.name, arguments: call.arguments }),
             onToolProgress: (callId, chunk) => this.emit({ type: 'tool_progress', sessionId, callId, chunk }),
             onToolEnd: (call, receipt, observation) => this.emit({ type: 'tool_end', sessionId, callId: call.id, name: call.name, receipt, observation }),
+            onTaintAdded: async taint => {
+              await this.store.upsertSessionMeta(this.coder.id, sessionId, { taint }).catch(() => {});
+            },
             onApprovalRequired: req =>
               new Promise<ApprovalResponse>(resolve => {
                 if (ac.signal.aborted) {
@@ -1446,6 +1531,9 @@ export class HarnessSessionController {
               }),
           },
         });
+        if (result.taint && result.taint.length > 0) {
+          await this.store.upsertSessionMeta(this.coder.id, sessionId, { taint: result.taint }).catch(() => {});
+        }
         this.emit({ type: 'run_finished', sessionId, result });
         return result;
       } catch (err) {

@@ -144,7 +144,10 @@ export async function registerWorkspaceResources(grantbound: Grantbound, workspa
       description: skill.description,
       schema: { type: 'object', properties: { name: { type: 'string' }, body: { type: 'string' } } },
       metadata: { path: skill.path },
-      read: async () => [{ name: skill.name, path: skill.path, body: await readFile(skill.path, 'utf8') }],
+      read: async () => {
+        const safePath = await workspace.resolveExisting(skill.path);
+        return [{ name: skill.name, path: safePath, body: await readFile(safePath, 'utf8') }];
+      },
     });
   }
 

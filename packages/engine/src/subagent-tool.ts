@@ -4,6 +4,7 @@ import {
   type ExecutionContext,
 } from '@grantbound/core';
 import { DEFAULT_MAX_TURNS } from './constants.js';
+import { lookupActiveApprovalCallback } from './loop.js';
 import { createModel } from './provider.js';
 import type { HarnessRuntime } from './runtime.js';
 import { runNamedSubagent } from './run-subagent.js';
@@ -56,6 +57,9 @@ export function subagentRunCapability(workspace: Workspace, runtime: HarnessRunt
       if (!model) throw new Error('SUBAGENT_RUN_NO_MODEL');
       const maxTurnsRaw = rec.maxTurns;
       const maxTurns = typeof maxTurnsRaw === 'number' && Number.isFinite(maxTurnsRaw) ? maxTurnsRaw : 20;
+      const rawSessionId = (context as Record<string, unknown>).sessionId;
+      const ctxSessionId = typeof rawSessionId === 'string' ? rawSessionId : undefined;
+      const parentApprovalCb = lookupActiveApprovalCallback(grantbound, ctxSessionId);
       const result = await runNamedSubagent({
         workspace,
         name,
@@ -63,9 +67,11 @@ export function subagentRunCapability(workspace: Workspace, runtime: HarnessRunt
         grantbound,
         model,
         store: runtime.store,
+        secrets: runtime.secrets,
         maxTurns,
-        parentSessionId: typeof context.requestId === 'string' ? context.requestId : undefined,
+        parentSessionId: ctxSessionId ?? (typeof context.requestId === 'string' ? context.requestId : undefined),
         initialTaint: context.taint,
+        callbacks: parentApprovalCb ? { onApprovalRequired: parentApprovalCb } : undefined,
         signal: context.signal,
       });
       return {
@@ -76,6 +82,7 @@ export function subagentRunCapability(workspace: Workspace, runtime: HarnessRunt
         stopReason: result.stopReason,
         sessionId: result.sessionId,
         delegationIds: result.delegationIds,
+        taint: result.taint ?? [],
         parentRequestId: context.requestId,
       };
     },

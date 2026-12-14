@@ -39,12 +39,41 @@ interface SecretVaultFile {
 
 const VALID_ENV_NAME = /^[A-Z_][A-Z0-9_]*$/;
 
+export const BLOCKED_VAR_NAMES = new Set<string>([
+  'LD_PRELOAD',
+  'LD_LIBRARY_PATH',
+  'LD_AUDIT',
+  'DYLD_INSERT_LIBRARIES',
+  'DYLD_LIBRARY_PATH',
+  'DYLD_FRAMEWORK_PATH',
+  'NODE_OPTIONS',
+  'NODE_PATH',
+  'BASH_ENV',
+  'ENV',
+  'IFS',
+  'PATH',
+  'PYTHONPATH',
+  'PYTHONSTARTUP',
+  'PERL5OPT',
+  'RUBYOPT',
+  'GRANTBOUND_MASTER_KEY',
+  'GRANTBOUND_SERVER_TOKEN',
+]);
+
 export function assertValidVarName(name: string): string {
   const trimmed = name.trim();
   if (!VALID_ENV_NAME.test(trimmed)) {
     throw new Error(`INVALID_NAME:${trimmed} (use uppercase letters, digits, underscores, e.g. GITHUB_TOKEN)`);
   }
   return trimmed;
+}
+
+export function assertSafeVarName(name: string): string {
+  const valid = assertValidVarName(name);
+  if (BLOCKED_VAR_NAMES.has(valid)) {
+    throw new Error(`BLOCKED_VAR_NAME:${valid} (loader, interpreter, and internal security variables are forbidden)`);
+  }
+  return valid;
 }
 
 function workspaceHash(workspaceRoot: string): string {
@@ -144,7 +173,9 @@ function readVarsSync(path: string): Record<string, string> {
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
     const out: Record<string, string> = {};
     for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-      if (typeof v === 'string') out[k] = v;
+      if (typeof v !== 'string') continue;
+      if (!VALID_ENV_NAME.test(k) || BLOCKED_VAR_NAMES.has(k)) continue;
+      out[k] = v;
     }
     return out;
   } catch {
@@ -178,7 +209,7 @@ export class SecretManager {
     value: string,
     options: { scope?: SecretScope; allow?: string[] } = {},
   ): Promise<SecretMetadata> {
-    const validName = assertValidVarName(name);
+    const validName = assertSafeVarName(name);
     const scope: SecretScope = options.scope ?? (this.workspaceRoot ? 'workspace' : 'global');
     const path = secretVaultPath(scope, this.workspaceRoot, this.env);
     const key = await ensureMasterKey(this.env);
@@ -265,6 +296,7 @@ export class SecretManager {
     for (const scope of scopes) {
       const vault = readVaultSync(secretVaultPath(scope, this.workspaceRoot, this.env));
       for (const rec of Object.values(vault.secrets)) {
+        if (BLOCKED_VAR_NAMES.has(rec.name)) continue;
         if (!secretAllowsTarget(rec.allow ?? [], target)) continue;
         try {
           out[rec.name] = decryptSecret(key, rec);
@@ -274,22 +306,36 @@ export class SecretManager {
     return out;
   }
 
-  /** Return all decrypted secret values across both scopes solely for output redaction (never exposed to LLM). */
+  /** Return all distinct decrypted secret values across both scopes solely for output redaction (never exposed to LLM). */
   allSecretValuesForRedaction(): Array<{ name: string; value: string }> {
     const key = loadMasterKeySync(this.env);
     if (!key) return [];
-    const seen = new Map<string, string>();
-    const scopes: SecretScope[] = this.workspaceRoot ? ['global', 'workspace'] : ['global'];
+    const seenValues = new Set<string>();
+    const out: Array<{ name: string; value: string }> = [];
+    const scopes: SecretScope[] = this.workspaceRoot ? ['workspace', 'global'] : ['global'];
     for (const scope of scopes) {
       const vault = readVaultSync(secretVaultPath(scope, this.workspaceRoot, this.env));
       for (const rec of Object.values(vault.secrets)) {
         try {
           const val = decryptSecret(key, rec);
-          if (val.length >= 6) seen.set(rec.name, val);
+          if (val.length >= 6 && !seenValues.has(val)) {
+            seenValues.add(val);
+            out.push({ name: rec.name, value: val });
+          }
         } catch { /* skip */ }
       }
     }
-    return [...seen.entries()].map(([name, value]) => ({ name, value }));
+    // Redact longest secrets first so overlapping substrings cannot leak
+    return out.sort((a, b) => b.value.length - a.value.length);
+  }
+
+  /** Maximum length of any stored secret (used for streaming redaction overlap buffering). */
+  maxSecretLength(): number {
+    let max = 0;
+    for (const { value } of this.allSecretValuesForRedaction()) {
+      if (value.length > max) max = value.length;
+    }
+    return max;
   }
 
   /** Scrub any stored secret value out of tool observations, stdout, or stderr before returning to the model. */
@@ -307,7 +353,7 @@ export class SecretManager {
   // ---- Plain (non-secret) variables ----
 
   async setVar(name: string, value: string, scope: SecretScope = this.workspaceRoot ? 'workspace' : 'global'): Promise<void> {
-    const validName = assertValidVarName(name);
+    const validName = assertSafeVarName(name);
     const path = varStorePath(scope, this.workspaceRoot, this.env);
     const vars = readVarsSync(path);
     vars[validName] = value;

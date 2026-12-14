@@ -2,7 +2,8 @@ import { execFile, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { isAbsolute, join } from 'node:path';
+import { basename, isAbsolute, join } from 'node:path';
+import { scrubEnv } from './sandbox.js';
 import type { SecretManager } from './secrets.js';
 
 export type VoiceEngineKind = 'local-http' | 'local-cli' | 'custom-cmd' | 'browser';
@@ -11,6 +12,8 @@ export interface VoiceConfig {
   engine?: VoiceEngineKind;
   preset?: string;
   endpoint?: string;
+  /** Must be explicitly true to allow non-loopback HTTPS endpoints for local-http voice transcription. */
+  allowRemoteEndpoint?: boolean;
   model?: string;
   binaryPath?: string;
   modelPath?: string;
@@ -41,6 +44,81 @@ export interface TranscribeOptions {
   timeoutMs?: number;
   fetchFn?: typeof fetch;
   execFileFn?: (binary: string, args: string[], timeoutMs: number) => Promise<{ stdout: string; stderr: string }>;
+}
+
+const CONTROL_OR_META_RE = /[\x00-\x1f\x7f;&|`$<>]/;
+const ALLOWED_LOCAL_CLI_BASENAMES = new Set([
+  'parakeet-mlx',
+  'whisper-cli',
+  'whisper-cpp',
+  'mlx_whisper',
+  'whisper',
+  'parakeet-mlx.exe',
+  'whisper-cli.exe',
+  'whisper-cpp.exe',
+  'mlx_whisper.exe',
+  'whisper.exe',
+]);
+
+function isLoopbackHost(hostname: string): boolean {
+  const clean = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  return clean === 'localhost' || clean === '127.0.0.1' || clean === '::1';
+}
+
+function isPrivateOrMetadataHost(hostname: string): boolean {
+  const clean = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (clean === '0.0.0.0' || clean === '::') return true;
+  if (/^169\.254\./.test(clean)) return true;
+  if (/^10\./.test(clean)) return true;
+  if (/^192\.168\./.test(clean)) return true;
+  if (/^172\.(1[6-9]|2\d|3[0-1])\./.test(clean)) return true;
+  if (/^fc|^fd|^fe80:/i.test(clean)) return true;
+  return false;
+}
+
+/** Validate a voice transcription HTTP endpoint URL. */
+export function validateVoiceEndpoint(endpoint: string, allowRemoteEndpoint = false): { url: URL; isLoopback: boolean } {
+  let parsed: URL;
+  try {
+    parsed = new URL(endpoint);
+  } catch {
+    throw new Error('VOICE_INVALID_ENDPOINT: endpoint must be a valid URL');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('VOICE_INVALID_ENDPOINT: only http:// and https:// endpoints are allowed');
+  }
+  const loopback = isLoopbackHost(parsed.hostname);
+  if (!loopback) {
+    if (!allowRemoteEndpoint) {
+      throw new Error('VOICE_REMOTE_ENDPOINT_BLOCKED: local-http endpoints are restricted to loopback (127.0.0.1/localhost/[::1]) unless allowRemoteEndpoint is enabled');
+    }
+    if (parsed.protocol !== 'https:') {
+      throw new Error('VOICE_INSECURE_REMOTE_ENDPOINT: remote voice endpoints must use https://');
+    }
+    if (isPrivateOrMetadataHost(parsed.hostname)) {
+      throw new Error('VOICE_PRIVATE_ENDPOINT_BLOCKED: remote voice endpoints cannot target private or link-local IP addresses');
+    }
+  }
+  return { url: parsed, isLoopback: loopback };
+}
+
+/** Validate a voice CLI binary path (blocks shell metacharacters, control chars, traversal, and non-voice binaries for local-cli). */
+export function validateVoiceBinaryPath(binaryPath: string, mode: 'local-cli' | 'custom-cmd'): string {
+  const trimmed = binaryPath.trim();
+  if (!trimmed || CONTROL_OR_META_RE.test(trimmed)) {
+    throw new Error('VOICE_INVALID_BINARY: binary path contains forbidden characters');
+  }
+  const segments = trimmed.split(/[\\/]/);
+  if (segments.includes('..')) {
+    throw new Error('VOICE_INVALID_BINARY: path traversal segments are not allowed');
+  }
+  if (mode === 'local-cli') {
+    const base = basename(trimmed).toLowerCase();
+    if (!ALLOWED_LOCAL_CLI_BASENAMES.has(base)) {
+      throw new Error(`VOICE_BINARY_NOT_ALLOWLISTED: "${base}" is not an allowed local-cli speech binary`);
+    }
+  }
+  return trimmed;
 }
 
 export function voiceDataDir(env: NodeJS.ProcessEnv = process.env): string {
@@ -110,6 +188,7 @@ const KNOWN_VOICE_BINARIES: Array<{ binary: string; label: string }> = [
 
 /** Probe managed venv, Homebrew/local paths, and PATH for locally installed speech-to-text CLIs. */
 export function detectLocalVoiceBinaries(env: NodeJS.ProcessEnv = process.env): DetectedVoiceBinary[] {
+  const cleanEnv = scrubEnv(env);
   return KNOWN_VOICE_BINARIES.map(item => {
     const resolved = resolveVoiceBinary(item.binary, env);
     if (resolved) {
@@ -120,6 +199,7 @@ export function detectLocalVoiceBinaries(env: NodeJS.ProcessEnv = process.env): 
         encoding: 'utf8',
         timeout: 2500,
         stdio: ['ignore', 'pipe', 'pipe'],
+        env: cleanEnv,
       });
       if (!res.error) {
         return { binary: item.binary, label: item.label, available: true };
@@ -161,19 +241,29 @@ export function tokenizeCommandTemplate(template: string): string[] {
 
 function defaultExecFile(binary: string, args: string[], timeoutMs: number): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
-    execFile(binary, args, { encoding: 'utf8', timeout: timeoutMs, maxBuffer: 10 * 1024 * 1024 }, (err, stdout, stderr) => {
-      if (err) {
-        const code = (err as NodeJS.ErrnoException).code;
-        if (code === 'ENOENT') {
-          reject(new Error(`VOICE_CLI_NOT_FOUND: "${binary}" was not found on PATH. Install it or configure a local HTTP endpoint in Settings → Voice & Dictation.`));
+    execFile(
+      binary,
+      args,
+      {
+        encoding: 'utf8',
+        timeout: timeoutMs,
+        maxBuffer: 10 * 1024 * 1024,
+        env: scrubEnv(process.env),
+      },
+      (err, stdout, stderr) => {
+        if (err) {
+          const code = (err as NodeJS.ErrnoException).code;
+          if (code === 'ENOENT') {
+            reject(new Error(`VOICE_CLI_NOT_FOUND: "${binary}" was not found on PATH. Install it or configure a local HTTP endpoint in Settings → Voice & Dictation.`));
+            return;
+          }
+          const detail = (stderr || stdout || err.message).trim().slice(0, 400);
+          reject(new Error(`VOICE_CLI_FAILED: ${detail}`));
           return;
         }
-        const detail = (stderr || stdout || err.message).trim().slice(0, 400);
-        reject(new Error(`VOICE_CLI_FAILED: ${detail}`));
-        return;
-      }
-      resolve({ stdout: stdout ?? '', stderr: stderr ?? '' });
-    });
+        resolve({ stdout: stdout ?? '', stderr: stderr ?? '' });
+      },
+    );
   });
 }
 
@@ -218,6 +308,7 @@ export async function transcribeAudio(
 
   if (engine === 'local-http') {
     const endpoint = config.endpoint?.trim() || 'http://127.0.0.1:8000/v1/audio/transcriptions';
+    const { url: parsedEndpoint, isLoopback } = validateVoiceEndpoint(endpoint, Boolean(config.allowRemoteEndpoint));
     const model = config.model?.trim() || 'nvidia/parakeet-tdt-0.6b-v2';
     const form = new FormData();
     const blob = new Blob([new Uint8Array(audio)], { type: options.mimeType || 'audio/wav' });
@@ -230,6 +321,9 @@ export async function transcribeAudio(
 
     const headers: Record<string, string> = {};
     if (config.apiKeySecret && options.secrets) {
+      if (!isLoopback && parsedEndpoint.protocol !== 'https:') {
+        throw new Error('VOICE_SECRET_INSECURE_TRANSPORT: refusing to send API secret over non-loopback HTTP');
+      }
       const secretVal = options.secrets.getSecretForTarget(config.apiKeySecret, 'voice:transcribe');
       if (secretVal) headers.Authorization = `Bearer ${secretVal}`;
     }
@@ -289,14 +383,14 @@ export async function transcribeAudio(
       if (tokens.length === 0) {
         throw new Error('VOICE_CMD_EMPTY: Command template is empty.');
       }
-      binary = tokens[0]!;
+      binary = validateVoiceBinaryPath(tokens[0]!, 'custom-cmd');
       args = tokens.slice(1);
       if (!template.includes('{file}')) {
         args.push(wavPath);
       }
     } else {
       // local-cli
-      binary = config.binaryPath?.trim() || 'whisper-cli';
+      binary = validateVoiceBinaryPath(config.binaryPath?.trim() || 'whisper-cli', 'local-cli');
       const base = binary.split(/[\\/]/).pop()?.toLowerCase() ?? binary.toLowerCase();
       if (base.includes('parakeet')) {
         args = [wavPath, '--output-format', 'txt', '--output-dir', tmpDir];

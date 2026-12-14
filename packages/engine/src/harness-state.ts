@@ -46,36 +46,49 @@ function stripFrontmatter(raw: string): { meta: Record<string, string>; body: st
   return { meta, body };
 }
 
-async function readOptional(path: string): Promise<string> {
+async function readOptional(workspace: Workspace, targetPath: string): Promise<string> {
   try {
-    return await readFile(path, 'utf8');
+    const resolved = await workspace.resolveExisting(targetPath);
+    return await readFile(resolved, 'utf8');
   } catch {
     return '';
   }
 }
 
-async function parseJsonFile(path: string): Promise<unknown> {
-  const raw = await readOptional(path);
+async function parseJsonFile(workspace: Workspace, targetPath: string): Promise<unknown> {
+  const raw = await readOptional(workspace, targetPath);
   if (!raw.trim()) return {};
   try {
     return JSON.parse(raw) as unknown;
   } catch {
-    return { error: 'invalid_json', path };
+    return { error: 'invalid_json', path: targetPath };
   }
 }
 
-async function listMarkdownEntries(dir: string): Promise<SkillIndexEntry[]> {
+async function listMarkdownEntries(workspace: Workspace, dir: string): Promise<SkillIndexEntry[]> {
+  let resolvedDir: string;
+  try {
+    resolvedDir = await workspace.resolveExisting(dir);
+  } catch {
+    return [];
+  }
   let names: string[] = [];
   try {
-    names = await readdir(dir);
+    names = await readdir(resolvedDir);
   } catch {
     return [];
   }
   const entries: SkillIndexEntry[] = [];
   for (const name of names) {
-    const skillMd = join(dir, name, 'SKILL.md');
-    const standalone = name.endsWith('.md') ? join(dir, name) : skillMd;
-    const raw = await readOptional(standalone);
+    const skillMd = join(resolvedDir, name, 'SKILL.md');
+    const standalone = name.endsWith('.md') ? join(resolvedDir, name) : skillMd;
+    let resolvedFile: string;
+    try {
+      resolvedFile = await workspace.resolveExisting(standalone);
+    } catch {
+      continue;
+    }
+    const raw = await readFile(resolvedFile, 'utf8').catch(() => '');
     if (!raw) continue;
     const { meta, body } = stripFrontmatter(raw);
     const firstLine = body.trim().split('\n')[0] ?? '';
@@ -83,7 +96,7 @@ async function listMarkdownEntries(dir: string): Promise<SkillIndexEntry[]> {
     entries.push({
       name: meta.name ?? name.replace(/\.md$/, ''),
       description,
-      path: standalone,
+      path: resolvedFile,
     });
   }
   return entries;
@@ -96,19 +109,19 @@ export async function ensureHarnessLayout(workspace: Workspace): Promise<void> {
   await mkdir(join(root, 'sessions'), { recursive: true });
   await mkdir(join(root, 'artifacts'), { recursive: true });
   const promptPath = join(root, PROMPT_FILE);
-  if (!(await readOptional(promptPath))) {
+  if (!(await readOptional(workspace, promptPath))) {
     await writeFile(promptPath, 'You are a coding agent. Prefer small, tested changes. Use tools instead of guessing file contents.\n', 'utf8');
   }
   const progressPath = join(root, PROGRESS_FILE);
-  if (!(await readOptional(progressPath))) {
+  if (!(await readOptional(workspace, progressPath))) {
     await writeFile(progressPath, '# Progress\n\nNo sessions yet.\n\nAuthoritative progress lives in `.harness/grantbound.db`; this file is a leftover scaffold.\n', 'utf8');
   }
   const memoryPath = join(root, MEMORY_FILE);
-  if (!(await readOptional(memoryPath))) {
+  if (!(await readOptional(workspace, memoryPath))) {
     await writeFile(memoryPath, `${JSON.stringify({ _deprecated: 'Authoritative memory is .harness/grantbound.db; this file is a leftover scaffold.' }, null, 2)}\n`, 'utf8');
   }
   const featuresPath = join(root, FEATURE_LIST_FILE);
-  if (!(await readOptional(featuresPath))) {
+  if (!(await readOptional(workspace, featuresPath))) {
     await writeFile(featuresPath, '[]\n', 'utf8');
   }
 }
@@ -119,10 +132,10 @@ export async function loadHarnessState(
   subject?: string,
 ): Promise<HarnessState> {
   const root = workspace.join(HARNESS_DIR);
-  const repoSkills = await listMarkdownEntries(workspace.join('skills'));
-  const harnessSkills = await listMarkdownEntries(join(root, SKILLS_DIR));
-  const fileProgress = await readOptional(join(root, PROGRESS_FILE));
-  const fileMemory = await parseJsonFile(join(root, MEMORY_FILE));
+  const repoSkills = await listMarkdownEntries(workspace, workspace.join('skills'));
+  const harnessSkills = await listMarkdownEntries(workspace, join(root, SKILLS_DIR));
+  const fileProgress = await readOptional(workspace, join(root, PROGRESS_FILE));
+  const fileMemory = await parseJsonFile(workspace, join(root, MEMORY_FILE));
   let progress = fileProgress;
   let memory = fileMemory;
   if (store && subject) {
@@ -132,13 +145,13 @@ export async function loadHarnessState(
     if (storedMemory !== undefined) memory = storedMemory;
   }
   return {
-    prompt: await readOptional(join(root, PROMPT_FILE)),
+    prompt: await readOptional(workspace, join(root, PROMPT_FILE)),
     progress,
     memory,
-    featureList: await parseJsonFile(join(root, FEATURE_LIST_FILE)),
+    featureList: await parseJsonFile(workspace, join(root, FEATURE_LIST_FILE)),
     skills: [...harnessSkills, ...repoSkills],
-    subagents: await listMarkdownEntries(join(root, AGENTS_DIR)),
-    agentsMd: await readOptional(workspace.join('AGENTS.md')),
+    subagents: await listMarkdownEntries(workspace, join(root, AGENTS_DIR)),
+    agentsMd: await readOptional(workspace, workspace.join('AGENTS.md')),
   };
 }
 

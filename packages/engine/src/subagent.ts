@@ -1,4 +1,4 @@
-import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
+import { readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { subject, type Subject } from '@grantbound/core';
 import { AGENTS_DIR, HARNESS_DIR, PROMPT_FILE } from './constants.js';
@@ -44,10 +44,6 @@ export function subagentSubject(name: string, workspaceId: string): Subject {
   return subject(subagentSubjectId(name), { role: 'subagent', name, workspaceId }, true);
 }
 
-function agentDir(workspace: Workspace, name: string): string {
-  return workspace.join(HARNESS_DIR, AGENTS_DIR, name);
-}
-
 export async function createSubagent(
   workspace: Workspace,
   opts: {
@@ -70,10 +66,9 @@ export async function createSubagent(
   if (opts.displayName !== undefined) spec.displayName = opts.displayName;
   if (opts.model !== undefined) spec.model = opts.model;
 
-  const dir = agentDir(workspace, opts.name);
-  await mkdir(dir, { recursive: true });
-  await writeFile(join(dir, SPEC_FILE), `${JSON.stringify(spec, null, 2)}\n`, 'utf8');
-  await writeFile(join(dir, PROMPT_FILE), opts.promptText, 'utf8');
+  const relDir = join(HARNESS_DIR, AGENTS_DIR, opts.name);
+  await workspace.writeText(join(relDir, SPEC_FILE), `${JSON.stringify(spec, null, 2)}\n`);
+  await workspace.writeText(join(relDir, PROMPT_FILE), opts.promptText);
   return spec;
 }
 
@@ -82,11 +77,15 @@ export async function loadSubagent(
   name: string,
 ): Promise<{ spec: SubagentSpec; prompt: string }> {
   assertValidName(name);
-  const dir = agentDir(workspace, name);
+  const relDir = join(HARNESS_DIR, AGENTS_DIR, name);
   let rawSpec: string;
   try {
-    rawSpec = await readFile(join(dir, SPEC_FILE), 'utf8');
-  } catch {
+    const specPath = await workspace.resolveExisting(join(relDir, SPEC_FILE));
+    rawSpec = await readFile(specPath, 'utf8');
+  } catch (err) {
+    if (err instanceof Error && (err.message === 'PATH_OUTSIDE_WORKSPACE' || err.message === 'PATH_SENSITIVE_HOST_DENIED')) {
+      throw err;
+    }
     throw new Error(`SUBAGENT_NOT_FOUND: ${name}`);
   }
   let spec: SubagentSpec;
@@ -95,12 +94,31 @@ export async function loadSubagent(
   } catch {
     throw new Error(`SUBAGENT_SPEC_INVALID: ${name}`);
   }
-  const prompt = await readFile(join(dir, PROMPT_FILE), 'utf8').catch(() => '');
+  if (!spec || typeof spec !== 'object' || spec.name !== name) {
+    throw new Error(`SUBAGENT_SPEC_NAME_MISMATCH: expected ${name}, got ${String((spec as { name?: unknown })?.name)}`);
+  }
+  // Ensure canonical subject id matches the directory/spec name
+  spec.id = subagentSubjectId(name);
+  let prompt = '';
+  try {
+    const promptPath = await workspace.resolveExisting(join(relDir, PROMPT_FILE));
+    prompt = await readFile(promptPath, 'utf8');
+  } catch (err) {
+    if (err instanceof Error && (err.message === 'PATH_OUTSIDE_WORKSPACE' || err.message === 'PATH_SENSITIVE_HOST_DENIED')) {
+      throw err;
+    }
+    prompt = '';
+  }
   return { spec, prompt };
 }
 
 export async function listSubagents(workspace: Workspace): Promise<SubagentSpec[]> {
-  const root = workspace.join(HARNESS_DIR, AGENTS_DIR);
+  let root: string;
+  try {
+    root = await workspace.resolveExisting(join(HARNESS_DIR, AGENTS_DIR));
+  } catch {
+    return [];
+  }
   let names: string[];
   try {
     names = await readdir(root);
@@ -111,8 +129,12 @@ export async function listSubagents(workspace: Workspace): Promise<SubagentSpec[
   for (const name of names.sort()) {
     if (!NAME_PATTERN.test(name)) continue;
     try {
-      const raw = await readFile(join(root, name, SPEC_FILE), 'utf8');
-      specs.push(JSON.parse(raw) as SubagentSpec);
+      const specPath = await workspace.resolveExisting(join(HARNESS_DIR, AGENTS_DIR, name, SPEC_FILE));
+      const raw = await readFile(specPath, 'utf8');
+      const spec = JSON.parse(raw) as SubagentSpec;
+      if (!spec || typeof spec !== 'object' || spec.name !== name) continue;
+      spec.id = subagentSubjectId(name);
+      specs.push(spec);
     } catch {
       continue;
     }

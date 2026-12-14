@@ -417,7 +417,6 @@ if (verb === 'login') {
     try {
       const pAns = (await rl.question('Provider (openai / anthropic) [openai]: ')).trim().toLowerCase();
       provider = pAns === 'anthropic' ? 'anthropic' : 'openai';
-      apiKey = (await rl.question(`API Key (${provider}): `)).trim();
       const bAns = (await rl.question('Custom Base URL (leave blank for default): ')).trim();
       if (bAns) baseUrl = bAns;
       const mAns = (await rl.question('Default Model (leave blank for default): ')).trim();
@@ -425,19 +424,24 @@ if (verb === 'login') {
     } finally {
       rl.close();
     }
+    apiKey = (await readSecretFromInput(`API Key (${provider}): `)).trim();
   }
   if (!apiKey) {
     process.stderr.write('No API key provided. Pass --api-key <key> or run interactively in a TTY.\n');
     process.exit(1);
   }
+  const effectiveProvider = provider === 'anthropic' ? 'anthropic' : 'openai';
+  const secretName = effectiveProvider === 'anthropic' ? 'ANTHROPIC_API_KEY' : 'OPENAI_API_KEY';
+  const sm = new SecretManager();
+  await sm.setSecret(secretName, apiKey, { scope: 'global', allow: [] });
   const { path } = await saveUserConfig({
-    provider: provider ?? 'openai',
-    apiKey,
+    provider: effectiveProvider,
+    apiKey: '',
     ...(baseUrl ? { baseUrl } : {}),
     ...(model ? { model } : {}),
     ...(approvalMode ? { approvalMode } : {}),
   });
-  process.stdout.write(`Saved credentials (chmod 600) to ${path}\n`);
+  process.stdout.write(`Saved ${secretName} to encrypted vault (AES-256-GCM, chmod 600) and updated ${path}\n`);
   process.exit(0);
 }
 
@@ -471,10 +475,27 @@ if (verb === 'daemon') {
   const workspaceDir = resolve(flagValue('--workspace', flagValue('-C', process.cwd())));
   const port = Number(flagValue('--port', '4110'));
   const mode = flagValue('--mode', 'ask') as ApprovalMode;
+  const noAuth = hasFlag('--no-auth');
   const binPath = isSeaRuntime
     ? (existsSync(process.execPath) ? realpathSync(process.execPath) : process.execPath)
     : fileURLToPath(import.meta.url);
-  const spec = generateDaemonSpec({ binPath, standaloneBin: isSeaRuntime, workspaceDir, port, mode });
+  const daemonToken = noAuth
+    ? undefined
+    : (optionalFlag('--token') ?? process.env.GRANTBOUND_SERVER_TOKEN ?? randomBytes(24).toString('hex'));
+  const daemonEnvPath = join(dirname(userConfigPath()), 'daemon.env');
+  const spec = generateDaemonSpec({
+    binPath,
+    standaloneBin: isSeaRuntime,
+    workspaceDir,
+    port,
+    mode,
+    noAuth,
+    ...(process.platform === 'darwin'
+      ? { authToken: daemonToken }
+      : daemonToken
+        ? { envFilePath: daemonEnvPath }
+        : {}),
+  });
 
   if (action === 'print') {
     process.stdout.write(spec.content);
@@ -486,9 +507,17 @@ if (verb === 'daemon') {
     process.exit(0);
   }
   if (action === 'install') {
+    if (daemonToken && process.platform !== 'darwin') {
+      await mkdir(dirname(daemonEnvPath), { recursive: true, mode: 0o700 });
+      await writeFile(daemonEnvPath, `GRANTBOUND_SERVER_TOKEN=${daemonToken}\n`, { encoding: 'utf8', mode: 0o600 });
+    }
     await mkdir(dirname(spec.unitPath), { recursive: true });
-    await writeFile(spec.unitPath, spec.content, 'utf8');
-    process.stdout.write(`Wrote daemon unit to ${spec.unitPath}\nActivate with:\n  ${spec.installHint}\n`);
+    await writeFile(spec.unitPath, spec.content, { encoding: 'utf8', mode: 0o600 });
+    process.stdout.write(`Wrote daemon unit to ${spec.unitPath}\n`);
+    if (daemonToken) {
+      process.stdout.write(`Auth token configured (mode 0600${process.platform !== 'darwin' ? ` in ${daemonEnvPath}` : ''}).\n`);
+    }
+    process.stdout.write(`Activate with:\n  ${spec.installHint}\n`);
     process.exit(0);
   }
   if (action === 'uninstall') {
@@ -508,13 +537,13 @@ if (verb === 'serve' || verb === 'ui') {
   const noAuth = hasFlag('--no-auth');
   const authToken = noAuth
     ? undefined
-    : (optionalFlag('--token') ?? process.env.GRANTBOUND_SERVER_TOKEN ?? (verb === 'ui' ? randomBytes(24).toString('hex') : undefined));
+    : (optionalFlag('--token') ?? process.env.GRANTBOUND_SERVER_TOKEN ?? randomBytes(24).toString('hex'));
   const staticDir = resolveGuiDistDir();
 
   const controller = await HarnessSessionController.create({
     workspaceDir,
     approvalMode: mode,
-    osSandbox: userCfg.osSandbox ?? 'off',
+    osSandbox: userCfg.osSandbox ?? 'auto',
   });
   const srv = await startHarnessServer(controller, { port, authToken, staticDir });
   const launchUrl = authToken ? `${srv.url}/?token=${authToken}` : srv.url;
@@ -523,7 +552,10 @@ if (verb === 'serve' || verb === 'ui') {
   process.stdout.write(`  MCP:       ${srv.url}/mcp\n`);
   process.stdout.write(`  Workspace: ${controller.workspace.root}\n`);
   process.stdout.write(`  Mode:      ${controller.getMode()}\n`);
-  process.stdout.write(`  Auth:      ${authToken ? 'enabled (Bearer / HttpOnly cookie)' : 'disabled (localhost-origin only)'}\n`);
+  process.stdout.write(`  Auth:      ${authToken ? 'enabled (Bearer / HttpOnly cookie)' : 'disabled (--no-auth; exact-origin only)'}\n`);
+  if (verb === 'serve' && authToken && !optionalFlag('--token') && !process.env.GRANTBOUND_SERVER_TOKEN) {
+    process.stdout.write(`  Token:     ${authToken}\n`);
+  }
   if (verb === 'ui' && !hasFlag('--no-open')) {
     openBrowser(launchUrl);
   }
@@ -536,7 +568,7 @@ if (verb === 'serve' || verb === 'ui') {
   const userCfg = await loadUserConfig();
   const workspaceDir = flagValue('--workspace', flagValue('-C', process.cwd()));
   const mode = flagValue('--mode', userCfg.approvalMode ?? 'ask') as ApprovalMode;
-  await runHarnessTui({ workspaceDir, approvalMode: mode });
+  await runHarnessTui({ workspaceDir, approvalMode: mode, osSandbox: userCfg.osSandbox ?? 'auto' });
   process.exit(0);
 } else if (verb === '-p' || verb === '--print') {
   const prompt = args[1] ?? '';
