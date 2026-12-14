@@ -164,6 +164,7 @@ export function ConnectorsPage({
       ? conn.allow.filter(a => a !== shortName && a !== fullToolId)
       : [...conn.allow, shortName];
     setBusy(`toggle-${conn.name}`);
+    setError(null);
     try {
       await onSaveConnector({
         name: conn.name,
@@ -175,6 +176,8 @@ export function ConnectorsPage({
         description: conn.description,
         isEdit: true,
       });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update connector tools');
     } finally {
       setBusy(null);
     }
@@ -192,9 +195,16 @@ export function ConnectorsPage({
             type="button"
             className="btn subtle"
             disabled={busy === 'reload'}
-            onClick={() => {
+            onClick={async () => {
+              setError(null);
               setBusy('reload');
-              void onReloadConnectors().finally(() => setBusy(null));
+              try {
+                await onReloadConnectors();
+              } catch (err) {
+                setError(err instanceof Error ? err.message : 'Failed to refresh connectors');
+              } finally {
+                setBusy(null);
+              }
             }}
           >
             <RefreshIcon size={14} /> Refresh All
@@ -207,6 +217,7 @@ export function ConnectorsPage({
 
       <div className="page-scroll">
         <div className="page-inner">
+          {error && !formOpen && <div className="alert-error">{error}</div>}
           <div className="callout-info">
             <ShieldIcon size={16} />
             <div>
@@ -350,9 +361,16 @@ export function ConnectorsPage({
                         type="button"
                         className="btn subtle"
                         disabled={busy === `test-${conn.name}`}
-                        onClick={() => {
+                        onClick={async () => {
+                          setError(null);
                           setBusy(`test-${conn.name}`);
-                          void onTestConnector(conn.name).finally(() => setBusy(null));
+                          try {
+                            await onTestConnector(conn.name);
+                          } catch (err) {
+                            setError(err instanceof Error ? err.message : `Failed to test connector "${conn.name}"`);
+                          } finally {
+                            setBusy(null);
+                          }
                         }}
                       >
                         <RefreshIcon size={12} /> Test
@@ -363,7 +381,14 @@ export function ConnectorsPage({
                       <button
                         type="button"
                         className="btn danger-outline"
-                        onClick={() => void onDeleteConnector(conn.name)}
+                        onClick={async () => {
+                          setError(null);
+                          try {
+                            await onDeleteConnector(conn.name);
+                          } catch (err) {
+                            setError(err instanceof Error ? err.message : `Failed to delete connector "${conn.name}"`);
+                          }
+                        }}
                       >
                         <TrashIcon size={12} />
                       </button>

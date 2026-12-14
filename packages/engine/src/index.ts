@@ -44,8 +44,10 @@ export { SessionLog, nowIso, type SessionEvent } from './session.js';
 export { ensureHarnessLayout, loadHarnessState, skillCatalogText, type HarnessState, type SkillIndexEntry } from './harness-state.js';
 export {
   createModel,
+  resolveModelConfig,
   stripReasoning,
   createToolNameCodec,
+  type ModelConfig,
   type LanguageModel,
   type ToolSpec,
   type AssistantTurn,

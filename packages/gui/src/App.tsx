@@ -1,10 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { apiFetch, apiJson, basenamePath, eventsToFeed, summarizeToolAction } from './api';
+import { apiJson, basenamePath, eventsToFeed, summarizeToolAction } from './api';
 import { ChatView } from './components/ChatView';
 import { ConnectorsPage } from './components/ConnectorsPage';
 import { MemoriesPage } from './components/MemoriesPage';
 import { SettingsPage } from './components/SettingsPage';
 import { Sidebar } from './components/Sidebar';
+import { WorkspaceModal, type WorkspaceModalMode } from './components/WorkspaceModal';
 import type { AgentViewDto, AuthorizedViewDto } from './grantbound-renderer';
 import type {
   AllowlistRuleDto,
@@ -42,6 +43,16 @@ export function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [nav, setNav] = useState<NavSection>('chat');
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('general');
+  const [workspaceModal, setWorkspaceModal] = useState<WorkspaceModalMode | null>(null);
+
+  // Auth & global banners
+  const [authNeeded, setAuthNeeded] = useState(false);
+  const [tokenInput, setTokenInput] = useState('');
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [authSubmitting, setAuthSubmitting] = useState(false);
+  const [sseEpoch, setSseEpoch] = useState(0);
+  const [globalError, setGlobalError] = useState<string | null>(null);
+  const [globalNotice, setGlobalNotice] = useState<string | null>(null);
 
   // Core workspace data
   const [health, setHealth] = useState<HealthDto | null>(null);
@@ -80,6 +91,24 @@ export function App() {
 
   const activeSessionRef = useRef<string | null>(null);
   activeSessionRef.current = activeSessionId;
+  const streamingTextRef = useRef('');
+  streamingTextRef.current = streamingText;
+  const userInteractedRef = useRef(false);
+  const noticeTimerRef = useRef<number | null>(null);
+
+  const flashNotice = useCallback((msg: string) => {
+    setGlobalNotice(msg);
+    if (noticeTimerRef.current) window.clearTimeout(noticeTimerRef.current);
+    noticeTimerRef.current = window.setTimeout(() => setGlobalNotice(null), 3200);
+  }, []);
+
+  const reportError = useCallback((err: unknown, fallback: string) => {
+    const message = err instanceof Error ? err.message : fallback;
+    if (message.toLowerCase().includes('unauthorized')) {
+      setAuthNeeded(true);
+    }
+    setGlobalError(message);
+  }, []);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
@@ -108,8 +137,22 @@ export function App() {
     const sid = sessionOverride !== undefined ? sessionOverride : activeSessionRef.current;
     const viewQuery = sid ? `/api/view?sessionId=${encodeURIComponent(sid)}` : '/api/view';
 
+    let h: HealthDto;
+    try {
+      h = await apiJson<HealthDto>('/api/health');
+    } catch (err) {
+      setGlobalError(err instanceof Error ? `Cannot reach Grantbound Studio server: ${err.message}` : 'Cannot reach Grantbound Studio server');
+      return null;
+    }
+
+    setHealth(h);
+    if (h.authRequired && h.authenticated === false) {
+      setAuthNeeded(true);
+      return { health: h, sessions: [] as SessionSummaryDto[], receipts: [] as ReceiptDto[] };
+    }
+    setAuthNeeded(false);
+
     const [
-      h,
       cfg,
       sessRes,
       v,
@@ -128,7 +171,6 @@ export function App() {
       inst,
       sub,
     ] = await Promise.all([
-      apiJson<HealthDto>('/api/health'),
       apiJson<StudioSettingsDto>('/api/config').catch(() => null),
       apiJson<{ sessions: SessionSummaryDto[] }>('/api/sessions').catch(() => ({ sessions: [] })),
       apiJson<AuthorizedViewDto>(viewQuery).catch(() => null),
@@ -151,17 +193,18 @@ export function App() {
       apiJson<{ subagents: SubagentDto[] }>('/api/subagents').catch(() => ({ subagents: [] })),
     ]);
 
-    setHealth(h);
     if (cfg) {
       setSettings(cfg);
       if (cfg.config.theme === 'dark' || cfg.config.theme === 'light') {
         setTheme(cfg.config.theme);
       }
       if (!sid) {
-        setDraftMode(prev => prev || cfg.defaultMode || h.mode);
+        setDraftMode(cfg.defaultMode || h.mode);
       }
     }
-    setSessions(sessRes.sessions ?? []);
+    const nextSessions = sessRes.sessions ?? [];
+    const nextReceipts = r.receipts ?? [];
+    setSessions(nextSessions);
     setCoderView(v);
     setHumanView(hv);
     setAllowlistRules(al.rules ?? []);
@@ -178,7 +221,7 @@ export function App() {
         description: `${pol.effect} on ${pol.resource.id}`,
       })),
     );
-    setReceipts((r.receipts ?? []).slice().reverse());
+    setReceipts(nextReceipts.slice().reverse());
     setResources(res.resources ?? []);
     setDelegations(d.delegations ?? []);
     setViews(vw.views ?? []);
@@ -189,44 +232,75 @@ export function App() {
     setMemorySnapshot(mem);
     setInstructions(inst);
     setSubagents(sub.subagents ?? []);
+
+    return { health: h, sessions: nextSessions, receipts: nextReceipts };
   }, []);
 
   const loadSession = useCallback(async (sessionId: string, knownReversible?: Set<string>) => {
-    const detail = await apiJson<SessionDetailDto>(`/api/sessions/${encodeURIComponent(sessionId)}`);
-    setActiveSessionId(sessionId);
-    setSessionTitle(detail.title || 'New Chat');
-    setChatMode(detail.approvalMode);
+    try {
+      const detail = await apiJson<SessionDetailDto>(`/api/sessions/${encodeURIComponent(sessionId)}`);
+      activeSessionRef.current = sessionId;
+      setActiveSessionId(sessionId);
+      setSessionTitle(detail.title || 'New Chat');
+      setChatMode(detail.approvalMode);
+      streamingTextRef.current = '';
+      setStreamingText('');
+      setStreamingReasoning('');
+      setFeed(eventsToFeed(detail.events, knownReversible ?? reversibleIdsRef.current));
+      setNav('chat');
+      const v = await apiJson<AuthorizedViewDto>(`/api/view?sessionId=${encodeURIComponent(sessionId)}`).catch(() => null);
+      if (v) setCoderView(v);
+    } catch (err) {
+      reportError(err, 'Failed to load chat session');
+    }
+  }, [reportError]);
+
+  const resetForWorkspaceSwitch = useCallback(async (notice?: string) => {
+    activeSessionRef.current = null;
+    streamingTextRef.current = '';
+    setActiveSessionId(null);
+    setSessionTitle('New Chat');
+    setFeed([]);
     setStreamingText('');
     setStreamingReasoning('');
-    setFeed(eventsToFeed(detail.events, knownReversible ?? reversibleIdsRef.current));
+    setRunningSessions(new Set());
+    setApprovals([]);
+    setViews([]);
+    setGlobalError(null);
     setNav('chat');
-    // Refresh AuthorizedView scoped to this chat
-    const v = await apiJson<AuthorizedViewDto>(`/api/view?sessionId=${encodeURIComponent(sessionId)}`).catch(() => null);
-    if (v) setCoderView(v);
-  }, []);
+
+    const snap = await refreshAll(null);
+    if (snap?.health) {
+      setDraftMode(snap.health.mode);
+      setChatMode(snap.health.mode);
+    }
+    const first = snap?.sessions[0];
+    if (first) {
+      const revSet = new Set(
+        (snap?.receipts ?? []).filter(r => r.reversibleBy && r.status === 'succeeded').map(r => r.id),
+      );
+      await loadSession(first.runId, revSet);
+    }
+    if (notice) flashNotice(notice);
+  }, [flashNotice, loadSession, refreshAll]);
 
   // Initial load + SSE event stream
   useEffect(() => {
     let mounted = true;
     void (async () => {
-      await refreshAll(null);
-      if (!mounted) return;
-      const [h, sessRes, recRes] = await Promise.all([
-        apiJson<HealthDto>('/api/health').catch(() => null),
-        apiJson<{ sessions: SessionSummaryDto[] }>('/api/sessions').catch(() => ({ sessions: [] })),
-        apiJson<{ receipts: ReceiptDto[] }>('/api/receipts').catch(() => ({ receipts: [] })),
-      ]);
-      if (!mounted) return;
-      if (h) {
-        setDraftMode(h.mode);
-        setChatMode(h.mode);
-      }
-      const first = (sessRes.sessions ?? [])[0];
-      if (first) {
-        const revSet = new Set(
-          (recRes.receipts ?? []).filter(r => r.reversibleBy && r.status === 'succeeded').map(r => r.id),
-        );
-        await loadSession(first.runId, revSet);
+      const snap = await refreshAll(null);
+      if (!mounted || !snap) return;
+      if (snap.health.authRequired && snap.health.authenticated === false) return;
+      if (!userInteractedRef.current) {
+        setDraftMode(snap.health.mode);
+        setChatMode(snap.health.mode);
+        const first = snap.sessions[0];
+        if (first && !activeSessionRef.current) {
+          const revSet = new Set(
+            snap.receipts.filter(r => r.reversibleBy && r.status === 'succeeded').map(r => r.id),
+          );
+          await loadSession(first.runId, revSet);
+        }
       }
     })();
 
@@ -236,27 +310,49 @@ export function App() {
         const msg = JSON.parse(ev.data);
         const currentSid = activeSessionRef.current;
 
-        if (msg.type === 'session_started' && msg.sessionId) {
+        if (msg.type === 'workspace_changed') {
+          void resetForWorkspaceSwitch(msg.workspaceName ? `Opened ${msg.workspaceName}` : undefined);
+        } else if (msg.type === 'session_started' && msg.sessionId) {
           setRunningSessions(prev => new Set(prev).add(msg.sessionId));
           if (msg.sessionId === currentSid && msg.mode) {
             setChatMode(msg.mode as ApprovalMode);
           }
         } else if (msg.type === 'text_delta' && msg.sessionId === currentSid) {
+          streamingTextRef.current += msg.text;
           setStreamingText(prev => prev + msg.text);
         } else if (msg.type === 'reasoning_delta' && msg.sessionId === currentSid) {
           setStreamingReasoning(prev => prev + msg.text);
         } else if (msg.type === 'tool_start' && msg.sessionId === currentSid) {
-          setFeed(prev => [
-            ...prev,
-            {
-              id: `tool-${msg.callId}`,
-              kind: 'tool',
-              text: summarizeToolAction(msg.name, msg.arguments),
-              toolName: msg.name,
-              toolArgs: msg.arguments,
-              toolStatus: 'running',
-            },
-          ]);
+          // Commit any assistant text emitted prior to this tool call so multi-turn text is preserved
+          const pendingText = streamingTextRef.current.trim();
+          if (pendingText) {
+            streamingTextRef.current = '';
+            setStreamingText('');
+            setFeed(prev => [
+              ...prev,
+              { id: `pre-tool-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, kind: 'assistant', text: pendingText },
+              {
+                id: `tool-${msg.callId}`,
+                kind: 'tool',
+                text: summarizeToolAction(msg.name, msg.arguments),
+                toolName: msg.name,
+                toolArgs: msg.arguments,
+                toolStatus: 'running',
+              },
+            ]);
+          } else {
+            setFeed(prev => [
+              ...prev,
+              {
+                id: `tool-${msg.callId}`,
+                kind: 'tool',
+                text: summarizeToolAction(msg.name, msg.arguments),
+                toolName: msg.name,
+                toolArgs: msg.arguments,
+                toolStatus: 'running',
+              },
+            ]);
+          }
         } else if (msg.type === 'tool_end') {
           if (msg.sessionId === currentSid) {
             setFeed(prev => {
@@ -308,10 +404,14 @@ export function App() {
             });
           }
           if (msg.sessionId === currentSid) {
+            const finalText = (typeof msg.result?.text === 'string' && msg.result.text.trim())
+              ? msg.result.text
+              : streamingTextRef.current.trim();
+            streamingTextRef.current = '';
             setStreamingText('');
             setStreamingReasoning('');
-            if (msg.result?.text) {
-              setFeed(prev => [...prev, { id: `fin-${Date.now()}`, kind: 'assistant', text: msg.result.text }]);
+            if (finalText) {
+              setFeed(prev => [...prev, { id: `fin-${Date.now()}`, kind: 'assistant', text: finalText }]);
             }
           }
           void refreshAll();
@@ -324,6 +424,7 @@ export function App() {
             });
           }
           if (!msg.sessionId || msg.sessionId === currentSid) {
+            streamingTextRef.current = '';
             setStreamingText('');
             setStreamingReasoning('');
             setFeed(prev => [...prev, { id: `err-${Date.now()}`, kind: 'error', text: msg.message }]);
@@ -337,11 +438,88 @@ export function App() {
       mounted = false;
       es.close();
     };
-  }, [refreshAll, loadSession]);
+  }, [refreshAll, loadSession, resetForWorkspaceSwitch, sseEpoch]);
 
-  // Actions
+  // Unlock session with token if browser opened without /?token=...
+  const handleUnlockSession = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = tokenInput.trim();
+    if (!trimmed) return;
+    setAuthSubmitting(true);
+    setAuthError(null);
+    try {
+      await apiJson('/api/auth/session', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ token: trimmed }),
+      });
+      setTokenInput('');
+      setAuthNeeded(false);
+      setGlobalError(null);
+      setSseEpoch(n => n + 1);
+      await refreshAll(null);
+      flashNotice('Session unlocked.');
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Invalid session token');
+    } finally {
+      setAuthSubmitting(false);
+    }
+  };
+
+  // Workspace switching & project creation
+  const handleSwitchWorkspace = async (path: string, options?: { create?: boolean }) => {
+    setGlobalError(null);
+    const res = await apiJson<{ workspace: string; workspaceName: string }>('/api/workspace/switch', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ path, create: options?.create }),
+    });
+    await resetForWorkspaceSwitch(`Opened ${res.workspaceName}`);
+  };
+
+  const handleCreateProject = async (payload: { parentDir: string; name: string; initGit: boolean }) => {
+    setGlobalError(null);
+    const res = await apiJson<{ workspace: string; workspaceName: string; gitInitialized?: boolean }>('/api/workspace/create', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    await resetForWorkspaceSwitch(
+      res.gitInitialized
+        ? `Created project ${res.workspaceName} (git initialized)`
+        : `Created project ${res.workspaceName}`,
+    );
+  };
+
+  const handleOpenFolder = () => {
+    if (window.grantboundDesktop?.openWorkspace) {
+      void window.grantboundDesktop.openWorkspace().then(
+        res => {
+          if (res && !res.canceled && res.workspace) {
+            void resetForWorkspaceSwitch(`Opened ${basenamePath(res.workspace)}`);
+          }
+        },
+        err => reportError(err, 'Failed to open folder'),
+      );
+      return;
+    }
+    setWorkspaceModal('open');
+  };
+
+  const handleNewProject = () => {
+    setWorkspaceModal('create');
+  };
+
+  const handleSwitchWorkspaceFromSidebar = (dir: string) => {
+    void handleSwitchWorkspace(dir).catch(err => reportError(err, `Failed to switch to ${dir}`));
+  };
+
+  // Chat Actions
   const handleNewChat = () => {
+    userInteractedRef.current = true;
     const defaultM = settings?.defaultMode ?? health?.mode ?? 'ask';
+    activeSessionRef.current = null;
+    streamingTextRef.current = '';
     setActiveSessionId(null);
     setSessionTitle('New Chat');
     setDraftMode(defaultM);
@@ -353,42 +531,71 @@ export function App() {
   };
 
   const handleSendPrompt = async (trimmed: string) => {
+    userInteractedRef.current = true;
+    setGlobalError(null);
+    const effectiveMode: ApprovalMode = activeSessionId ? chatMode : draftMode;
     let targetSessionId = activeSessionId;
-    if (!targetSessionId) {
-      const created = await apiJson<{ session: { runId: string; approvalMode?: ApprovalMode } }>('/api/sessions/new', {
+    let appendedUserBubble = false;
+
+    try {
+      if (!targetSessionId) {
+        const created = await apiJson<{ session: { runId: string; approvalMode?: ApprovalMode } }>('/api/sessions/new', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            title: trimmed.replace(/\s+/g, ' ').slice(0, 72),
+            approvalMode: effectiveMode,
+          }),
+        });
+        targetSessionId = created.session.runId;
+        activeSessionRef.current = targetSessionId;
+        setActiveSessionId(targetSessionId);
+        setSessionTitle(trimmed.replace(/\s+/g, ' ').slice(0, 72));
+        setChatMode(created.session.approvalMode ?? effectiveMode);
+      }
+
+      setFeed(prev => [...prev, { id: `u-${Date.now()}`, kind: 'user', text: trimmed }]);
+      appendedUserBubble = true;
+      setRunningSessions(prev => new Set(prev).add(targetSessionId!));
+
+      await apiJson(`/api/sessions/${encodeURIComponent(targetSessionId)}/message`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          title: trimmed.replace(/\s+/g, ' ').slice(0, 72),
-          approvalMode: draftMode,
-        }),
+        body: JSON.stringify({ prompt: trimmed, approvalMode: effectiveMode }),
       });
-      targetSessionId = created.session.runId;
-      activeSessionRef.current = targetSessionId;
-      setActiveSessionId(targetSessionId);
-      setSessionTitle(trimmed.replace(/\s+/g, ' ').slice(0, 72));
-      setChatMode(created.session.approvalMode ?? draftMode);
+      void refreshAll(targetSessionId);
+    } catch (err) {
+      if (targetSessionId) {
+        setRunningSessions(prev => {
+          const next = new Set(prev);
+          next.delete(targetSessionId!);
+          return next;
+        });
+      }
+      const message = err instanceof Error ? err.message : 'Failed to send message';
+      if (message.toLowerCase().includes('unauthorized')) {
+        setAuthNeeded(true);
+      }
+      setGlobalError(message);
+      setFeed(prev => [...prev, { id: `err-${Date.now()}`, kind: 'error', text: message }]);
+      if (!appendedUserBubble) {
+        throw err;
+      }
     }
-
-    setFeed(prev => [...prev, { id: `u-${Date.now()}`, kind: 'user', text: trimmed }]);
-    setRunningSessions(prev => new Set(prev).add(targetSessionId!));
-
-    await apiFetch(`/api/sessions/${encodeURIComponent(targetSessionId)}/message`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ prompt: trimmed, approvalMode: chatMode }),
-    });
-    void refreshAll(targetSessionId);
   };
 
   const handleCancelRun = async () => {
     if (!activeSessionId) return;
-    await apiFetch(`/api/sessions/${encodeURIComponent(activeSessionId)}/cancel`, { method: 'POST' });
-    setRunningSessions(prev => {
-      const next = new Set(prev);
-      next.delete(activeSessionId);
-      return next;
-    });
+    try {
+      await apiJson(`/api/sessions/${encodeURIComponent(activeSessionId)}/cancel`, { method: 'POST' });
+      setRunningSessions(prev => {
+        const next = new Set(prev);
+        next.delete(activeSessionId);
+        return next;
+      });
+    } catch (err) {
+      reportError(err, 'Failed to stop run');
+    }
   };
 
   const handleChangeChatMode = async (mode: ApprovalMode) => {
@@ -397,38 +604,55 @@ export function App() {
       setDraftMode(mode);
       return;
     }
-    await apiJson(`/api/sessions/${encodeURIComponent(activeSessionId)}`, {
-      method: 'PATCH',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ approvalMode: mode }),
-    });
-    await refreshAll(activeSessionId);
+    try {
+      await apiJson(`/api/sessions/${encodeURIComponent(activeSessionId)}`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ approvalMode: mode }),
+      });
+      await refreshAll(activeSessionId);
+    } catch (err) {
+      reportError(err, 'Failed to change approval mode');
+    }
   };
 
   const handleRenameSession = async (sessionId: string, title: string) => {
-    await apiJson(`/api/sessions/${encodeURIComponent(sessionId)}`, {
-      method: 'PATCH',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ title }),
-    });
-    if (sessionId === activeSessionId) setSessionTitle(title);
-    await refreshAll();
+    try {
+      await apiJson(`/api/sessions/${encodeURIComponent(sessionId)}`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ title }),
+      });
+      if (sessionId === activeSessionId) setSessionTitle(title);
+      await refreshAll();
+    } catch (err) {
+      reportError(err, 'Failed to rename chat');
+    }
   };
 
   const handleForkSession = async (sessionId: string) => {
-    const res = await apiJson<{ sessionId: string }>(`/api/sessions/${encodeURIComponent(sessionId)}/fork`, {
-      method: 'POST',
-    });
-    await refreshAll(res.sessionId);
-    await loadSession(res.sessionId);
+    try {
+      const res = await apiJson<{ sessionId: string }>(`/api/sessions/${encodeURIComponent(sessionId)}/fork`, {
+        method: 'POST',
+      });
+      await refreshAll(res.sessionId);
+      await loadSession(res.sessionId);
+      flashNotice('Forked chat.');
+    } catch (err) {
+      reportError(err, 'Failed to fork chat');
+    }
   };
 
   const handleDeleteSession = async (sessionId: string) => {
-    await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' });
-    if (sessionId === activeSessionId) {
-      handleNewChat();
+    try {
+      await apiJson(`/api/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' });
+      if (sessionId === activeSessionId) {
+        handleNewChat();
+      }
+      await refreshAll();
+    } catch (err) {
+      reportError(err, 'Failed to delete chat');
     }
-    await refreshAll();
   };
 
   const handleResolveApproval = async (
@@ -440,34 +664,47 @@ export function App() {
       pathPrefix?: string;
     },
   ) => {
-    await apiFetch(`/api/approvals/${requestId}`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-    // Reload active chat mode in case "Always allow" transitioned strict `ask` -> `allowlist`
-    if (activeSessionId) {
-      const detail = await apiJson<SessionDetailDto>(`/api/sessions/${encodeURIComponent(activeSessionId)}`).catch(() => null);
-      if (detail) setChatMode(detail.approvalMode);
+    try {
+      await apiJson(`/api/approvals/${encodeURIComponent(requestId)}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      // Reload active chat mode in case "Always allow" transitioned strict `ask` -> `allowlist`
+      if (activeSessionId) {
+        const detail = await apiJson<SessionDetailDto>(`/api/sessions/${encodeURIComponent(activeSessionId)}`).catch(() => null);
+        if (detail) setChatMode(detail.approvalMode);
+      }
+      await refreshAll();
+    } catch (err) {
+      reportError(err, 'Failed to submit approval decision');
     }
-    await refreshAll();
   };
 
   const handleReverseReceipt = async (receiptId: string) => {
-    await apiFetch(`/api/receipts/${encodeURIComponent(receiptId)}/reverse`, { method: 'POST' });
-    setFeed(prev =>
-      prev.map(item => (item.receiptId === receiptId ? { ...item, reversible: false } : item)),
-    );
-    await refreshAll();
+    try {
+      await apiJson(`/api/receipts/${encodeURIComponent(receiptId)}/reverse`, { method: 'POST' });
+      setFeed(prev =>
+        prev.map(item => (item.receiptId === receiptId ? { ...item, reversible: false } : item)),
+      );
+      await refreshAll();
+      flashNotice('Change undone via Grantbound checkpoint.');
+    } catch (err) {
+      reportError(err, 'Failed to undo change');
+    }
   };
 
   const handleRunViewAction = async (capability: string, input: Record<string, unknown>, actionToken?: string) => {
-    await apiFetch('/api/actions', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ capability, input, actionToken }),
-    });
-    await refreshAll();
+    try {
+      await apiJson('/api/actions', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ capability, input, actionToken }),
+      });
+      await refreshAll();
+    } catch (err) {
+      reportError(err, `Failed to execute ${capability}`);
+    }
   };
 
   // Allowlist CRUD
@@ -505,7 +742,7 @@ export function App() {
   };
 
   const handleDeleteAllowlistRule = async (id: string) => {
-    await apiFetch(`/api/allowlist/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    await apiJson(`/api/allowlist/${encodeURIComponent(id)}`, { method: 'DELETE' });
     await refreshAll();
   };
 
@@ -532,7 +769,7 @@ export function App() {
   };
 
   const handleDeleteConnector = async (name: string) => {
-    await apiFetch(`/api/connectors/${encodeURIComponent(name)}`, { method: 'DELETE' });
+    await apiJson(`/api/connectors/${encodeURIComponent(name)}`, { method: 'DELETE' });
     await refreshAll();
   };
 
@@ -586,7 +823,7 @@ export function App() {
   };
 
   const handleDeleteSecret = async (name: string, scope: 'workspace' | 'global') => {
-    await apiFetch(`/api/secrets/${encodeURIComponent(name)}?scope=${scope}`, { method: 'DELETE' });
+    await apiJson(`/api/secrets/${encodeURIComponent(name)}?scope=${scope}`, { method: 'DELETE' });
     await refreshAll();
   };
 
@@ -600,7 +837,7 @@ export function App() {
   };
 
   const handleDeleteVar = async (name: string, scope: 'workspace' | 'global') => {
-    await apiFetch(`/api/vars/${encodeURIComponent(name)}?scope=${scope}`, { method: 'DELETE' });
+    await apiJson(`/api/vars/${encodeURIComponent(name)}?scope=${scope}`, { method: 'DELETE' });
     await refreshAll();
   };
 
@@ -634,16 +871,60 @@ export function App() {
           void installEvent.prompt().then(() => setInstallEvent(null));
         }}
         onNewChat={handleNewChat}
-        onSelectSession={id => void loadSession(id)}
+        onSelectSession={id => {
+          userInteractedRef.current = true;
+          void loadSession(id);
+        }}
         onRenameSession={handleRenameSession}
         onForkSession={handleForkSession}
         onDeleteSession={handleDeleteSession}
         onSelectNav={next => setNav(next)}
-        onOpenFolder={window.grantboundDesktop?.openWorkspace ? () => void window.grantboundDesktop?.openWorkspace?.() : undefined}
-        onSwitchWorkspace={window.grantboundDesktop?.switchWorkspace ? dir => void window.grantboundDesktop?.switchWorkspace?.(dir) : undefined}
+        onOpenFolder={handleOpenFolder}
+        onNewProject={handleNewProject}
+        onSwitchWorkspace={handleSwitchWorkspaceFromSidebar}
       />
 
       <main className="studio-main">
+        {authNeeded && (
+          <form className="studio-banner warn" onSubmit={e => void handleUnlockSession(e)}>
+            <div className="studio-banner-text">
+              <strong>Session authentication required.</strong>{' '}
+              <span>Reopen Studio from the launch URL printed in your terminal, or paste the session token below.</span>
+              {authError && <span className="studio-banner-err"> ({authError})</span>}
+            </div>
+            <div className="row-actions">
+              <input
+                type="password"
+                value={tokenInput}
+                onChange={e => setTokenInput(e.target.value)}
+                placeholder="Paste session token"
+                className="banner-token-input"
+              />
+              <button type="submit" className="btn primary" disabled={authSubmitting || !tokenInput.trim()}>
+                {authSubmitting ? 'Unlocking…' : 'Unlock'}
+              </button>
+            </div>
+          </form>
+        )}
+
+        {globalError && !authNeeded && (
+          <div className="studio-banner err" role="alert">
+            <span className="studio-banner-text">{globalError}</span>
+            <button type="button" className="btn subtle" onClick={() => setGlobalError(null)}>
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        {globalNotice && !globalError && (
+          <div className="studio-banner ok" role="status">
+            <span className="studio-banner-text">{globalNotice}</span>
+            <button type="button" className="btn subtle" onClick={() => setGlobalNotice(null)}>
+              Dismiss
+            </button>
+          </div>
+        )}
+
         {nav === 'chat' && (
           <ChatView
             workspaceName={workspaceName}
@@ -727,7 +1008,9 @@ export function App() {
             secrets={secrets}
             vars={vars}
             onUpdateSettings={handleUpdateSettings}
-            onRefreshSettings={() => refreshAll()}
+            onRefreshSettings={async () => {
+              await refreshAll();
+            }}
             onCreateAllowlistRule={handleCreateAllowlistRule}
             onUpdateAllowlistRule={handleUpdateAllowlistRule}
             onDeleteAllowlistRule={handleDeleteAllowlistRule}
@@ -737,42 +1020,44 @@ export function App() {
             onDeleteVar={handleDeleteVar}
             onReverseReceipt={handleReverseReceipt}
             onAddPolicy={async (policy, persist) => {
-              const res = await apiFetch('/api/policies', {
+              await apiJson('/api/policies', {
                 method: 'POST',
                 headers: { 'content-type': 'application/json' },
                 body: JSON.stringify({ policy, persist }),
               });
-              if (!res.ok) {
-                const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` })) as { error?: string };
-                throw new Error(err.error ?? `HTTP ${res.status}`);
-              }
               await refreshAll();
             }}
             onRemovePolicy={async id => {
-              await apiFetch(`/api/policies/${encodeURIComponent(id)}`, { method: 'DELETE' });
+              await apiJson(`/api/policies/${encodeURIComponent(id)}`, { method: 'DELETE' });
               await refreshAll();
             }}
             onRestorePolicy={async id => {
-              const res = await apiFetch(`/api/policies/${encodeURIComponent(id)}/restore`, { method: 'POST' });
-              if (!res.ok) {
-                const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` })) as { error?: string };
-                throw new Error(err.error ?? `HTTP ${res.status}`);
-              }
+              await apiJson(`/api/policies/${encodeURIComponent(id)}/restore`, { method: 'POST' });
               await refreshAll();
             }}
             onRestoreDefaultPolicies={async () => {
-              const res = await apiFetch('/api/policies/restore-defaults', { method: 'POST' });
-              const data = await res.json().catch(() => ({ restored: 0 })) as { restored?: number };
+              const data = await apiJson<{ restored?: number }>('/api/policies/restore-defaults', { method: 'POST' });
               await refreshAll();
               return data.restored ?? 0;
             }}
             onRevokeDelegation={async id => {
-              await apiFetch(`/api/delegations/${encodeURIComponent(id)}`, { method: 'DELETE' });
+              await apiJson(`/api/delegations/${encodeURIComponent(id)}`, { method: 'DELETE' });
               await refreshAll();
             }}
           />
         )}
       </main>
+
+      {workspaceModal && (
+        <WorkspaceModal
+          mode={workspaceModal}
+          currentWorkspace={workspacePath}
+          onChangeMode={setWorkspaceModal}
+          onClose={() => setWorkspaceModal(null)}
+          onSwitchWorkspace={handleSwitchWorkspace}
+          onCreateProject={handleCreateProject}
+        />
+      )}
     </div>
   );
 }

@@ -149,6 +149,22 @@ export interface HealthDto {
   workspace: string;
   mode: ApprovalMode;
   policyVersion: string;
+  authRequired?: boolean;
+  authenticated?: boolean;
+}
+
+export interface BrowseEntryDto {
+  name: string;
+  path: string;
+  isGitRepo: boolean;
+  hasHarness: boolean;
+}
+
+export interface BrowseDirResponseDto {
+  dir: string;
+  parent: string | null;
+  home: string;
+  entries: BrowseEntryDto[];
 }
 
 export interface SessionSummaryDto {
@@ -372,8 +388,9 @@ export interface FeedItem {
 
 export interface DesktopBridge {
   platform?: string;
-  openWorkspace?: () => Promise<void>;
-  switchWorkspace?: (workspaceDir: string) => Promise<void>;
+  openWorkspace?: () => Promise<{ canceled?: boolean; workspace?: string } | void>;
+  switchWorkspace?: (workspaceDir: string) => Promise<{ workspace?: string } | void>;
+  pickDirectory?: (title?: string) => Promise<string | null>;
 }
 
 export interface BeforeInstallPromptEvent extends Event {

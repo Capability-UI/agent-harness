@@ -9,9 +9,12 @@ self.addEventListener('activate', event => {
 });
 
 self.addEventListener('fetch', event => {
-  const url = new URL(event.request.url);
+  const req = event.request;
+  if (req.method !== 'GET' || req.mode === 'navigate') {
+    return;
+  }
+  const url = new URL(req.url);
   if (url.pathname.startsWith('/api/') || url.pathname === '/mcp') {
     return;
   }
-  event.respondWith(fetch(event.request));
 });
