@@ -17,11 +17,18 @@ function isInsideOrEqual(candidate: string, base: string): boolean {
   return rel === '' || (!isAbsolute(rel) && rel.split(sep)[0] !== '..');
 }
 
+const sensitiveDirsCache = new Map<string, string[]>();
+
 /** Sensitive host directories that agent workspace operations must never read or write. */
 export function getSensitiveHostDirs(env: NodeJS.ProcessEnv = process.env): string[] {
   const home = homedir();
+  const cfgDir = userConfigDir(env);
+  const cacheKey = `${home}\0${cfgDir}`;
+  const cached = sensitiveDirsCache.get(cacheKey);
+  if (cached) return cached;
+
   const dirs = [
-    userConfigDir(env),
+    cfgDir,
     join(home, '.ssh'),
     join(home, '.aws'),
     join(home, '.gnupg'),
@@ -31,15 +38,26 @@ export function getSensitiveHostDirs(env: NodeJS.ProcessEnv = process.env): stri
     out.add(resolve(d));
     out.add(canonicalSync(d));
   }
-  return [...out];
+  const result = [...out];
+  if (sensitiveDirsCache.size > 32) sensitiveDirsCache.clear();
+  sensitiveDirsCache.set(cacheKey, result);
+  return result;
 }
 
 export function isSensitiveHostPath(absPath: string, env: NodeJS.ProcessEnv = process.env): boolean {
   const resolved = resolve(absPath);
-  const canon = canonicalSync(absPath);
-  for (const dir of getSensitiveHostDirs(env)) {
-    if (isInsideOrEqual(resolved, dir) || isInsideOrEqual(canon, dir)) {
+  const sensitiveDirs = getSensitiveHostDirs(env);
+  for (const dir of sensitiveDirs) {
+    if (isInsideOrEqual(resolved, dir)) {
       return true;
+    }
+  }
+  const canon = canonicalSync(resolved);
+  if (canon !== resolved) {
+    for (const dir of sensitiveDirs) {
+      if (isInsideOrEqual(canon, dir)) {
+        return true;
+      }
     }
   }
   return false;

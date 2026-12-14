@@ -14,19 +14,28 @@ export interface ToolCall {
   arguments: string;
 }
 
-export function buildSystemPrompt(state: HarnessState, workspaceRoot: string, goal: string): string {
+function formatMemoryPreview(memory: unknown): string {
+  if (!memory || typeof memory !== 'object') return '(empty)';
+  const entries = Object.entries(memory as Record<string, unknown>);
+  if (entries.length === 0) return '(empty)';
+  const sorted = Object.fromEntries(entries.sort(([a], [b]) => a.localeCompare(b)));
+  const serialized = JSON.stringify(sorted, null, 2);
+  return serialized.length <= 4000
+    ? serialized
+    : `${serialized.slice(0, 4000)}\n[memory truncated; call harness.memory.read for full state]`;
+}
+
+export function buildSystemPrompt(state: HarnessState, workspaceRoot: string, goal?: string): string {
   const agents = state.agentsMd.length <= AGENTS_MD_BYTE_BUDGET
     ? state.agentsMd
     : `${state.agentsMd.slice(0, AGENTS_MD_BYTE_BUDGET)}\n\n[AGENTS.md truncated; read the file for the rest]`;
   const progressPreview = state.progress.slice(0, 2000);
-  return [
+  const memoryPreview = formatMemoryPreview(state.memory);
+  const sections = [
     state.prompt.trim() || 'You are a coding agent.',
     '',
     '## Workspace',
     workspaceRoot,
-    '',
-    '## Goal',
-    goal,
     '',
     '## AGENTS.md',
     agents || '(none)',
@@ -37,15 +46,22 @@ export function buildSystemPrompt(state: HarnessState, workspaceRoot: string, go
     '## Sub-agent specs',
     skillCatalogText(state.subagents),
     '',
-    '## Progress (prefix)',
-    progressPreview || '(empty)',
-    '',
     '## Tool rules',
     'Use workspace.* tools for files and commands. Prefer workspace.edit for surgical changes.',
     'To launch a saved subagent, call harness.subagent.run (in-process). Do not nest `harness subagent run` inside workspace.bash; long nested CLI runs hit BASH_TIMEOUT_MS and die.',
     'Do not claim a feature passes unless harness.features.read shows passes true or tests you ran succeeded.',
     'Large outputs may be truncated to a workspace artifact path; read that path if you need more.',
-  ].join('\n');
+    '',
+    '## Memory (persisted)',
+    memoryPreview,
+    '',
+    '## Progress (prefix)',
+    progressPreview || '(empty)',
+  ];
+  if (goal && goal.trim()) {
+    sections.push('', '## Goal', goal);
+  }
+  return sections.join('\n');
 }
 
 export function maskObservations(messages: ChatMessage[], keepLast = KEEP_LAST_FULL_OBSERVATIONS): ChatMessage[] {

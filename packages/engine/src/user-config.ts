@@ -112,7 +112,20 @@ export interface DoctorReport {
   warnings: string[];
 }
 
-export async function runDoctor(options: { guiDistDir?: string; env?: NodeJS.ProcessEnv; workspaceRoot?: string } = {}): Promise<DoctorReport> {
+const DOCTOR_PROBE_TTL_MS = 60_000;
+const doctorProbeCache = new Map<
+  string,
+  {
+    at: number;
+    osSandbox: OsSandboxKind;
+    detectedClis: DetectedCliProvider[];
+    detectedVoiceBinaries: DetectedVoiceBinary[];
+  }
+>();
+
+export async function runDoctor(
+  options: { guiDistDir?: string; env?: NodeJS.ProcessEnv; workspaceRoot?: string; forceRefresh?: boolean } = {},
+): Promise<DoctorReport> {
   const env = options.env ?? process.env;
   const warnings: string[] = [];
   const nodeVersion = process.versions.node;
@@ -128,19 +141,32 @@ export async function runDoctor(options: { guiDistDir?: string; env?: NodeJS.Pro
     warnings.push('node:sqlite module unavailable');
   }
 
-  const osSandbox = detectOsSandbox();
-  if (osSandbox === 'none') {
-    warnings.push('No OS-level sandbox detected (install bubblewrap/bwrap on Linux for --sandbox auto)');
-  }
-
   const configPath = userConfigPath(env);
   const configExists = existsSync(configPath);
   const userCfg = loadUserConfigSync(env);
   const customBins = (userCfg.provider === 'claude-cli' || userCfg.provider === 'codex-cli') && userCfg.cliPath
     ? { [userCfg.provider]: userCfg.cliPath }
     : undefined;
-  const detectedClis = detectLocalCliProviders(customBins);
-  const detectedVoiceBinaries = detectLocalVoiceBinaries();
+
+  const probeKey = `${env.PATH ?? ''}|${customBins ? JSON.stringify(customBins) : ''}`;
+  const cachedProbe = !options.forceRefresh ? doctorProbeCache.get(probeKey) : undefined;
+  let osSandbox: OsSandboxKind;
+  let detectedClis: DetectedCliProvider[];
+  let detectedVoiceBinaries: DetectedVoiceBinary[];
+  if (cachedProbe && Date.now() - cachedProbe.at < DOCTOR_PROBE_TTL_MS) {
+    osSandbox = cachedProbe.osSandbox;
+    detectedClis = cachedProbe.detectedClis;
+    detectedVoiceBinaries = cachedProbe.detectedVoiceBinaries;
+  } else {
+    osSandbox = detectOsSandbox();
+    detectedClis = detectLocalCliProviders(customBins);
+    detectedVoiceBinaries = detectLocalVoiceBinaries();
+    if (doctorProbeCache.size > 16) doctorProbeCache.clear();
+    doctorProbeCache.set(probeKey, { at: Date.now(), osSandbox, detectedClis, detectedVoiceBinaries });
+  }
+  if (osSandbox === 'none') {
+    warnings.push('No OS-level sandbox detected (install bubblewrap/bwrap on Linux for --sandbox auto)');
+  }
 
   const { SecretManager } = await import('./secrets.js');
   const sm = new SecretManager(options.workspaceRoot, env);

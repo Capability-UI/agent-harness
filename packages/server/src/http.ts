@@ -1,11 +1,12 @@
 import { execFile } from 'node:child_process';
-import { timingSafeEqual } from 'node:crypto';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, readdir, readFile, stat } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
+import { gzipSync } from 'node:zlib';
 import { createMCPServer, type MCPRequest, type Policy } from '@grantbound/core';
 import {
   loadUserConfig,
@@ -219,7 +220,18 @@ function requestAuthorized(req: IncomingMessage, expectedToken: string): boolean
   return false;
 }
 
-async function tryServeStatic(staticRoot: string, pathname: string, res: ServerResponse): Promise<boolean> {
+const COMPRESSIBLE_EXTS = new Set(['.html', '.js', '.mjs', '.css', '.json', '.webmanifest', '.svg', '.txt']);
+const staticAssetCache = new Map<
+  string,
+  { mtimeMs: number; raw: Buffer; gzipped?: Buffer; etag: string; mime: string }
+>();
+
+async function tryServeStatic(
+  staticRoot: string,
+  pathname: string,
+  req: IncomingMessage,
+  res: ServerResponse,
+): Promise<boolean> {
   const cleanRel = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
   let target = resolve(staticRoot, cleanRel);
   const rel = relative(staticRoot, target);
@@ -234,23 +246,49 @@ async function tryServeStatic(staticRoot: string, pathname: string, res: ServerR
     if (!fileInfo || !fileInfo.isFile()) return false;
   }
 
-  const content = await readFile(target);
-  const mime = MIME_TYPES[extname(target).toLowerCase()] ?? 'application/octet-stream';
-  const headers: Record<string, string> = {
-    'content-type': mime,
-    'content-length': String(content.length),
+  let entry = staticAssetCache.get(target);
+  if (!entry || entry.mtimeMs !== fileInfo.mtimeMs) {
+    const raw = await readFile(target);
+    const ext = extname(target).toLowerCase();
+    const mime = MIME_TYPES[ext] ?? 'application/octet-stream';
+    const etag = `"${createHash('sha1').update(raw).digest('base64url').slice(0, 16)}"`;
+    const gzipped = COMPRESSIBLE_EXTS.has(ext) && raw.length >= 1024 ? gzipSync(raw, { level: 6 }) : undefined;
+    entry = { mtimeMs: fileInfo.mtimeMs, raw, gzipped, etag, mime };
+    if (staticAssetCache.size > 128) staticAssetCache.clear();
+    staticAssetCache.set(target, entry);
+  }
+
+  const cacheControl = extname(target) === '.html' || cleanRel === 'sw.js'
+    ? 'no-cache'
+    : 'public, max-age=31536000, immutable';
+
+  const baseHeaders: Record<string, string> = {
+    'etag': entry.etag,
+    'cache-control': cacheControl,
+    'vary': 'Accept-Encoding',
     'x-frame-options': 'DENY',
     'x-content-type-options': 'nosniff',
     'referrer-policy': 'no-referrer',
     'content-security-policy': CSP_HEADER,
   };
-  if (extname(target) === '.html' || cleanRel === 'sw.js') {
-    headers['cache-control'] = 'no-cache';
-  } else {
-    headers['cache-control'] = 'public, max-age=31536000, immutable';
+
+  if (req.headers['if-none-match'] === entry.etag) {
+    res.writeHead(304, baseHeaders);
+    res.end();
+    return true;
   }
+
+  const acceptEncoding = String(req.headers['accept-encoding'] ?? '');
+  const useGzip = Boolean(entry.gzipped && /\bgzip\b/i.test(acceptEncoding));
+  const body = useGzip ? entry.gzipped! : entry.raw;
+  const headers: Record<string, string> = {
+    ...baseHeaders,
+    'content-type': entry.mime,
+    'content-length': String(body.length),
+    ...(useGzip ? { 'content-encoding': 'gzip' } : {}),
+  };
   res.writeHead(200, headers);
-  res.end(content);
+  res.end(body);
   return true;
 }
 
@@ -309,6 +347,14 @@ export async function startHarnessServer(
       if (client.filterSessionId && 'sessionId' in event && event.sessionId && event.sessionId !== client.filterSessionId) {
         continue;
       }
+      if (client.res.writableEnded || client.res.destroyed) {
+        sseClients.delete(client);
+        continue;
+      }
+      // Drop slow stalled SSE consumer buffers before they exhaust server RAM
+      if (client.res.writableNeedDrain && client.res.writableLength > 512 * 1024) {
+        continue;
+      }
       try {
         client.res.write(payload);
       } catch {
@@ -320,6 +366,10 @@ export async function startHarnessServer(
 
   const heartbeat = setInterval(() => {
     for (const client of sseClients) {
+      if (client.res.writableEnded || client.res.destroyed) {
+        sseClients.delete(client);
+        continue;
+      }
       try {
         client.res.write(': keepalive\n\n');
       } catch {
@@ -447,7 +497,7 @@ export async function startHarnessServer(
 
       // Serve static GUI assets (index.html, JS/CSS, PWA manifest, icon, service worker)
       if (method === 'GET' && staticRoot && !path.startsWith('/api/') && path !== '/mcp') {
-        const served = await tryServeStatic(staticRoot, path, res);
+        const served = await tryServeStatic(staticRoot, path, req, res);
         if (served) return;
       }
 
@@ -1126,7 +1176,25 @@ export async function startHarnessServer(
 
       // Receipts & Reversal (Undo)
       if (method === 'GET' && path === '/api/receipts') {
-        sendJson(req, res, 200, { receipts: controller.listReceipts() }, allowedOrigins);
+        const all = controller.listReceipts();
+        const rawLimit = urlObj.searchParams.get('limit');
+        const rawOffset = urlObj.searchParams.get('offset');
+        if (rawLimit !== null || rawOffset !== null) {
+          const limit = Math.max(1, Math.min(1000, Number(rawLimit ?? 200) || 200));
+          const offset = Math.max(0, Number(rawOffset ?? 0) || 0);
+          // Return latest receipts when paginated while preserving chronological slice order
+          const end = Math.max(0, all.length - offset);
+          const start = Math.max(0, end - limit);
+          sendJson(
+            req,
+            res,
+            200,
+            { receipts: all.slice(start, end), total: all.length, hasMore: start > 0 },
+            allowedOrigins,
+          );
+          return;
+        }
+        sendJson(req, res, 200, { receipts: all, total: all.length }, allowedOrigins);
         return;
       }
       const reverseMatch = path.match(/^\/api\/receipts\/([^/]+)\/reverse$/);

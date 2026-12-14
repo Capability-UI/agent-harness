@@ -586,10 +586,13 @@ export class HarnessSessionController {
     ) {
       throw new Error('INVALID_POLICY: id, effect, principal, operation, resource.id, and finite priority are required');
     }
-    this.grantbound.policy.replace(policy);
-    this.removedPolicies.delete(policy.id);
+    // Protect Priority-50 system guardrails: clamp non-built-in policy priority to <= 40
+    const isBuiltIn = this.builtInPolicies.has(policy.id);
+    const safePolicy: Policy = !isBuiltIn && policy.priority > 40 ? { ...policy, priority: 40 } : policy;
+    this.grantbound.policy.replace(safePolicy);
+    this.removedPolicies.delete(safePolicy.id);
     if (persist && this.store.persistence.savePolicy) {
-      await this.store.persistence.savePolicy(policy);
+      await this.store.persistence.savePolicy(safePolicy);
     }
   }
 
@@ -848,10 +851,17 @@ export class HarnessSessionController {
 
   async reloadConnectors(options: { startup?: boolean } = {}): Promise<ConnectorDto[]> {
     const file = await readMcpConfigFile(this.workspace);
-    for (const [name, cfg] of Object.entries(file.servers ?? {})) {
-      if (!cfg?.url) continue;
-      const status = await this.probeAndMountConnector(name, cfg, { isStartup: options.startup });
-      this.connectorStatuses.set(name, status);
+    const entries = Object.entries(file.servers ?? {}).filter(([, cfg]) => Boolean(cfg?.url));
+    const results = await Promise.allSettled(
+      entries.map(async ([name, cfg]) => ({
+        name,
+        status: await this.probeAndMountConnector(name, cfg, { isStartup: options.startup }),
+      })),
+    );
+    for (const res of results) {
+      if (res.status === 'fulfilled') {
+        this.connectorStatuses.set(res.value.name, res.value.status);
+      }
     }
     return this.listConnectors();
   }

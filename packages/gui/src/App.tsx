@@ -1,11 +1,12 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { apiJson, basenamePath, eventsToFeed, summarizeToolAction } from './api';
 import { ChatView } from './components/ChatView';
-import { ConnectorsPage } from './components/ConnectorsPage';
-import { MemoriesPage } from './components/MemoriesPage';
-import { SettingsPage } from './components/SettingsPage';
 import { Sidebar } from './components/Sidebar';
 import { WorkspaceModal, type WorkspaceModalMode } from './components/WorkspaceModal';
+
+const ConnectorsPage = lazy(() => import('./components/ConnectorsPage').then(m => ({ default: m.ConnectorsPage })));
+const MemoriesPage = lazy(() => import('./components/MemoriesPage').then(m => ({ default: m.MemoriesPage })));
+const SettingsPage = lazy(() => import('./components/SettingsPage').then(m => ({ default: m.SettingsPage })));
 import type { AgentViewDto, AuthorizedViewDto } from './grantbound-renderer';
 import type {
   AllowlistRuleDto,
@@ -180,7 +181,7 @@ export function App() {
         policies: [],
         catalog: [],
       })),
-      apiJson<{ receipts: ReceiptDto[] }>('/api/receipts').catch(() => ({ receipts: [] })),
+      apiJson<{ receipts: ReceiptDto[] }>('/api/receipts?limit=250').catch(() => ({ receipts: [] })),
       apiJson<{ resources: ResourceDto[] }>('/api/resources').catch(() => ({ resources: [] })),
       apiJson<{ delegations: DelegationDto[] }>('/api/delegations').catch(() => ({ delegations: [] })),
       apiJson<{ views: AgentViewDto[] }>('/api/views').catch(() => ({ views: [] })),
@@ -235,6 +236,40 @@ export function App() {
 
     return { health: h, sessions: nextSessions, receipts: nextReceipts };
   }, []);
+
+  /**
+   * Lightweight runtime refresh invoked by SSE events during active runs.
+   * Avoids re-fetching /api/config (runDoctor), connectors, secrets, vars, and instructions on every tool call.
+   */
+  const runtimeRefreshTimerRef = useRef<number | null>(null);
+  const refreshRuntimeState = useCallback(async (includePolicies = false) => {
+    const sid = activeSessionRef.current;
+    const viewQuery = sid ? `/api/view?sessionId=${encodeURIComponent(sid)}` : '/api/view';
+    const [sessRes, v, r, vw, ap, al] = await Promise.all([
+      apiJson<{ sessions: SessionSummaryDto[] }>('/api/sessions').catch(() => null),
+      apiJson<AuthorizedViewDto>(viewQuery).catch(() => null),
+      apiJson<{ receipts: ReceiptDto[] }>('/api/receipts?limit=250').catch(() => null),
+      apiJson<{ views: AgentViewDto[] }>('/api/views').catch(() => null),
+      apiJson<{ approvals: PendingApproval[] }>('/api/approvals').catch(() => null),
+      includePolicies ? apiJson<{ rules: AllowlistRuleDto[] }>('/api/allowlist').catch(() => null) : Promise.resolve(null),
+    ]);
+    if (sessRes) setSessions(sessRes.sessions ?? []);
+    if (v) setCoderView(v);
+    if (r) setReceipts((r.receipts ?? []).slice().reverse());
+    if (vw) setViews(vw.views ?? []);
+    if (ap) setApprovals(ap.approvals ?? []);
+    if (al) setAllowlistRules(al.rules ?? []);
+  }, []);
+
+  const scheduleRuntimeRefresh = useCallback((includePolicies = false) => {
+    if (runtimeRefreshTimerRef.current !== null) {
+      window.clearTimeout(runtimeRefreshTimerRef.current);
+    }
+    runtimeRefreshTimerRef.current = window.setTimeout(() => {
+      runtimeRefreshTimerRef.current = null;
+      void refreshRuntimeState(includePolicies);
+    }, 150);
+  }, [refreshRuntimeState]);
 
   const loadSession = useCallback(async (sessionId: string, knownReversible?: Set<string>) => {
     try {
@@ -304,6 +339,29 @@ export function App() {
       }
     })();
 
+    // Coalesce high-frequency streaming deltas to animation frames (~60fps)
+    let pendingTextDelta = '';
+    let pendingReasoningDelta = '';
+    let deltaRafId: number | null = null;
+    const flushDeltas = () => {
+      deltaRafId = null;
+      if (pendingTextDelta) {
+        const chunk = pendingTextDelta;
+        pendingTextDelta = '';
+        setStreamingText(prev => prev + chunk);
+      }
+      if (pendingReasoningDelta) {
+        const chunk = pendingReasoningDelta;
+        pendingReasoningDelta = '';
+        setStreamingReasoning(prev => prev + chunk);
+      }
+    };
+    const scheduleDeltaFlush = () => {
+      if (deltaRafId === null) {
+        deltaRafId = window.requestAnimationFrame(flushDeltas);
+      }
+    };
+
     const es = new EventSource('/api/events', { withCredentials: true });
     es.onmessage = ev => {
       try {
@@ -319,11 +377,14 @@ export function App() {
           }
         } else if (msg.type === 'text_delta' && msg.sessionId === currentSid) {
           streamingTextRef.current += msg.text;
-          setStreamingText(prev => prev + msg.text);
+          pendingTextDelta += msg.text;
+          scheduleDeltaFlush();
         } else if (msg.type === 'reasoning_delta' && msg.sessionId === currentSid) {
-          setStreamingReasoning(prev => prev + msg.text);
+          pendingReasoningDelta += msg.text;
+          scheduleDeltaFlush();
         } else if (msg.type === 'tool_start' && msg.sessionId === currentSid) {
           // Commit any assistant text emitted prior to this tool call so multi-turn text is preserved
+          pendingTextDelta = '';
           const pendingText = streamingTextRef.current.trim();
           if (pendingText) {
             streamingTextRef.current = '';
@@ -353,6 +414,20 @@ export function App() {
               },
             ]);
           }
+        } else if (msg.type === 'tool_progress' && msg.sessionId === currentSid) {
+          const chunkText = typeof msg.chunk?.text === 'string' ? msg.chunk.text : '';
+          if (chunkText) {
+            setFeed(prev => {
+              const idx = prev.findIndex(item => item.id === `tool-${msg.callId}`);
+              if (idx < 0) return prev;
+              const existing = prev[idx]!;
+              const combined = `${existing.toolOutput ?? ''}${chunkText}`;
+              const capped = combined.length > 16000 ? combined.slice(-16000) : combined;
+              const copy = [...prev];
+              copy[idx] = { ...existing, toolOutput: capped };
+              return copy;
+            });
+          }
         } else if (msg.type === 'tool_end') {
           if (msg.sessionId === currentSid) {
             setFeed(prev => {
@@ -381,7 +456,7 @@ export function App() {
               return [...prev, updated];
             });
           }
-          void refreshAll();
+          scheduleRuntimeRefresh(false);
         } else if (msg.type === 'approval_required') {
           setApprovals(prev => {
             if (prev.some(a => a.approval.requestId === msg.approval.requestId)) return prev;
@@ -389,12 +464,12 @@ export function App() {
           });
         } else if (msg.type === 'approval_resolved') {
           setApprovals(prev => prev.filter(a => a.approval.requestId !== msg.requestId));
-          void refreshAll();
+          scheduleRuntimeRefresh(true);
         } else if (msg.type === 'view_emitted') {
           setViews(prev => [...prev, msg.view]);
-          void refreshAll();
+          scheduleRuntimeRefresh(false);
         } else if (msg.type === 'view_invalidated') {
-          void refreshAll();
+          scheduleRuntimeRefresh(true);
         } else if (msg.type === 'run_finished') {
           if (msg.sessionId) {
             setRunningSessions(prev => {
@@ -404,6 +479,8 @@ export function App() {
             });
           }
           if (msg.sessionId === currentSid) {
+            pendingTextDelta = '';
+            pendingReasoningDelta = '';
             const finalText = (typeof msg.result?.text === 'string' && msg.result.text.trim())
               ? msg.result.text
               : streamingTextRef.current.trim();
@@ -414,7 +491,7 @@ export function App() {
               setFeed(prev => [...prev, { id: `fin-${Date.now()}`, kind: 'assistant', text: finalText }]);
             }
           }
-          void refreshAll();
+          scheduleRuntimeRefresh(false);
         } else if (msg.type === 'error') {
           if (msg.sessionId) {
             setRunningSessions(prev => {
@@ -424,6 +501,8 @@ export function App() {
             });
           }
           if (!msg.sessionId || msg.sessionId === currentSid) {
+            pendingTextDelta = '';
+            pendingReasoningDelta = '';
             streamingTextRef.current = '';
             setStreamingText('');
             setStreamingReasoning('');
@@ -436,9 +515,11 @@ export function App() {
     };
     return () => {
       mounted = false;
+      if (deltaRafId !== null) window.cancelAnimationFrame(deltaRafId);
+      if (runtimeRefreshTimerRef.current !== null) window.clearTimeout(runtimeRefreshTimerRef.current);
       es.close();
     };
-  }, [refreshAll, loadSession, resetForWorkspaceSwitch, sseEpoch]);
+  }, [refreshAll, scheduleRuntimeRefresh, loadSession, resetForWorkspaceSwitch, sseEpoch]);
 
   // Unlock session with token if browser opened without /?token=...
   const handleUnlockSession = async (e: React.FormEvent) => {
@@ -966,85 +1047,91 @@ export function App() {
         )}
 
         {nav === 'connectors' && (
-          <ConnectorsPage
-            connectors={connectors}
-            secrets={secrets}
-            onSaveConnector={handleSaveConnector}
-            onDeleteConnector={handleDeleteConnector}
-            onTestConnector={handleTestConnector}
-            onReloadConnectors={handleReloadConnectors}
-            onOpenSecretsSettings={() => {
-              setSettingsTab('secrets');
-              setNav('settings');
-            }}
-          />
+          <Suspense fallback={<div style={{ padding: 24, color: 'var(--text-muted)' }}>Loading connectors…</div>}>
+            <ConnectorsPage
+              connectors={connectors}
+              secrets={secrets}
+              onSaveConnector={handleSaveConnector}
+              onDeleteConnector={handleDeleteConnector}
+              onTestConnector={handleTestConnector}
+              onReloadConnectors={handleReloadConnectors}
+              onOpenSecretsSettings={() => {
+                setSettingsTab('secrets');
+                setNav('settings');
+              }}
+            />
+          </Suspense>
         )}
 
         {nav === 'memories' && (
-          <MemoriesPage
-            memorySnapshot={memorySnapshot}
-            instructions={instructions}
-            subagents={subagents}
-            onSaveMemory={handleSaveMemory}
-            onSaveInstructions={handleSaveInstructions}
-          />
+          <Suspense fallback={<div style={{ padding: 24, color: 'var(--text-muted)' }}>Loading memories…</div>}>
+            <MemoriesPage
+              memorySnapshot={memorySnapshot}
+              instructions={instructions}
+              subagents={subagents}
+              onSaveMemory={handleSaveMemory}
+              onSaveInstructions={handleSaveInstructions}
+            />
+          </Suspense>
         )}
 
         {nav === 'settings' && (
-          <SettingsPage
-            activeTab={settingsTab}
-            onSelectTab={setSettingsTab}
-            theme={theme}
-            onChangeTheme={setTheme}
-            settings={settings}
-            activeSessionId={activeSessionId}
-            coderView={coderView}
-            allowlistRules={allowlistRules}
-            policies={policies}
-            policyCatalog={policyCatalog}
-            delegations={delegations}
-            resources={resources}
-            receipts={receipts}
-            secrets={secrets}
-            vars={vars}
-            onUpdateSettings={handleUpdateSettings}
-            onRefreshSettings={async () => {
-              await refreshAll();
-            }}
-            onCreateAllowlistRule={handleCreateAllowlistRule}
-            onUpdateAllowlistRule={handleUpdateAllowlistRule}
-            onDeleteAllowlistRule={handleDeleteAllowlistRule}
-            onSaveSecret={handleSaveSecret}
-            onDeleteSecret={handleDeleteSecret}
-            onSaveVar={handleSaveVar}
-            onDeleteVar={handleDeleteVar}
-            onReverseReceipt={handleReverseReceipt}
-            onAddPolicy={async (policy, persist) => {
-              await apiJson('/api/policies', {
-                method: 'POST',
-                headers: { 'content-type': 'application/json' },
-                body: JSON.stringify({ policy, persist }),
-              });
-              await refreshAll();
-            }}
-            onRemovePolicy={async id => {
-              await apiJson(`/api/policies/${encodeURIComponent(id)}`, { method: 'DELETE' });
-              await refreshAll();
-            }}
-            onRestorePolicy={async id => {
-              await apiJson(`/api/policies/${encodeURIComponent(id)}/restore`, { method: 'POST' });
-              await refreshAll();
-            }}
-            onRestoreDefaultPolicies={async () => {
-              const data = await apiJson<{ restored?: number }>('/api/policies/restore-defaults', { method: 'POST' });
-              await refreshAll();
-              return data.restored ?? 0;
-            }}
-            onRevokeDelegation={async id => {
-              await apiJson(`/api/delegations/${encodeURIComponent(id)}`, { method: 'DELETE' });
-              await refreshAll();
-            }}
-          />
+          <Suspense fallback={<div style={{ padding: 24, color: 'var(--text-muted)' }}>Loading settings…</div>}>
+            <SettingsPage
+              activeTab={settingsTab}
+              onSelectTab={setSettingsTab}
+              theme={theme}
+              onChangeTheme={setTheme}
+              settings={settings}
+              activeSessionId={activeSessionId}
+              coderView={coderView}
+              allowlistRules={allowlistRules}
+              policies={policies}
+              policyCatalog={policyCatalog}
+              delegations={delegations}
+              resources={resources}
+              receipts={receipts}
+              secrets={secrets}
+              vars={vars}
+              onUpdateSettings={handleUpdateSettings}
+              onRefreshSettings={async () => {
+                await refreshAll();
+              }}
+              onCreateAllowlistRule={handleCreateAllowlistRule}
+              onUpdateAllowlistRule={handleUpdateAllowlistRule}
+              onDeleteAllowlistRule={handleDeleteAllowlistRule}
+              onSaveSecret={handleSaveSecret}
+              onDeleteSecret={handleDeleteSecret}
+              onSaveVar={handleSaveVar}
+              onDeleteVar={handleDeleteVar}
+              onReverseReceipt={handleReverseReceipt}
+              onAddPolicy={async (policy, persist) => {
+                await apiJson('/api/policies', {
+                  method: 'POST',
+                  headers: { 'content-type': 'application/json' },
+                  body: JSON.stringify({ policy, persist }),
+                });
+                await refreshAll();
+              }}
+              onRemovePolicy={async id => {
+                await apiJson(`/api/policies/${encodeURIComponent(id)}`, { method: 'DELETE' });
+                await refreshAll();
+              }}
+              onRestorePolicy={async id => {
+                await apiJson(`/api/policies/${encodeURIComponent(id)}/restore`, { method: 'POST' });
+                await refreshAll();
+              }}
+              onRestoreDefaultPolicies={async () => {
+                const data = await apiJson<{ restored?: number }>('/api/policies/restore-defaults', { method: 'POST' });
+                await refreshAll();
+                return data.restored ?? 0;
+              }}
+              onRevokeDelegation={async id => {
+                await apiJson(`/api/delegations/${encodeURIComponent(id)}`, { method: 'DELETE' });
+                await refreshAll();
+              }}
+            />
+          </Suspense>
         )}
       </main>
 

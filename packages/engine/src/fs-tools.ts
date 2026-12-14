@@ -6,29 +6,43 @@ import { capObservationSync } from './observations.js';
 import { scrubEnv } from './sandbox.js';
 import type { Workspace } from './workspace.js';
 
-const SKIP_DIR = new Set(['.git', 'node_modules', 'dist', '.harness']);
+const SKIP_DIR = new Set([
+  '.git',
+  'node_modules',
+  'dist',
+  'build',
+  '.next',
+  '.nuxt',
+  'target',
+  'coverage',
+  '.venv',
+  'venv',
+  '__pycache__',
+  '.cache',
+  '.harness',
+]);
 const MAX_PATTERN_LENGTH = 256;
+const MAX_GREP_FILE_BYTES = 1024 * 1024; // 1 MiB
 
-function matchGlob(relPath: string, pattern: string): boolean {
-  const normalized = pattern.replace(/\\/g, '/');
-  const value = relPath.replace(/\\/g, '/');
-  if (normalized.startsWith('**/')) {
-    const rest = normalized.slice(3);
-    // `**/*.md` matches root-level files as well as nested ones (globstar depth 0+).
-    return matchGlob(value, rest) || globStar(value, normalized);
-  }
-  return globStar(value, normalized);
-}
-
-function globStar(value: string, pattern: string): boolean {
-  const regex = new RegExp(
+function compileGlobStar(pattern: string): RegExp {
+  return new RegExp(
     `^${pattern
       .replace(/[.+^${}()|[\]\\]/g, '\\$&')
       .replace(/\*\*/g, '::DOUBLE::')
       .replace(/\*/g, '[^/]*')
       .replace(/::DOUBLE::/g, '.*')}$`,
   );
-  return regex.test(value);
+}
+
+function compileGlobMatcher(pattern: string): (relPath: string) => boolean {
+  const normalized = pattern.replace(/\\/g, '/');
+  if (normalized.startsWith('**/')) {
+    const restMatcher = compileGlobMatcher(normalized.slice(3));
+    const fullRegex = compileGlobStar(normalized);
+    return (relPath: string) => restMatcher(relPath) || fullRegex.test(relPath);
+  }
+  const regex = compileGlobStar(normalized);
+  return (relPath: string) => regex.test(relPath);
 }
 
 export async function walkFiles(root: string, acc: string[] = [], dir = root): Promise<string[]> {
@@ -59,13 +73,17 @@ export async function globWorkspace(workspace: Workspace, pattern: string): Prom
   if (pattern.length > MAX_PATTERN_LENGTH) {
     throw new Error(`GLOB_PATTERN_TOO_LONG: max ${MAX_PATTERN_LENGTH} chars`);
   }
+  const matches = compileGlobMatcher(pattern);
   const files = await walkFiles(workspace.root);
   const hits: string[] = [];
   for (const abs of files) {
     const rel = relative(workspace.root, abs).replace(/\\/g, '/');
-    if (matchGlob(rel, pattern)) hits.push(rel);
+    if (matches(rel)) {
+      hits.push(rel);
+      if (hits.length >= 200) break;
+    }
   }
-  return hits.slice(0, 200);
+  return hits;
 }
 
 export async function grepWorkspace(workspace: Workspace, pattern: string, pathPrefix?: string): Promise<string[]> {
@@ -78,18 +96,46 @@ export async function grepWorkspace(workspace: Workspace, pattern: string, pathP
   } catch {
     throw new Error('INVALID_GREP_PATTERN');
   }
-  const files = await walkFiles(workspace.root);
-  const lines: string[] = [];
   const normalizedPrefix = pathPrefix?.replace(/\\/g, '/').replace(/^\.\//, '');
+  let files: string[];
+  if (normalizedPrefix) {
+    // Fast path: if pathPrefix resolves to a specific directory or file inside workspace, walk only that subtree
+    let prefixAbs: string | undefined;
+    try {
+      prefixAbs = workspace.resolvePath(normalizedPrefix);
+    } catch {
+      prefixAbs = undefined;
+    }
+    if (prefixAbs) {
+      const info = await lstat(prefixAbs).catch(() => undefined);
+      if (info && !info.isSymbolicLink() && info.isFile()) {
+        files = [prefixAbs];
+      } else if (info && !info.isSymbolicLink() && info.isDirectory()) {
+        files = await walkFiles(workspace.root, [], prefixAbs);
+      } else {
+        files = await walkFiles(workspace.root);
+      }
+    } else {
+      files = await walkFiles(workspace.root);
+    }
+  } else {
+    files = await walkFiles(workspace.root);
+  }
+
+  const lines: string[] = [];
   for (const abs of files) {
     const rel = relative(workspace.root, abs).replace(/\\/g, '/');
     if (normalizedPrefix && !rel.startsWith(normalizedPrefix)) continue;
+    const info = await lstat(abs).catch(() => undefined);
+    if (!info || info.size > MAX_GREP_FILE_BYTES) continue;
     let text: string;
     try {
       text = await workspace.readText(rel);
     } catch {
       continue;
     }
+    // Skip binary files (NUL byte in first 4 KiB)
+    if (text.slice(0, 4096).includes('\0')) continue;
     const fileLines = text.split('\n');
     for (let i = 0; i < fileLines.length; i++) {
       const line = fileLines[i];

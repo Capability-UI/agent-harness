@@ -65,6 +65,7 @@ export function TuiApp({ controller }: TuiAppProps) {
   const [showInspector, setShowInspector] = useState(false);
   const [pendingApproval, setPendingApproval] = useState<ApprovalRequest | null>(null);
   const [receipts, setReceipts] = useState<Receipt[]>(controller.listReceipts());
+  const [sessionId, setSessionId] = useState<string | undefined>(undefined);
 
   const refreshView = async () => {
     const next = await controller.getAuthorizedView('coder');
@@ -159,6 +160,12 @@ export function TuiApp({ controller }: TuiAppProps) {
     if (key.return) {
       const trimmed = input.trim();
       if (!trimmed || busy) return;
+      if (trimmed === '/new') {
+        setSessionId(undefined);
+        setFeed(prev => [...prev, { id: `new-${Date.now()}`, kind: 'system', text: 'Started a fresh conversation session.' }]);
+        setInput('');
+        return;
+      }
       if (trimmed.startsWith('/mode ')) {
         const nextMode = trimmed.slice(6).trim() as ApprovalMode;
         if (['ask', 'allowlist', 'turbo', 'autonomous'].includes(nextMode)) {
@@ -172,7 +179,8 @@ export function TuiApp({ controller }: TuiAppProps) {
       setFeed(prev => [...prev, { id: `u-${Date.now()}`, kind: 'user', text: trimmed }]);
       setInput('');
       setBusy(true);
-      const { promise } = controller.startMessage({ prompt: trimmed });
+      const { sessionId: activeSid, promise } = controller.startMessage({ prompt: trimmed, sessionId });
+      if (!sessionId) setSessionId(activeSid);
       promise.catch(() => {});
       return;
     }

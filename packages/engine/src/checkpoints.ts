@@ -15,11 +15,26 @@ export interface FileCheckpoint {
  * Tracks pre-mutation file snapshots so workspace.write / workspace.edit
  * receipts can be reversed via `grantbound.reverse(receiptId)`.
  */
+const MAX_MEMORY_CHECKPOINTS = 200;
+
 export class CheckpointManager {
   private readonly byKey = new Map<string, FileCheckpoint>();
   private readonly byReceipt = new Map<string, string>();
 
   constructor(private readonly store?: GrantboundStore) {}
+
+  private trimMemoryCache(): void {
+    // Only evict from RAM when a durable SQLite store is attached so lookup() can still hydrate from disk
+    if (!this.store || this.byKey.size <= MAX_MEMORY_CHECKPOINTS) return;
+    const oldestKey = this.byKey.keys().next().value;
+    if (oldestKey !== undefined) {
+      const oldest = this.byKey.get(oldestKey);
+      this.byKey.delete(oldestKey);
+      if (oldest?.receiptId) {
+        this.byReceipt.delete(oldest.receiptId);
+      }
+    }
+  }
 
   async captureBeforeWrite(workspace: Workspace, requestId: string, relPath: string): Promise<FileCheckpoint> {
     // Validate workspace containment BEFORE attempting readText so traversal paths immediately throw
@@ -44,6 +59,7 @@ export class CheckpointManager {
     this.byKey.set(requestId, checkpoint);
     if (this.store) {
       await this.store.saveCheckpoint(checkpoint);
+      this.trimMemoryCache();
     }
     return checkpoint;
   }

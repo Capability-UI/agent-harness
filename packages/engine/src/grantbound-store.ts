@@ -155,8 +155,14 @@ function createPersistentReceiptSink(persistence: GrantboundPersistence): {
  * apply the Grantbound core schema plus the harness app schema, and return the store. */
 export function openGrantboundStore(workspace: Workspace): GrantboundStore {
   const handle = openNodeSqlite(workspace.join('.harness', 'grantbound.db'));
+  try {
+    handle.exec('pragma journal_mode = WAL; pragma busy_timeout = 5000; pragma synchronous = NORMAL; pragma temp_store = MEMORY; pragma cache_size = -64000;');
+  } catch { /* ignore unsupported pragma in restricted builds */ }
   handle.exec(GRANTBOUND_SQLITE_SCHEMA);
   handle.exec(APP_SCHEMA);
+  try {
+    handle.exec('create index if not exists harness_sessions_at_idx on harness_sessions(subject, run_id, at);');
+  } catch { /* ignore */ }
   // Idempotently ensure v0.4 provenance/delegation columns exist on pre-existing DBs synchronously
   for (const ddl of [
     'alter table gb_receipts add column on_behalf_of text',
