@@ -1,22 +1,22 @@
 class Grantbound < Formula
   desc "Deny-by-default capability-governed coding agent CLI and Studio"
   homepage "https://github.com/Grantbound/agent-harness"
-  version "0.3.4"
+  version "0.3.5"
   license "MIT"
 
   on_macos do
     if Hardware::CPU.arm?
       url "https://github.com/Grantbound/agent-harness/releases/download/v#{version}/grantbound-darwin-arm64.tar.gz"
-      sha256 "1d3ad8b21dba45455b4de3d54af9b351ac6428f42dd399824c5850cdee73f29c"
+      sha256 "e9310132e177581f0bc6312b4b74b8801990a7d780fae6ebe850f7d8aaaa22f4"
     else
       url "https://github.com/Grantbound/agent-harness/releases/download/v#{version}/grantbound-darwin-x64.tar.gz"
-      sha256 "fe717e4cb8f5d133588d690793f147047de58e8e8be822e45e626521c1d4fc40"
+      sha256 "0a92eecc4c7a668d2cfe1e1a0ef1476ceb15807ee095e2d0a6c61ea34e28bbf5"
     end
   end
 
   on_linux do
     url "https://github.com/Grantbound/agent-harness/releases/download/v#{version}/grantbound-linux-x64.tar.gz"
-    sha256 "7f37b93c8528eec652e428022c44e088d6c25f2ff3921e86184450b80400c989"
+    sha256 "8cd917c9b02c4fbd9e4a8e24d84a05170925cacb4b6f1ae8f599c18384846a06"
   end
 
   def install
