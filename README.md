@@ -1,6 +1,8 @@
-# Grantbound Agent Harness
+# Grantbound Agent Harness & Studio
 
-A capability-governed coding agent and multi-surface studio in the family of Claude Code, Codex, and Pi, built directly off [`@grantbound/core`](https://github.com/Grantbound/grantbound) as its sole permission and operating model.
+A capability-governed coding agent and multi-surface studio in the family of Claude Code, Codex, and Pi, built directly off [`@grantbound/core` v0.5.0](https://github.com/Grantbound/grantbound) as its sole permission and operating model.
+
+![Grantbound Studio Chat, Undoable Edits, and Approval Cards](docs/images/01-studio-chat-approvals.png)
 
 ## Goal
 
@@ -8,47 +10,76 @@ The future of software is a permissions table, because agents, not humans, will 
 
 As your product evolves, your background data structures will grow and change on your terms, while the permissions governing that data must expand across every permutation of roles, delegations, business rules, and regulations like HIPAA. Grantbound scopes that permission structure into your software and database in one consistent, expansible way. You focus on the goal of the system, the business rules, the business logic, and the database structures. Then you hand the permission structure to Grantbound so traditional UIs, generative UIs, APIs, MCP servers, and agentic surfaces can all be built off it simply, consistently, and with full control over every surface.
 
-Grantbound Agent Harness proves this model end-to-end: every file read, write, edit, shell execution, memory entry, session log, external MCP tool, subagent delegation, generative UI card, and secret handle runs through Grantbound's deny-by-default policy engine, cryptographically bound confirmations, and durable reversible receipts.
+Grantbound Agent Harness (`v0.3.5`) proves this model end-to-end: every file read, write, edit, shell execution, memory entry, session log, external MCP tool, subagent delegation, generative UI card, and secret handle runs through Grantbound's deny-by-default policy engine, cryptographically bound confirmations, and durable reversible receipts.
 
-- **Installable CLI (`grantbound` / `gb`)**: Interactive Ink TUI, one-shot headless mode (`-p`), configuration (`login`, `config`, `doctor`), encrypted secret vault (`secret`, `var`), and background daemon (`launchd` / `systemd`).
-- **Installable Studio App (PWA + Electron Desktop)**: Local HTTP/SSE/MCP server with per-boot `authToken` (`HttpOnly; SameSite=Strict` cookie / Bearer auth), live `AuthorizedView` & receipt inspector, one-click approval/undo cards, Secrets & Vars vault UI, installable PWA, and native Electron desktop wrapper.
-- **Model-agnostic**: Native Anthropic Messages API (`ANTHROPIC_API_KEY`) and any OpenAI-compatible `/chat/completions` endpoint (OpenAI, OpenRouter, Ollama, vLLM).
-- **Approval modes purely as policies**: `ask`, `allowlist`, `autonomous`, and `turbo` compile into Grantbound policies below a priority-50 external-input guardrail, never hard-coded `if` checks.
-- **Hardened workspace jail & process sandbox**: Symlink-safe canonical writes, shell-free `workspace.exec`, detached process-group timeouts, optional OS sandboxing (`bwrap` / `sandbox-exec`), and 33-pattern ambient env scrubbing.
-- **Capability-scoped encrypted secrets**: AES-256-GCM vault stored outside git (`~/.config/grantbound/`, `0600`), per-target `--allow` gating (`workspace.bash`, `mcp:github`), fail-closed `${secret:NAME}` interpolation, and automatic output redaction.
-- **Durable SQLite state & cross-restart undo**: Memory, sessions, policies, delegations, receipts, and pre-write file checkpoints persist in `.harness/grantbound.db` via Node's built-in `node:sqlite`.
+- **Installable Studio App (Apple-Notarized macOS Desktop + Windows/Linux + PWA)**: Warm Dark & Warm Parchment Light themes, live project switcher (**Open Folder**, **New Project** with optional `git init`, Recent Projects), per-chat approval modes, editable Allowlist rules, Policy Catalog with one-click restore, Connectors & Memories UI, and one-click **Undo** checkpoints.
+- **Installable CLI (`grantbound` / `gb`)**: Standalone Node 22 SEA binaries (zero Node.js required), interactive Ink TUI, one-shot headless mode (`-p`), configuration (`login`, `config`, `doctor`), encrypted secret vault (`secret`, `var`), and background daemon (`launchd` / `systemd`).
+- **Model-Agnostic + Local Coding CLIs**: Native Anthropic Messages API with prompt caching (`claude-opus-5-5`, `claude-fable-5-2`, `claude-sonnet-5-5`, `claude-haiku-5-5`), OpenAI & OpenAI-compatible APIs (`gpt-6.3-astra`, `gpt-6.2-sol`, `gpt-6.1-terra`, `gpt-6-luna`, OpenRouter, Ollama, vLLM), plus **Claude Code CLI** and **Codex CLI** as direct local model providers — with a built-in **Test Connection** verifier.
+- **Private Local Voice Dictation (`Alt+M`)**: 1-click installer inside Studio for **NVIDIA Parakeet TDT 0.6B v2**, **Whisper.cpp**, **MLX Whisper**, **Faster-Whisper**, plus external **Cohere Transcribe** / local HTTP endpoints and Browser Speech Recognition.
+- **Approval Modes Purely as `@grantbound/core` v0.5.0 Policies**: `ask`, `allowlist`, `autonomous`, and `turbo` compile into declarative Grantbound policies below a Priority-50 `policy.guardrail()` external-input guardrail, never hard-coded `if` checks.
+- **Hardened Security & High Performance**: Exact-port Host/Origin & CSP enforcement, symlink-safe canonical writes, `.harness/` write protection, shell-free `workspace.exec`, `bash --noprofile --norc`, parallel read-only tool execution, OS sandboxing (`bwrap` / `sandbox-exec`), and 33-pattern ambient env scrubbing.
+- **Capability-Scoped Encrypted Secrets**: AES-256-GCM vault stored outside git (`~/.config/grantbound/`, `0600`), per-target `--allow` gating (`workspace.bash`, `mcp:github`), fail-closed `${secret:NAME}` interpolation, and streaming chunk-boundary redaction.
+- **Durable SQLite State & Cross-Restart Undo**: Memory, sessions, policies, delegations, receipts, and pre-write file checkpoints persist in `.harness/grantbound.db` via Node's built-in `node:sqlite`.
 - **Technical Paper**: Full formal operational semantics, 7 security theorems, 26-case adversarial audit, and microbenchmarks at [grantbound.com/paper](https://grantbound.com/paper/).
 
 ---
 
-## Requirements
+## Grantbound Studio Showcase
 
-- **Node.js >= 22.5** (uses built-in `node:sqlite` with zero native database dependencies).
-- An API key for an OpenAI-compatible or Anthropic provider (via `grantbound login`, `grantbound secret set OPENAI_API_KEY --global`, env var, or `--api-key`).
+### 1. Chat, Tool Activity, Reversible Checkpoints & HMAC Approval Cards
+![Grantbound Studio Chat and Approval Cards](docs/images/01-studio-chat-approvals.png)
+
+### 2. Project & Workspace Switcher (Open Folder, New Project, Recent Projects)
+![Grantbound Studio Workspace Switcher](docs/images/02-studio-workspace-switcher.png)
+
+### 3. Model Presets, Local Coding CLIs & Connection Diagnostics
+![Grantbound Studio Model Settings](docs/images/03-studio-settings-models.png)
+
+### 4. Private Local Voice Dictation & 1-Click Model Installer
+![Grantbound Studio Voice Installer](docs/images/04-studio-voice-installer.png)
+
+### 5. Declarative Allowlist Rules & Approval Modes
+![Grantbound Studio Permissions and Allowlist](docs/images/05-studio-permissions-guardrails.png)
+
+### 6. Deny-by-Default MCP Connectors & Secret Scoping
+![Grantbound Studio Connectors](docs/images/06-studio-connectors.png)
 
 ---
 
-## Install & Build
+## Install & Download
+
+### Prebuilt Installers (Recommended — No Node.js Required)
+
+- **Download Desktop & CLI releases**: [grantbound.com/download](https://grantbound.com/download/) or [GitHub Releases (`v0.3.5`)](https://github.com/Grantbound/agent-harness/releases/latest)
+- **macOS Studio Desktop (Apple-signed & notarized `.dmg`)**:
+  ```bash
+  curl -fsSL https://grantbound.com/install-desktop.sh | sh
+  ```
+- **CLI + Web Studio (macOS & Linux standalone native binary)**:
+  ```bash
+  curl -fsSL https://grantbound.com/install.sh | sh
+  ```
+- **Homebrew**: CLI formula at [packaging/homebrew/grantbound.rb](packaging/homebrew/grantbound.rb) and notarized macOS Studio cask at [packaging/homebrew/grantbound-studio.rb](packaging/homebrew/grantbound-studio.rb).
 
 ### From Source (Monorepo)
+
+Requires **Node.js >= 22.5** (uses built-in `node:sqlite` with zero native database dependencies).
 
 ```bash
 git clone https://github.com/Grantbound/agent-harness.git
 cd agent-harness
-npm install          # resolves pinned @grantbound/core dependency
-npm run build:all    # builds engine -> server -> tui -> gui -> desktop -> root CLI
-npm link             # installs `grantbound`, `gb`, and `harness` onto PATH
+npm ci --allow-git=all   # resolves pinned @grantbound/core v0.5.0 dependency
+npm run build:all        # builds engine -> server -> tui -> gui -> desktop -> root CLI
+npm link                 # installs `grantbound`, `gb`, and `harness` onto PATH
 ```
 
-> **Note:** On npm 12+, if installing git dependencies directly, pass `--allow-git=all`. If your environment lacks GitHub SSH access, map SSH to HTTPS via `git config --global url."https://github.com/".insteadOf ssh://git@github.com/`.
+> **Note:** On npm 12+, pass `--allow-git=all` when installing git dependencies directly. `npm run build:all` rebuilds the Studio Web GUI (`packages/gui/dist`) and Desktop app in addition to the CLI packages.
 
-### Standalone Distributions
+### Standalone Packaging Scripts
 
-- **One-line installer**: `scripts/install.sh` (installs the bundled CLI + Studio GUI under `~/.local/share/grantbound` and symlinks `grantbound` / `gb` into `~/.local/bin`).
-- **Homebrew**: Formula at [packaging/homebrew/grantbound.rb](packaging/homebrew/grantbound.rb).
-- **Single-file ESM CLI bundle**: `npm run bundle:cli` emits a standalone `dist/bundle/grantbound.mjs` (~898 KB) plus `dist/bundle/gui/`.
+- **Single-file ESM CLI bundle**: `npm run bundle:cli` emits `dist/bundle/grantbound.mjs` plus `dist/bundle/gui/`.
 - **Node 22 Single Executable App (SEA)**: `npm run build:sea` compiles a native `dist/sea/grantbound` binary.
-- **Native Desktop App (`.dmg` / `.exe` / `.AppImage`)**: See [packages/desktop/README.md](packages/desktop/README.md).
+- **Native Desktop App (`.dmg` / `.exe` / `.AppImage` / `.deb`)**: See [packages/desktop/README.md](packages/desktop/README.md).
 
 ---
 
@@ -87,22 +118,20 @@ grantbound ui
    npm run build:all
    npm start -w @grantbound/harness-desktop
    ```
-   Runs `HarnessSessionController` in-process on `127.0.0.1:0` with a per-boot `authToken`, native folder picker, and OS notifications for pending approvals.
+   Runs `HarnessSessionController` in-process on `127.0.0.1:0` with a per-boot `authToken`, strict origin-checked IPC, native folder picker, project switcher, and OS notifications for pending approvals.
 
 ---
 
-## Providers & Configuration
+## Providers, Local CLIs & Voice Configuration
 
 Resolution order (highest priority first): **CLI flags** → **Environment variables** → **`~/.config/grantbound/config.json`** → **Encrypted Secrets Vault (`OPENAI_API_KEY` / `ANTHROPIC_API_KEY`)**.
 
-| Env Var | CLI Flag | Purpose | Default |
-|---|---|---|---|
-| `OPENAI_API_KEY` | `--api-key` | OpenAI-compatible API key | — |
-| `OPENAI_BASE_URL` | `--base-url` | OpenAI-compatible base URL (OpenAI, OpenRouter, Ollama) | `https://api.openai.com/v1` |
-| `OPENAI_MODEL` | `--model` | Model ID | `gpt-4.1-mini` |
-| `ANTHROPIC_API_KEY` | `--api-key` | Native Anthropic Messages API key | — |
-| `ANTHROPIC_BASE_URL` | `--base-url` | Anthropic API root | `https://api.anthropic.com` |
-| `ANTHROPIC_MODEL` | `--model` | Anthropic model ID | `claude-sonnet-4-20250514` |
+| Provider / Mode | Env Var / Setting | Presets & Notes |
+|---|---|---|
+| **Anthropic (Native + Prompt Caching)** | `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL`, `ANTHROPIC_BASE_URL` | `claude-opus-5-5`, `claude-fable-5-2`, `claude-sonnet-5-5`, `claude-haiku-5-5` |
+| **OpenAI & Compatible (OpenRouter, Ollama, vLLM)** | `OPENAI_API_KEY`, `OPENAI_MODEL`, `OPENAI_BASE_URL` | `gpt-6.3-astra`, `gpt-6.2-sol`, `gpt-6.1-terra`, `gpt-6-luna`, or any custom endpoint |
+| **Local Coding CLIs** | `provider: claude-cli \| codex-cli` | Reuse your existing local `claude` or `codex` CLI subscription directly from Studio |
+| **Local Voice Dictation (`Alt+M`)** | Studio **Settings → Voice & Dictation** | 1-click install for Parakeet TDT 0.6B v2, Whisper.cpp, MLX Whisper, Faster-Whisper, or external Cohere/HTTP STT |
 
 Manage global preferences (`~/.config/grantbound/config.json`, `0600`):
 
@@ -242,18 +271,24 @@ grantbound subagent run reviewer "audit src/ for missing error handling"
 
 `grantbound serve` / `grantbound ui` exposes:
 
-- `GET /api/health` — Public workspace, mode, and `policyVersion` status
-- `GET /api/view[?subject=coder|human]` — Live Grantbound `AuthorizedView` projection with scoped `actionToken`s
-- `GET /api/events` & `GET /api/sessions/:id/events` — Real-time SSE stream (`text_delta`, `tool_start`, `tool_progress`, `tool_end`, `approval_required`, `view_emitted`, `view_invalidated`)
-- `GET / POST /api/sessions`, `POST /api/sessions/:id/{message,cancel,fork}` — Multi-turn session management
+- `GET /api/health` — Public workspace status (`workspace` path omitted until authenticated), mode, and `policyVersion`
+- `POST /api/auth/session` — Exchange a session token for an `HttpOnly; SameSite=Strict` cookie
+- `GET /api/workspace/browse`, `POST /api/workspace/switch`, `POST /api/workspace/create` — Browse directories, switch active workspace live, or create a new project (with optional `git init`)
+- `GET / PUT /api/config`, `POST /api/config/test` — Inspect/update model, CLI provider, theme, sandbox, and voice settings, and test live provider connectivity
+- `GET /api/view[?subject=coder|human&sessionId=...]` — Live Grantbound `AuthorizedView` projection with scoped `actionToken`s
+- `GET /api/events` & `GET /api/sessions/:id/events` — Real-time SSE stream (`text_delta`, `tool_start`, `tool_progress`, `tool_end`, `approval_required`, `workspace_changed`, `view_emitted`, `view_invalidated`)
+- `GET / POST /api/sessions`, `POST /api/sessions/new`, `PATCH / DELETE /api/sessions/:id`, `POST /api/sessions/:id/{message,cancel,fork}` — Multi-turn session management with per-chat approval modes
 - `GET /api/approvals`, `POST /api/approvals/:requestId` — Resolve pending confirmations (with optional `alwaysAllow: 'session' | 'workspace'`)
-- `GET / POST / DELETE /api/policies`, `POST /api/policies/mode` — Live policy inspection, mutation, and mode switching
-- `GET /api/receipts`, `POST /api/receipts/:id/reverse` — Audit log and cross-restart file undo
-- `GET /api/resources`, `GET / DELETE /api/delegations`, `GET /api/subagents`, `GET /api/views`, `POST /api/actions`
+- `GET / POST / PUT / DELETE /api/allowlist` — First-class editable Allowlist rules compiled into Grantbound policies
+- `GET / POST / DELETE /api/policies`, `POST /api/policies/:id/restore`, `POST /api/policies/restore-defaults`, `POST /api/policies/mode` — Live policy catalog inspection, mutation, restore, and mode switching
+- `GET /api/receipts[?limit=&offset=]`, `POST /api/receipts/:id/reverse` — Paginated audit log and cross-restart file undo
+- `GET / POST / PUT / DELETE /api/connectors`, `POST /api/connectors/:name/test`, `POST /api/connectors/reload` — MCP connector management & verification
+- `GET / PUT /api/memory`, `GET / PUT /api/instructions`, `GET /api/subagents`, `GET /api/resources`, `GET / DELETE /api/delegations`, `GET /api/views`, `POST /api/actions`
 - `GET / POST / DELETE /api/secrets` (write-only, metadata only) & `GET / POST / DELETE /api/vars`
+- `POST /api/voice/transcribe`, `GET /api/voice/models`, `POST /api/voice/models/:id/{install,use}`, `DELETE /api/voice/models/:id` — Local STT & 1-click voice model installer
 - `POST /mcp` — Standard MCP JSON-RPC endpoint backed by Grantbound
 
-All non-health routes enforce localhost-only CORS origin checks and optional Bearer / `HttpOnly; SameSite=Strict` cookie authentication (`--token` / auto-generated on `grantbound ui`).
+All routes enforce exact-port `Host` and CORS `Origin` validation, strict `Content-Security-Policy` / `X-Frame-Options: DENY` headers, and optional Bearer / `HttpOnly; SameSite=Strict` cookie authentication (`--token` / auto-generated on `grantbound ui`).
 
 ---
 
@@ -261,15 +296,15 @@ All non-health routes enforce localhost-only CORS origin checks and optional Bea
 
 | Path | Package / Role |
 |---|---|
-| `src/bin.ts` | Unified `grantbound` / `gb` / `harness` CLI entry point |
-| `packages/engine` | `@grantbound/harness-engine`: Grantbound wiring, tools, jail, sandbox, `SecretManager`, ReAct loop, compaction, checkpoints, SQLite store, providers, subagents, MCP loader, user config/doctor/daemon |
-| `packages/server` | `@grantbound/harness-server`: Transport-agnostic `HarnessSessionController` + hardened HTTP/SSE/MCP/static GUI server |
+| `src/bin.ts` | Unified `grantbound` / `gb` / `harness` CLI entry point (`v0.3.5`) |
+| `packages/engine` | `@grantbound/harness-engine`: `@grantbound/core` v0.5.0 wiring, tools, jail, sandbox, `SecretManager`, ReAct loop, prompt caching, parallel read-only tools, compaction, checkpoints, SQLite store, providers, local voice installer, subagents, MCP loader, user config/doctor/daemon |
+| `packages/server` | `@grantbound/harness-server`: Transport-agnostic `HarnessSessionController` + hardened HTTP/SSE/MCP/static GUI server (ETag/gzip caching, workspace switching) |
 | `packages/tui` | `@grantbound/harness-tui`: Interactive Ink terminal UI |
-| `packages/gui` | `@grantbound/harness-gui`: React + Vite Grantbound Studio (PWA with service worker, approval cards, policy/receipt/secret control plane) |
-| `packages/desktop` | `@grantbound/harness-desktop`: Native Electron wrapper (`.dmg` / `.exe` / `.AppImage`) |
-| `scripts/` | `bundle-cli.mjs` (esbuild single-file CLI), `build-sea.mjs` (Node 22 SEA), `install.sh` |
-| `packaging/homebrew/` | Homebrew formula (`grantbound.rb`) |
-| `.github/workflows/` | Automated multi-platform release workflow (`release.yml`) |
+| `packages/gui` | `@grantbound/harness-gui`: React + Vite Grantbound Studio (PWA with service worker, workspace switcher, approval cards, voice installer, allowlist/policy/receipt/connector/secret control plane) |
+| `packages/desktop` | `@grantbound/harness-desktop`: Native Electron wrapper (Apple-notarized `.dmg`, `.exe`, `.AppImage`, `.deb`) |
+| `scripts/` | `bundle-cli.mjs` (esbuild single-file CLI), `build-sea.mjs` (Node 22 SEA), `install.sh`, `install-desktop.sh` |
+| `packaging/homebrew/` | Homebrew CLI formula (`grantbound.rb`) and notarized Studio Desktop cask (`grantbound-studio.rb`) |
+| `.github/workflows/` | Automated multi-platform CLI SEA & Apple-notarized Studio Desktop release workflow (`release.yml`) |
 | `research/` | Karpathy-style autoresearch ratchet loop & benchmark batteries (HumanEval, HumanEval+, MultiPL-E TS) |
 
 ---
@@ -279,7 +314,7 @@ All non-health routes enforce localhost-only CORS origin checks and optional Bea
 ```bash
 npm run build:all   # topological build across all 5 packages + root CLI
 npm run check       # strict TypeScript check (tsc --noEmit) across workspaces
-npm test            # runs engine (65 tests) and server (4 tests) suites
+npm test            # runs engine (83 tests) and server (11 tests) suites (94 total)
 npm run bundle:cli  # builds standalone dist/bundle/grantbound.mjs + GUI assets
 ```
 
