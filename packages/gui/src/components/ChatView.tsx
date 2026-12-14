@@ -473,12 +473,28 @@ export function ChatView({
     setVoiceState('idle');
   };
 
+  const [submitting, setSubmitting] = useState(false);
+
+  const sendSafe = async (text: string, restoreOnFailure = false) => {
+    if (submitting || isRunning) return;
+    setSubmitting(true);
+    try {
+      await onSendPrompt(text);
+    } catch {
+      if (restoreOnFailure) {
+        handleTextareaChange(text);
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   const submit = async () => {
     const trimmed = prompt.trim();
-    if (!trimmed) return;
+    if (!trimmed || submitting || isRunning) return;
     setPrompt('');
     if (textareaRef.current) textareaRef.current.style.height = 'auto';
-    await onSendPrompt(trimmed);
+    await sendSafe(trimmed, true);
   };
 
   const formatTimer = (sec: number) => `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`;
@@ -597,7 +613,8 @@ export function ChatView({
                         key={sp}
                         type="button"
                         className="starter-card"
-                        onClick={() => void onSendPrompt(sp)}
+                        disabled={submitting || isRunning}
+                        onClick={() => void sendSafe(sp, false)}
                       >
                         {sp}
                       </button>
@@ -624,9 +641,16 @@ export function ChatView({
                       );
                     }
                     if (item.kind === 'error') {
+                      const needsModelConfig =
+                        item.text.includes('MODEL_NOT_CONFIGURED') || item.text.includes('CLI_NOT_FOUND');
                       return (
-                        <div key={item.id} className="alert-error">
-                          {item.text}
+                        <div key={item.id} className="alert-error error-with-action">
+                          <span>{item.text}</span>
+                          {needsModelConfig && (
+                            <button type="button" className="btn primary" onClick={onOpenModelSettings}>
+                              Open Model Settings
+                            </button>
+                          )}
                         </div>
                       );
                     }

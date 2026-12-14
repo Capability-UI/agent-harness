@@ -241,6 +241,15 @@ export function SettingsPage({
   const [osSandbox, setOsSandbox] = useState<'auto' | 'off'>('off');
   const [savedToast, setSavedToast] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
+  const [modelTesting, setModelTesting] = useState(false);
+  const [modelTestResult, setModelTestResult] = useState<{
+    ok: boolean;
+    provider: string;
+    model: string;
+    latencyMs?: number;
+    replyPreview?: string;
+    error?: string;
+  } | null>(null);
 
   // Voice & Dictation form state
   const [voiceEngine, setVoiceEngine] = useState<VoiceEngineKind>('local-http');
@@ -341,8 +350,8 @@ export function SettingsPage({
           flash(snap.activeJob.message || 'Voice model installed and configured.');
         }
       }
-    } catch {
-      // ignore transient network failure
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Failed to load voice models');
     }
   }, [flash, onRefreshSettings]);
 
@@ -448,6 +457,59 @@ export function SettingsPage({
       flash('Model & general settings saved.');
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'Failed to save settings');
+    }
+  };
+
+  const handleTestModelConnection = async () => {
+    setFormError(null);
+    setModelTestResult(null);
+    setModelTesting(true);
+    try {
+      const res = await apiFetch('/api/config/test', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          provider,
+          model: model.trim() || undefined,
+          baseUrl: isCliProvider ? undefined : (baseUrl.trim() || undefined),
+          cliPath: isCliProvider ? (cliPath.trim() || undefined) : undefined,
+          ...(!isCliProvider && apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
+        }),
+      });
+      const data = await res.json().catch(() => ({})) as {
+        ok?: boolean;
+        provider?: string;
+        model?: string;
+        latencyMs?: number;
+        replyPreview?: string;
+        error?: string;
+      };
+      if (res.ok && data.ok) {
+        setModelTestResult({
+          ok: true,
+          provider: data.provider ?? provider,
+          model: data.model ?? (model.trim() || 'default'),
+          latencyMs: data.latencyMs,
+          replyPreview: data.replyPreview,
+        });
+      } else {
+        setModelTestResult({
+          ok: false,
+          provider: data.provider ?? provider,
+          model: data.model ?? (model.trim() || 'default'),
+          latencyMs: data.latencyMs,
+          error: data.error ?? `Connection test failed (HTTP ${res.status})`,
+        });
+      }
+    } catch (err) {
+      setModelTestResult({
+        ok: false,
+        provider,
+        model: model.trim() || 'default',
+        error: err instanceof Error ? err.message : 'Connection test failed',
+      });
+    } finally {
+      setModelTesting(false);
     }
   };
 
@@ -762,7 +824,16 @@ export function SettingsPage({
                 <div className="form-row-2">
                   <label className="field">
                     <span>Provider</span>
-                    <select value={provider} onChange={e => setProvider(e.target.value as ProviderKind)}>
+                    <select
+                      value={provider}
+                      onChange={e => {
+                        const next = e.target.value as ProviderKind;
+                        setProvider(next);
+                        if (model && MODEL_PRESETS[provider].some(p => p.id === model) && !MODEL_PRESETS[next].some(p => p.id === model)) {
+                          setModel('');
+                        }
+                      }}
+                    >
                       <optgroup label="LLM APIs">
                         <option value="anthropic">Anthropic API (Claude)</option>
                         <option value="openai">OpenAI / Compatible API (OpenRouter, Ollama, vLLM)</option>
@@ -876,9 +947,43 @@ export function SettingsPage({
                   </label>
                 </div>
 
+                {modelTestResult && (
+                  modelTestResult.ok ? (
+                    <div className="callout-info" role="status">
+                      <span className="status-dot ok" />
+                      <div>
+                        <strong>
+                          Connected to {modelTestResult.provider} ({modelTestResult.model})
+                          {typeof modelTestResult.latencyMs === 'number' ? ` in ${modelTestResult.latencyMs}ms` : ''}
+                        </strong>
+                        {modelTestResult.replyPreview && <p>&ldquo;{modelTestResult.replyPreview}&rdquo;</p>}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="alert-error" role="alert">
+                      <strong>
+                        Connection test failed ({modelTestResult.provider} · {modelTestResult.model}):
+                      </strong>{' '}
+                      {modelTestResult.error}
+                    </div>
+                  )
+                )}
+
                 <div className="form-footer">
                   <span className="muted-tiny">Saved to <code>{settings?.doctor.configPath ?? '~/.config/grantbound/config.json'}</code></span>
-                  <button type="submit" className="btn primary">Save Settings</button>
+                  <div className="row-actions">
+                    <button
+                      type="button"
+                      className="btn subtle"
+                      disabled={modelTesting}
+                      onClick={() => void handleTestModelConnection()}
+                    >
+                      {modelTesting ? 'Testing…' : 'Test Connection'}
+                    </button>
+                    <button type="submit" className="btn primary" disabled={modelTesting}>
+                      Save Settings
+                    </button>
+                  </div>
                 </div>
               </form>
 
@@ -904,7 +1009,12 @@ export function SettingsPage({
                         <button
                           type="button"
                           className={`btn ${provider === cli.id ? 'primary' : 'subtle'}`}
-                          onClick={() => setProvider(cli.id)}
+                          onClick={() => {
+                            if (model && MODEL_PRESETS[provider].some(p => p.id === model) && !MODEL_PRESETS[cli.id].some(p => p.id === model)) {
+                              setModel('');
+                            }
+                            setProvider(cli.id);
+                          }}
                         >
                           {provider === cli.id ? 'Selected' : 'Use CLI'}
                         </button>

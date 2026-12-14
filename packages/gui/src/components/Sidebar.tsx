@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { basenamePath, formatRelativeTime, groupDateBucket } from '../api';
 import {
   MODE_BY_ID,
@@ -41,8 +41,9 @@ interface SidebarProps {
   onForkSession: (sessionId: string) => Promise<void>;
   onDeleteSession: (sessionId: string) => Promise<void>;
   onSelectNav: (nav: NavSection) => void;
-  onOpenFolder?: () => void;
-  onSwitchWorkspace?: (path: string) => void;
+  onOpenFolder: () => void;
+  onNewProject: () => void;
+  onSwitchWorkspace: (path: string) => void;
 }
 
 export function Sidebar({
@@ -64,12 +65,32 @@ export function Sidebar({
   onDeleteSession,
   onSelectNav,
   onOpenFolder,
+  onNewProject,
   onSwitchWorkspace,
 }: SidebarProps) {
   const [search, setSearch] = useState('');
   const [projectsOpen, setProjectsOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editValue, setEditValue] = useState('');
+  const switcherRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!projectsOpen) return;
+    const onDocMouseDown = (e: MouseEvent) => {
+      if (switcherRef.current && !switcherRef.current.contains(e.target as Node)) {
+        setProjectsOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setProjectsOpen(false);
+    };
+    document.addEventListener('mousedown', onDocMouseDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onDocMouseDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [projectsOpen]);
 
   const projectName = basenamePath(workspacePath || 'Workspace');
   const otherProjects = useMemo(
@@ -153,7 +174,7 @@ export function Sidebar({
       </div>
 
       {/* Project / Workspace Switcher */}
-      <div className="project-switcher">
+      <div className="project-switcher" ref={switcherRef}>
         <button
           type="button"
           className="project-trigger"
@@ -179,6 +200,29 @@ export function Sidebar({
               </div>
             </div>
 
+            <div className="project-dropdown-actions">
+              <button
+                type="button"
+                className="project-open-btn"
+                onClick={() => {
+                  setProjectsOpen(false);
+                  onOpenFolder();
+                }}
+              >
+                <FolderIcon size={13} /> Open Folder…
+              </button>
+              <button
+                type="button"
+                className="project-open-btn"
+                onClick={() => {
+                  setProjectsOpen(false);
+                  onNewProject();
+                }}
+              >
+                <PlusIcon size={13} /> New Project…
+              </button>
+            </div>
+
             {otherProjects.length > 0 && (
               <>
                 <div className="project-dropdown-label">Recent Projects</div>
@@ -187,14 +231,10 @@ export function Sidebar({
                     key={p}
                     type="button"
                     className="project-item"
-                    title={onSwitchWorkspace ? `Switch to ${p}` : `Run: grantbound studio --workspace "${p}"`}
+                    title={`Switch to ${p}`}
                     onClick={() => {
                       setProjectsOpen(false);
-                      if (onSwitchWorkspace) {
-                        onSwitchWorkspace(p);
-                      } else {
-                        void navigator.clipboard?.writeText(`grantbound studio --workspace "${p}"`);
-                      }
+                      onSwitchWorkspace(p);
                     }}
                   >
                     <FolderIcon size={13} />
@@ -205,19 +245,6 @@ export function Sidebar({
                   </button>
                 ))}
               </>
-            )}
-
-            {onOpenFolder && (
-              <button
-                type="button"
-                className="project-open-btn"
-                onClick={() => {
-                  setProjectsOpen(false);
-                  onOpenFolder();
-                }}
-              >
-                <PlusIcon size={13} /> Open Folder…
-              </button>
             )}
           </div>
         )}

@@ -36,11 +36,13 @@ import {
   readMcpConfigFile,
   redactUserConfig,
   registerWorkspaceResources,
+  resolveModelConfig,
   runAgentLoop,
   runDoctor,
   saveUserConfig,
   SecretManager,
   SessionLog,
+  stripReasoning,
   transcribeAudio,
   VOICE_MODEL_CATALOG,
   Workspace,
@@ -83,6 +85,7 @@ export type HarnessStreamEvent =
   | { type: 'view_emitted'; view: AgentGeneratedView }
   | { type: 'view_invalidated'; event: ViewInvalidationEvent }
   | { type: 'run_finished'; sessionId: string; result: LoopResult }
+  | { type: 'workspace_changed'; workspace: string; workspaceName: string; mode: ApprovalMode }
   | { type: 'error'; sessionId?: string; message: string };
 
 export type PolicyCategory = 'capability' | 'guardrail' | 'resource' | 'mode' | 'allowlist' | 'custom';
@@ -153,6 +156,18 @@ export interface StudioSettingsDto {
   workspace: string;
   workspaceName: string;
   defaultMode: ApprovalMode;
+}
+
+export interface ModelConnectionTestDto {
+  ok: boolean;
+  provider: ProviderKind | 'custom';
+  model: string;
+  baseUrl?: string;
+  cliPath?: string;
+  latencyMs: number;
+  replyPreview?: string;
+  error?: string;
+  errorCode?: string;
 }
 
 export interface VoiceModelsSnapshotDto {
@@ -230,7 +245,7 @@ function describePolicy(policy: Policy): { category: PolicyCategory; label: stri
     return {
       category: 'guardrail',
       label: `External-Input Guardrail: ${friendlyTarget(capId)}`,
-      description: `Escalates ${capId} to explicit human review whenever untrusted external data enters the chat.`,
+      description: `Escalates ${capId} to explicit human review whenever untrusted external input enters the chat.`,
     };
   }
   if (policy.id.includes('-cap-')) {
@@ -1000,6 +1015,94 @@ export class HarnessSessionController {
     return this.getSettings();
   }
 
+  async testModelConnection(overrides?: {
+    provider?: ProviderKind;
+    model?: string;
+    baseUrl?: string;
+    cliPath?: string;
+    apiKey?: string;
+  }): Promise<ModelConnectionTestDto> {
+    const started = Date.now();
+    const cleanOverrides = {
+      ...(overrides?.provider ? { provider: overrides.provider } : {}),
+      ...(overrides?.model?.trim() ? { model: overrides.model.trim() } : {}),
+      ...(overrides?.baseUrl?.trim() ? { baseUrl: overrides.baseUrl.trim() } : {}),
+      ...(overrides?.cliPath?.trim() ? { cliPath: overrides.cliPath.trim() } : {}),
+      ...(overrides?.apiKey?.trim() ? { apiKey: overrides.apiKey.trim() } : {}),
+    };
+    const hasOverrides = Object.keys(cleanOverrides).length > 0;
+
+    let resolvedCfg = resolveModelConfig(hasOverrides ? cleanOverrides : undefined, this.workspace.root);
+    let candidateModel: LanguageModel | undefined;
+
+    if (this.hasInjectedModel && this.model && !hasOverrides) {
+      candidateModel = this.model;
+    } else if (resolvedCfg) {
+      candidateModel = createModel(hasOverrides ? cleanOverrides : undefined, this.workspace.root);
+    }
+
+    const providerLabel: ProviderKind | 'custom' = resolvedCfg?.provider ?? cleanOverrides.provider ?? (this.hasInjectedModel && !hasOverrides ? 'custom' : 'openai');
+    const modelLabel = resolvedCfg?.model || cleanOverrides.model || (providerLabel === 'claude-cli' || providerLabel === 'codex-cli' ? 'CLI default' : 'default');
+
+    if (!candidateModel) {
+      const needsKeyHint =
+        providerLabel === 'anthropic'
+          ? 'Enter an Anthropic API key (or save ANTHROPIC_API_KEY in Secrets Vault) before testing.'
+          : 'Enter an OpenAI API key, save OPENAI_API_KEY in Secrets Vault, or set a local loopback Base URL (e.g. http://localhost:11434/v1).';
+      return {
+        ok: false,
+        provider: providerLabel,
+        model: modelLabel,
+        baseUrl: resolvedCfg?.baseUrl ?? cleanOverrides.baseUrl,
+        cliPath: resolvedCfg?.cliPath ?? cleanOverrides.cliPath,
+        latencyMs: Date.now() - started,
+        error: needsKeyHint,
+        errorCode: 'MODEL_NOT_CONFIGURED',
+      };
+    }
+
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 25_000);
+    timer.unref?.();
+
+    const probeMessages: ChatMessage[] = [
+      { role: 'user', content: 'Reply with OK' },
+    ];
+
+    try {
+      const turn = candidateModel.stream
+        ? await candidateModel.stream(probeMessages, [], { signal: ac.signal })
+        : await candidateModel.complete(probeMessages, []);
+      const cleaned = stripReasoning(turn.text || '').replace(/\s+/g, ' ').trim();
+      return {
+        ok: true,
+        provider: providerLabel,
+        model: modelLabel,
+        baseUrl: resolvedCfg?.baseUrl || undefined,
+        cliPath: resolvedCfg?.cliPath || undefined,
+        latencyMs: Date.now() - started,
+        replyPreview: cleaned ? cleaned.slice(0, 120) : 'Connected (empty reply)',
+      };
+    } catch (err) {
+      const rawMessage = err instanceof Error ? err.message : String(err);
+      const message = ac.signal.aborted
+        ? 'Connection test timed out after 25s.'
+        : rawMessage;
+      return {
+        ok: false,
+        provider: providerLabel,
+        model: modelLabel,
+        baseUrl: resolvedCfg?.baseUrl || undefined,
+        cliPath: resolvedCfg?.cliPath || undefined,
+        latencyMs: Date.now() - started,
+        error: message,
+        errorCode: 'CONNECTION_FAILED',
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async transcribeAudio(
     audio: Buffer,
     options?: { mimeType?: string; overrideConfig?: Partial<VoiceConfig> },
@@ -1196,6 +1299,7 @@ export class HarnessSessionController {
       : this.approvalMode;
     this.sessionModes.set(sessionId, mode);
     applySessionApprovalMode(this.grantbound, sessionId, mode, this.coder.id);
+    this.syncBuiltInPoliciesByPrefix(`session-mode-${this.coder.id}-${sessionId}-`);
     return this.store.upsertSessionMeta(this.coder.id, sessionId, {
       title: options.title?.trim() || undefined,
       approvalMode: mode,
@@ -1340,6 +1444,10 @@ export class HarnessSessionController {
     return true;
   }
 
+  isSessionRunning(sessionId: string): boolean {
+    return this.activeControllers.has(sessionId);
+  }
+
   startMessage(options: {
     sessionId?: string;
     prompt: string;
@@ -1347,9 +1455,13 @@ export class HarnessSessionController {
     approvalMode?: ApprovalMode;
   }): { sessionId: string; promise: Promise<LoopResult> } {
     const sessionId = options.sessionId ?? randomUUID();
+    if (this.activeControllers.has(sessionId)) {
+      throw new Error('SESSION_ALREADY_RUNNING: Wait for the current response to finish or stop it before sending another message.');
+    }
     if (options.approvalMode && isValidMode(options.approvalMode)) {
       this.sessionModes.set(sessionId, options.approvalMode);
       applySessionApprovalMode(this.grantbound, sessionId, options.approvalMode, this.coder.id);
+      this.syncBuiltInPoliciesByPrefix(`session-mode-${this.coder.id}-${sessionId}-`);
       void this.store.upsertSessionMeta(this.coder.id, sessionId, { approvalMode: options.approvalMode }).catch(() => {});
     }
     const effectiveMode = this.getMode(sessionId);
@@ -1367,7 +1479,7 @@ export class HarnessSessionController {
           }
         }
         if (!this.model) {
-          throw new Error('MODEL_NOT_CONFIGURED: Configure an OpenAI or Anthropic API key in Settings → General & Models (or Secrets Vault).');
+          throw new Error('MODEL_NOT_CONFIGURED: Configure an OpenAI, Anthropic, local Ollama, or Claude/Codex CLI provider in Settings -> General & Models.');
         }
         const state = await loadHarnessState(this.workspace, this.store, this.coder.id);
         const session = new SessionLog(this.workspace, sessionId, this.store, this.coder.id);

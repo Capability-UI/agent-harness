@@ -183,10 +183,14 @@ export class OpenAiCompatibleModel implements LanguageModel {
         }
         return { role: message.role, content: message.content };
       }),
-      tools: tools.map(tool => ({
-        type: 'function',
-        function: { name: codec.toWire(tool.name), description: tool.description, parameters: tool.inputSchema },
-      })),
+      ...(tools.length > 0
+        ? {
+            tools: tools.map(tool => ({
+              type: 'function',
+              function: { name: codec.toWire(tool.name), description: tool.description, parameters: tool.inputSchema },
+            })),
+          }
+        : {}),
     };
     const payload = JSON.stringify(body);
     let lastError: unknown;
@@ -272,10 +276,14 @@ export class OpenAiCompatibleModel implements LanguageModel {
         }
         return { role: message.role, content: message.content };
       }),
-      tools: tools.map(tool => ({
-        type: 'function',
-        function: { name: codec.toWire(tool.name), description: tool.description, parameters: tool.inputSchema },
-      })),
+      ...(tools.length > 0
+        ? {
+            tools: tools.map(tool => ({
+              type: 'function',
+              function: { name: codec.toWire(tool.name), description: tool.description, parameters: tool.inputSchema },
+            })),
+          }
+        : {}),
     };
 
     const response = await fetch(url, {
@@ -415,15 +423,18 @@ export function resolveModelConfig(overrides?: Partial<ModelConfig>, workspaceRo
       model: overrides?.model ?? process.env.ANTHROPIC_MODEL ?? (saved.provider === 'anthropic' ? saved.model : undefined) ?? 'claude-opus-5-5',
     };
   }
+  const baseUrl = overrides?.baseUrl ?? process.env.OPENAI_BASE_URL ?? (saved.provider !== 'anthropic' ? saved.baseUrl : undefined) ?? 'https://api.openai.com/v1';
+  const isLoopback = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/i.test(baseUrl.trim());
   const apiKey =
     overrides?.apiKey
     ?? process.env.OPENAI_API_KEY
     ?? (saved.provider !== 'anthropic' ? saved.apiKey : undefined)
-    ?? vaultOpenAiKey;
+    ?? vaultOpenAiKey
+    ?? (isLoopback ? 'local' : undefined);
   if (!apiKey) return undefined;
   return {
     apiKey,
-    baseUrl: overrides?.baseUrl ?? process.env.OPENAI_BASE_URL ?? (saved.provider !== 'anthropic' ? saved.baseUrl : undefined) ?? 'https://api.openai.com/v1',
+    baseUrl,
     model: overrides?.model ?? process.env.OPENAI_MODEL ?? (saved.provider !== 'anthropic' ? saved.model : undefined) ?? DEFAULT_MODEL,
   };
 }
