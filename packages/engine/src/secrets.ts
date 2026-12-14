@@ -4,7 +4,7 @@ import {
   createHash,
   randomBytes,
 } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import type { Grantbound } from '@grantbound/core';
@@ -199,10 +199,35 @@ function secretAllowsTarget(allow: string[], target: string): boolean {
 }
 
 export class SecretManager {
+  private redactionCache?: {
+    signature: string;
+    entries: Array<{ name: string; value: string }>;
+    maxLen: number;
+  };
+
   constructor(
     private readonly workspaceRoot?: string,
     private readonly env: NodeJS.ProcessEnv = process.env,
   ) {}
+
+  private invalidateRedactionCache(): void {
+    this.redactionCache = undefined;
+  }
+
+  private vaultCacheSignature(): string {
+    const scopes: SecretScope[] = this.workspaceRoot ? ['workspace', 'global'] : ['global'];
+    return scopes
+      .map(scope => {
+        const p = secretVaultPath(scope, this.workspaceRoot, this.env);
+        try {
+          const st = statSync(p);
+          return `${p}:${st.mtimeMs}:${st.size}`;
+        } catch {
+          return `${p}:missing`;
+        }
+      })
+      .join('|');
+  }
 
   async setSecret(
     name: string,
@@ -225,6 +250,7 @@ export class SecretManager {
       ...encrypted,
     };
     await writeVault(path, vault);
+    this.invalidateRedactionCache();
     return {
       name: validName,
       scope,
@@ -241,6 +267,7 @@ export class SecretManager {
     if (!(validName in vault.secrets)) return false;
     delete vault.secrets[validName];
     await writeVault(path, vault);
+    this.invalidateRedactionCache();
     return true;
   }
 
@@ -308,8 +335,15 @@ export class SecretManager {
 
   /** Return all distinct decrypted secret values across both scopes solely for output redaction (never exposed to LLM). */
   allSecretValuesForRedaction(): Array<{ name: string; value: string }> {
+    const signature = this.vaultCacheSignature();
+    if (this.redactionCache && this.redactionCache.signature === signature) {
+      return this.redactionCache.entries;
+    }
     const key = loadMasterKeySync(this.env);
-    if (!key) return [];
+    if (!key) {
+      this.redactionCache = { signature, entries: [], maxLen: 0 };
+      return [];
+    }
     const seenValues = new Set<string>();
     const out: Array<{ name: string; value: string }> = [];
     const scopes: SecretScope[] = this.workspaceRoot ? ['workspace', 'global'] : ['global'];
@@ -326,16 +360,16 @@ export class SecretManager {
       }
     }
     // Redact longest secrets first so overlapping substrings cannot leak
-    return out.sort((a, b) => b.value.length - a.value.length);
+    out.sort((a, b) => b.value.length - a.value.length);
+    const maxLen = out[0]?.value.length ?? 0;
+    this.redactionCache = { signature, entries: out, maxLen };
+    return out;
   }
 
   /** Maximum length of any stored secret (used for streaming redaction overlap buffering). */
   maxSecretLength(): number {
-    let max = 0;
-    for (const { value } of this.allSecretValuesForRedaction()) {
-      if (value.length > max) max = value.length;
-    }
-    return max;
+    this.allSecretValuesForRedaction();
+    return this.redactionCache?.maxLen ?? 0;
   }
 
   /** Scrub any stored secret value out of tool observations, stdout, or stderr before returning to the model. */

@@ -222,7 +222,7 @@ function ApprovalPromptCard({
   );
 }
 
-function ToolActivityRow({
+const ToolActivityRow = React.memo(function ToolActivityRow({
   item,
   onUndo,
 }: {
@@ -231,7 +231,7 @@ function ToolActivityRow({
 }) {
   const [expanded, setExpanded] = useState(false);
   const status = item.toolStatus ?? 'succeeded';
-  const toolOutBytes = item.toolOutput ? new TextEncoder().encode(item.toolOutput).length : 0;
+  const toolOutBytes = expanded && item.toolOutput ? new TextEncoder().encode(item.toolOutput).length : 0;
 
   return (
     <div className={`tool-row status-${status}`}>
@@ -284,7 +284,7 @@ function ToolActivityRow({
       )}
     </div>
   );
-}
+});
 
 export function ChatView({
   workspaceName,

@@ -46,7 +46,7 @@ interface SidebarProps {
   onSwitchWorkspace: (path: string) => void;
 }
 
-export function Sidebar({
+export const Sidebar = React.memo(function Sidebar({
   collapsed,
   onToggleCollapse,
   workspacePath,
@@ -399,4 +399,4 @@ export function Sidebar({
       </nav>
     </aside>
   );
-}
+});

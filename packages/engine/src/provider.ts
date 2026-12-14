@@ -286,18 +286,43 @@ export class OpenAiCompatibleModel implements LanguageModel {
         : {}),
     };
 
-    const response = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        authorization: `Bearer ${this.options.apiKey}`,
-      },
-      body: JSON.stringify(body),
-      signal: options?.signal,
-    });
-    if (!response.ok || !response.body) {
-      const detail = await response.text().catch(() => '');
-      throw new Error(`MODEL_HTTP_${response.status}: ${detail.slice(0, 500)}`);
+    const payloadStr = JSON.stringify(body);
+    let response: Response | undefined;
+    let lastError: unknown;
+    for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+      try {
+        response = await fetch(url, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${this.options.apiKey}`,
+          },
+          body: payloadStr,
+          signal: options?.signal,
+        });
+      } catch (err) {
+        if (options?.signal?.aborted) throw err;
+        lastError = err;
+        if (attempt < MAX_ATTEMPTS - 1) {
+          await sleep(150 * 2 ** attempt);
+          continue;
+        }
+        throw err;
+      }
+      if (!response.ok) {
+        const detail = await response.text().catch(() => '');
+        const error = new Error(`MODEL_HTTP_${response.status}: ${detail.slice(0, 500)}`);
+        lastError = error;
+        if (isRetryableStatus(response.status) && attempt < MAX_ATTEMPTS - 1) {
+          await sleep(150 * 2 ** attempt);
+          continue;
+        }
+        throw error;
+      }
+      break;
+    }
+    if (!response || !response.ok || !response.body) {
+      throw lastError instanceof Error ? lastError : new Error('MODEL_HTTP_UNKNOWN: stream failed');
     }
 
     const reader = response.body.getReader();

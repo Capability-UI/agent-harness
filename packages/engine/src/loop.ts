@@ -273,45 +273,99 @@ export async function runAgentLoop(options: {
         return { text: lastText, turns: turn, stopReason: 'model_halt', sessionId: session.id, usage, provenance: [...sessionProvenance] };
       }
 
-      for (const call of assistant.toolCalls) {
+      const isParallelSafeReadOnly = (call: ToolCall): boolean => {
+        const cap = projectedView.byId.get(call.name);
+        if (!cap || needsConfirmation(cap)) return false;
+        if (cap.sideEffects && cap.sideEffects.length > 0) return false;
+        if (call.name === 'harness.subagent.run') return false;
+        const res = grantbound.getResource(call.name);
+        if (res?.provenanceTags && res.provenanceTags.length > 0) return false;
+        return true;
+      };
+
+      for (let i = 0; i < assistant.toolCalls.length; ) {
         if (signal?.aborted) break;
         await ensureFreshView();
-        const failed = await dispatchTool({
-          grantbound,
-          coder,
-          workspace,
-          session,
-          secrets,
-          messages,
-          call,
-          channel,
-          onBehalfOf,
-          sessionProvenance,
-          authorizedCap: projectedView.byId.get(call.name),
-          refreshView: ensureFreshView,
-          checkpoints,
-          signal,
-          callbacks,
-          hooks,
-        });
-        if (failed) {
-          const sig = `${call.name}:${call.arguments}`;
-          consecutiveFailures = sig === lastFailureSignature ? consecutiveFailures + 1 : 1;
-          lastFailureSignature = sig;
-          if (consecutiveFailures >= maxConsecutiveFailures) {
-            await session.append({ kind: 'stop', at: nowIso(), reason: 'loop_circuit_breaker' });
-            return {
-              text: `${lastText}\n\n[Circuit breaker triggered after ${consecutiveFailures} repeated failing calls to ${call.name}]`,
-              turns: turn,
-              stopReason: 'loop_circuit_breaker',
-              sessionId: session.id,
-              usage,
-              provenance: [...sessionProvenance],
-            };
+
+        // Group contiguous read-only tool calls (2+) to run concurrently for lower latency
+        const batch: ToolCall[] = [assistant.toolCalls[i]!];
+        if (isParallelSafeReadOnly(batch[0]!)) {
+          while (i + batch.length < assistant.toolCalls.length && isParallelSafeReadOnly(assistant.toolCalls[i + batch.length]!)) {
+            batch.push(assistant.toolCalls[i + batch.length]!);
           }
+        }
+        i += batch.length;
+
+        let batchResults: Array<{ call: ToolCall; failed: boolean }>;
+        if (batch.length > 1) {
+          const perCallMessages: ChatMessage[][] = batch.map(() => []);
+          const failures = await Promise.all(
+            batch.map((call, idx) =>
+              dispatchTool({
+                grantbound,
+                coder,
+                workspace,
+                session,
+                secrets,
+                messages: perCallMessages[idx]!,
+                call,
+                channel,
+                onBehalfOf,
+                sessionProvenance,
+                authorizedCap: projectedView.byId.get(call.name),
+                refreshView: ensureFreshView,
+                checkpoints,
+                signal,
+                callbacks,
+                hooks,
+              }),
+            ),
+          );
+          for (const msgs of perCallMessages) messages.push(...msgs);
+          batchResults = batch.map((call, idx) => ({ call, failed: failures[idx]! }));
         } else {
-          consecutiveFailures = 0;
-          lastFailureSignature = '';
+          const call = batch[0]!;
+          const failed = await dispatchTool({
+            grantbound,
+            coder,
+            workspace,
+            session,
+            secrets,
+            messages,
+            call,
+            channel,
+            onBehalfOf,
+            sessionProvenance,
+            authorizedCap: projectedView.byId.get(call.name),
+            refreshView: ensureFreshView,
+            checkpoints,
+            signal,
+            callbacks,
+            hooks,
+          });
+          batchResults = [{ call, failed }];
+        }
+
+        for (const { call, failed } of batchResults) {
+          if (failed) {
+            const sig = `${call.name}:${call.arguments}`;
+            consecutiveFailures = sig === lastFailureSignature ? consecutiveFailures + 1 : 1;
+            lastFailureSignature = sig;
+            if (consecutiveFailures >= maxConsecutiveFailures) {
+              await session.append({ kind: 'stop', at: nowIso(), reason: 'loop_circuit_breaker' });
+              return {
+                text: `${lastText}\n\n[Circuit breaker triggered after ${consecutiveFailures} repeated failing calls to ${call.name}]`,
+                turns: turn,
+                stopReason: 'loop_circuit_breaker',
+                sessionId: session.id,
+                usage,
+                provenance: [...sessionProvenance],
+              };
+            }
+          } else {
+            consecutiveFailures = 0;
+            lastFailureSignature = '';
+          }
         }
       }
     }

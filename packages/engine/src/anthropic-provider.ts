@@ -15,11 +15,31 @@ export interface AnthropicConfig {
   maxTokens?: number;
 }
 
+const ANTHROPIC_MAX_ATTEMPTS = 3;
+
+function isRetryableAnthropicStatus(status: number): boolean {
+  return status === 408 || status === 429 || (status >= 500 && status <= 599);
+}
+
+function sleepMs(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason ?? new Error('ABORTED'));
+      return;
+    }
+    const timer = setTimeout(resolve, ms);
+    signal?.addEventListener('abort', () => {
+      clearTimeout(timer);
+      reject(signal.reason ?? new Error('ABORTED'));
+    }, { once: true });
+  });
+}
+
 /**
  * Native Anthropic Messages API provider with:
- * - Prefix-stable prompt caching (`cache_control: { type: 'ephemeral' }` on system prompt & last tool)
+ * - Prefix-stable prompt caching (`cache_control: { type: 'ephemeral' }` on static system prefix, last tool, and rolling conversation history)
  * - Full SSE streaming (`text_delta`, `thinking_delta`, `input_json_delta` tool calls)
- * - Accurate token & cache-read usage reporting
+ * - Accurate token & cache-read/write usage reporting + transient retry backoff
  */
 export class AnthropicModel implements LanguageModel {
   private readonly baseUrl: string;
@@ -42,13 +62,24 @@ export class AnthropicModel implements LanguageModel {
     }
     const codec = createToolNameCodec(originalNames);
 
-    const systemParts = messages.filter(m => m.role === 'system').map(m => m.content).filter(Boolean);
-    const system = systemParts.length
-      ? [{ type: 'text', text: systemParts.join('\n\n'), cache_control: { type: 'ephemeral' } }]
-      : undefined;
+    const systemJoined = messages.filter(m => m.role === 'system').map(m => m.content).filter(Boolean).join('\n\n');
+    let system: Array<{ type: 'text'; text: string; cache_control?: { type: 'ephemeral' } }> | undefined;
+    if (systemJoined) {
+      const dynamicSplitIdx = systemJoined.indexOf('\n\n## Goal\n');
+      if (dynamicSplitIdx > 0) {
+        const staticPrefix = systemJoined.slice(0, dynamicSplitIdx);
+        const dynamicSuffix = systemJoined.slice(dynamicSplitIdx + 2);
+        system = [
+          { type: 'text', text: staticPrefix, cache_control: { type: 'ephemeral' } },
+          { type: 'text', text: dynamicSuffix },
+        ];
+      } else {
+        system = [{ type: 'text', text: systemJoined, cache_control: { type: 'ephemeral' } }];
+      }
+    }
 
-    const nonSystem: Array<{ role: 'user' | 'assistant'; content: unknown[] }> = [];
-    const pushBlocks = (role: 'user' | 'assistant', blocks: unknown[]) => {
+    const nonSystem: Array<{ role: 'user' | 'assistant'; content: Array<Record<string, unknown>> }> = [];
+    const pushBlocks = (role: 'user' | 'assistant', blocks: Array<Record<string, unknown>>) => {
       const prev = nonSystem[nonSystem.length - 1];
       if (prev && prev.role === role) {
         prev.content.push(...blocks);
@@ -61,7 +92,7 @@ export class AnthropicModel implements LanguageModel {
       if (msg.role === 'tool') {
         pushBlocks('user', [{ type: 'tool_result', tool_use_id: msg.toolCallId ?? 'unknown', content: msg.content }]);
       } else if (msg.role === 'assistant') {
-        const blocks: unknown[] = [];
+        const blocks: Array<Record<string, unknown>> = [];
         if (msg.content) blocks.push({ type: 'text', text: msg.content });
         for (const tc of msg.toolCalls ?? []) {
           let parsed: unknown = {};
@@ -71,6 +102,19 @@ export class AnthropicModel implements LanguageModel {
         pushBlocks('assistant', blocks.length ? blocks : [{ type: 'text', text: '' }]);
       } else {
         pushBlocks('user', [{ type: 'text', text: msg.content }]);
+      }
+    }
+
+    // Add a rolling cache breakpoint on the latest user/tool turn in multi-turn conversations
+    // so prefix tokens across tool iterations hit Anthropic's prompt cache.
+    if (nonSystem.length >= 3) {
+      for (let i = nonSystem.length - 1; i >= 0; i--) {
+        const turn = nonSystem[i]!;
+        if (turn.role === 'user' && turn.content.length > 0) {
+          const lastBlock = turn.content[turn.content.length - 1]!;
+          lastBlock.cache_control = { type: 'ephemeral' };
+          break;
+        }
       }
     }
 
@@ -94,23 +138,56 @@ export class AnthropicModel implements LanguageModel {
     };
   }
 
+  private async fetchWithRetry(payload: string, signal?: AbortSignal): Promise<Response> {
+    let lastError: unknown;
+    for (let attempt = 0; attempt < ANTHROPIC_MAX_ATTEMPTS; attempt++) {
+      let res: Response;
+      try {
+        res = await fetch(`${this.baseUrl}/v1/messages`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'x-api-key': this.options.apiKey,
+            'anthropic-version': '2023-06-01',
+          },
+          body: payload,
+          signal,
+        });
+      } catch (err) {
+        if (signal?.aborted) throw err;
+        lastError = err;
+        if (attempt < ANTHROPIC_MAX_ATTEMPTS - 1) {
+          await sleepMs(150 * 2 ** attempt, signal);
+          continue;
+        }
+        throw err;
+      }
+      if (!res.ok) {
+        const detail = await res.text().catch(() => '');
+        const error = new Error(`ANTHROPIC_HTTP_${res.status}: ${detail.slice(0, 500)}`);
+        lastError = error;
+        if (isRetryableAnthropicStatus(res.status) && attempt < ANTHROPIC_MAX_ATTEMPTS - 1) {
+          await sleepMs(150 * 2 ** attempt, signal);
+          continue;
+        }
+        throw error;
+      }
+      return res;
+    }
+    throw lastError instanceof Error ? lastError : new Error('ANTHROPIC_HTTP_UNKNOWN: request failed');
+  }
+
   async complete(messages: ChatMessage[], tools: ToolSpec[]): Promise<AssistantTurn> {
     const { codec, body } = this.buildBody(messages, tools, false);
-    const res = await fetch(`${this.baseUrl}/v1/messages`, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        'x-api-key': this.options.apiKey,
-        'anthropic-version': '2023-06-01',
-      },
-      body: JSON.stringify(body),
-    });
-    if (!res.ok) {
-      throw new Error(`ANTHROPIC_HTTP_${res.status}: ${(await res.text()).slice(0, 500)}`);
-    }
+    const res = await this.fetchWithRetry(JSON.stringify(body));
     const json = (await res.json()) as {
       content?: Array<{ type: string; text?: string; id?: string; name?: string; input?: unknown }>;
-      usage?: { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number };
+      usage?: {
+        input_tokens?: number;
+        output_tokens?: number;
+        cache_read_input_tokens?: number;
+        cache_creation_input_tokens?: number;
+      };
     };
     const textParts: string[] = [];
     const toolCalls: ToolCall[] = [];
@@ -126,7 +203,7 @@ export class AnthropicModel implements LanguageModel {
     }
     const usage: TokenUsage | undefined = json.usage
       ? {
-          inputTokens: json.usage.input_tokens ?? 0,
+          inputTokens: (json.usage.input_tokens ?? 0) + (json.usage.cache_creation_input_tokens ?? 0),
           outputTokens: json.usage.output_tokens ?? 0,
           cachedTokens: json.usage.cache_read_input_tokens ?? 0,
         }
@@ -136,18 +213,9 @@ export class AnthropicModel implements LanguageModel {
 
   async stream(messages: ChatMessage[], tools: ToolSpec[], options?: StreamOptions): Promise<AssistantTurn> {
     const { codec, body } = this.buildBody(messages, tools, true);
-    const res = await fetch(`${this.baseUrl}/v1/messages`, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        'x-api-key': this.options.apiKey,
-        'anthropic-version': '2023-06-01',
-      },
-      body: JSON.stringify(body),
-      signal: options?.signal,
-    });
-    if (!res.ok || !res.body) {
-      throw new Error(`ANTHROPIC_HTTP_${res.status}: ${(await res.text()).slice(0, 500)}`);
+    const res = await this.fetchWithRetry(JSON.stringify(body), options?.signal);
+    if (!res.body) {
+      throw new Error(`ANTHROPIC_HTTP_${res.status}: empty response stream`);
     }
 
     const reader = res.body.getReader();
@@ -172,9 +240,17 @@ export class AnthropicModel implements LanguageModel {
         try { ev = JSON.parse(payload) as Record<string, unknown>; } catch { continue; }
         const type = String(ev.type ?? '');
         if (type === 'message_start') {
-          const u = (ev.message as { usage?: { input_tokens?: number; cache_read_input_tokens?: number } } | undefined)?.usage;
+          const u = (
+            ev.message as {
+              usage?: {
+                input_tokens?: number;
+                cache_read_input_tokens?: number;
+                cache_creation_input_tokens?: number;
+              };
+            } | undefined
+          )?.usage;
           if (u) {
-            usage.inputTokens += u.input_tokens ?? 0;
+            usage.inputTokens += (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0);
             usage.cachedTokens = (usage.cachedTokens ?? 0) + (u.cache_read_input_tokens ?? 0);
           }
         } else if (type === 'message_delta') {

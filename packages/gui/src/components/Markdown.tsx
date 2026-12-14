@@ -54,7 +54,7 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
   );
 }
 
-export function MarkdownContent({ text }: { text: string }) {
+export const MarkdownContent = React.memo(function MarkdownContent({ text }: { text: string }) {
   const blocks: React.ReactNode[] = [];
   const lines = text.split('\n');
   let i = 0;
@@ -133,7 +133,7 @@ export function MarkdownContent({ text }: { text: string }) {
   }
 
   return <div className="md-body">{blocks}</div>;
-}
+});
 
 export function DiffPreview({ path, oldString, newString }: { path?: string; oldString: string; newString: string }) {
   const oldLines = oldString.split('\n');
