@@ -101,13 +101,13 @@ export function installDefaultResourcePolicies(grantbound: Grantbound, coderId: 
     priority: 100,
   });
 
-  // Information-flow external-input guardrail: if session context carries untrusted external provenance,
-  // require explicit human_review before running shell, exec, file mutations, or spawning subagents for ANY agent
-  // (priority 50 > normal 10 and > turbo 30 / session modes 22-35).
+  // Information-flow external-input guardrail (`effect: 'escalate'`): if session context carries
+  // untrusted external provenance, require explicit human_review before running shell, exec, file
+  // mutations, or spawning subagents for ANY already-permitted agent — without ever granting
+  // access to agents (such as read-only subagents) that lack an allow policy.
   for (const capId of EXTERNAL_INPUT_GUARDED_CAPABILITIES) {
-    grantbound.policy.replace({
+    grantbound.policy.guardrail({
       id: `external-input-guard-${capId}`,
-      effect: 'allow',
       principal: { type: 'agent' },
       operation: 'execute',
       resource: { id: capId },

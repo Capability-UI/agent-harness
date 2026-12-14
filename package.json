@@ -42,7 +42,7 @@
   },
   "license": "MIT",
   "dependencies": {
-    "@grantbound/core": "git+https://github.com/Grantbound/grantbound.git#ee6e420971c30740503ce82a84686e15dfe35c94",
+    "@grantbound/core": "git+https://github.com/Grantbound/grantbound.git#0c14b7836ad6409dd4cabd81b91f75b29578f3f2",
     "@grantbound/harness-engine": "*",
     "@grantbound/harness-server": "*",
     "@grantbound/harness-tui": "*"
