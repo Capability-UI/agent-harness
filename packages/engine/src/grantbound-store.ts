@@ -39,6 +39,7 @@ create table if not exists harness_session_meta (
   run_id text not null,
   title text,
   approval_mode text,
+  provenance text,
   created_at text not null,
   updated_at text not null,
   primary key(subject, run_id)
@@ -59,6 +60,7 @@ export interface SessionMeta {
   runId: string;
   title?: string;
   approvalMode?: ApprovalMode;
+  provenance?: string[];
   createdAt: string;
   updatedAt: string;
 }
@@ -94,11 +96,12 @@ export interface GrantboundStore {
   appendSessionEvent(subject: string, runId: string, event: unknown): Promise<void>;
   readSession(requester: string, owner: string, runId: string): Promise<unknown[]>;
   getSessionMeta(owner: string, runId: string): Promise<SessionMeta | undefined>;
-  upsertSessionMeta(owner: string, runId: string, patch: { title?: string; approvalMode?: ApprovalMode }): Promise<SessionMeta>;
+  upsertSessionMeta(owner: string, runId: string, patch: { title?: string; approvalMode?: ApprovalMode; provenance?: string[] }): Promise<SessionMeta>;
   deleteSession(owner: string, runId: string): Promise<boolean>;
   listSessions(subject?: string): Promise<SessionSummary[]>;
   forkSession(owner: string, sourceRunId: string, newRunId: string): Promise<number>;
   saveCheckpoint(cp: FileCheckpoint): Promise<void>;
+  deleteCheckpoint(requestId: string): Promise<void>;
   bindCheckpointReceipt(requestId: string, receiptId: string): Promise<void>;
   getCheckpoint(receiptOrRequestId: string): Promise<FileCheckpoint | undefined>;
   close(): void;
@@ -163,6 +166,7 @@ export function openGrantboundStore(workspace: Workspace): GrantboundStore {
     'alter table gb_receipts add column reversible_by text',
     'alter table gb_delegation_grants add column parent_grant_id text',
     'alter table gb_delegation_grants add column max_depth integer not null default 0',
+    'alter table harness_session_meta add column provenance text',
   ]) {
     try { handle.exec(ddl); } catch { /* column already exists */ }
   }
@@ -340,19 +344,31 @@ export function openGrantboundStore(workspace: Workspace): GrantboundStore {
         run_id: string;
         title: string | null;
         approval_mode: string | null;
+        provenance: string | null;
         created_at: string;
         updated_at: string;
       }>(
-        'select subject, run_id, title, approval_mode, created_at, updated_at from harness_session_meta where subject = ? and run_id = ? limit 1',
+        'select subject, run_id, title, approval_mode, provenance, created_at, updated_at from harness_session_meta where subject = ? and run_id = ? limit 1',
         [owner, runId],
       );
       const row = rows[0];
       if (!row) return undefined;
+      let provenance: string[] | undefined;
+      if (row.provenance) {
+        try {
+          const parsed = JSON.parse(row.provenance) as unknown;
+          if (Array.isArray(parsed)) {
+            const tags = parsed.filter((t): t is string => typeof t === 'string' && t.length > 0);
+            if (tags.length > 0) provenance = tags;
+          }
+        } catch { /* ignore invalid provenance json */ }
+      }
       return {
         subject: row.subject,
         runId: row.run_id,
         title: row.title ?? undefined,
         approvalMode: (row.approval_mode as ApprovalMode | null) ?? undefined,
+        provenance,
         createdAt: row.created_at,
         updatedAt: row.updated_at,
       };
@@ -361,27 +377,33 @@ export function openGrantboundStore(workspace: Workspace): GrantboundStore {
     async upsertSessionMeta(
       owner: string,
       runId: string,
-      patch: { title?: string; approvalMode?: ApprovalMode },
+      patch: { title?: string; approvalMode?: ApprovalMode; provenance?: string[] },
     ): Promise<SessionMeta> {
       const existing = await store.getSessionMeta(owner, runId);
       const now = nowIso();
       const nextTitle = patch.title !== undefined ? patch.title : existing?.title;
       const nextMode = patch.approvalMode !== undefined ? patch.approvalMode : existing?.approvalMode;
+      const nextProvenance = patch.provenance !== undefined
+        ? [...new Set([...(existing?.provenance ?? []), ...patch.provenance.filter(t => typeof t === 'string' && t.length > 0)])]
+        : existing?.provenance;
+      const provenanceJson = nextProvenance && nextProvenance.length > 0 ? JSON.stringify(nextProvenance) : null;
       const createdAt = existing?.createdAt ?? now;
       await client.query(
-        `insert into harness_session_meta(subject, run_id, title, approval_mode, created_at, updated_at)
-         values(?, ?, ?, ?, ?, ?)
+        `insert into harness_session_meta(subject, run_id, title, approval_mode, provenance, created_at, updated_at)
+         values(?, ?, ?, ?, ?, ?, ?)
          on conflict(subject, run_id) do update set
            title = excluded.title,
            approval_mode = excluded.approval_mode,
+           provenance = excluded.provenance,
            updated_at = excluded.updated_at`,
-        [owner, runId, nextTitle ?? null, nextMode ?? null, createdAt, now],
+        [owner, runId, nextTitle ?? null, nextMode ?? null, provenanceJson, createdAt, now],
       );
       return {
         subject: owner,
         runId,
         title: nextTitle,
         approvalMode: nextMode,
+        provenance: nextProvenance && nextProvenance.length > 0 ? nextProvenance : undefined,
         createdAt,
         updatedAt: now,
       };
@@ -472,6 +494,7 @@ export function openGrantboundStore(workspace: Workspace): GrantboundStore {
         await store.upsertSessionMeta(owner, newRunId, {
           title: sourceMeta.title ? `${sourceMeta.title} (Fork)` : undefined,
           approvalMode: sourceMeta.approvalMode,
+          provenance: sourceMeta.provenance,
         });
       }
       for (const ev of events) {
@@ -487,6 +510,10 @@ export function openGrantboundStore(workspace: Workspace): GrantboundStore {
          on conflict(id) do update set receipt_id = excluded.receipt_id, previous_content = excluded.previous_content`,
         [cp.id, cp.receiptId ?? null, cp.path, cp.existed ? 1 : 0, cp.previousContent ?? null, cp.createdAt],
       );
+    },
+
+    async deleteCheckpoint(requestId: string): Promise<void> {
+      await client.query('delete from harness_checkpoints where id = ?', [requestId]);
     },
 
     async bindCheckpointReceipt(requestId: string, receiptId: string): Promise<void> {

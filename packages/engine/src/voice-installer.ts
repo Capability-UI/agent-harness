@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { createWriteStream, existsSync, statSync } from 'node:fs';
 import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { scrubEnv } from './sandbox.js';
 import {
   resolveVoiceBinary,
   voiceDataDir,
@@ -200,7 +201,7 @@ function defaultExec(
         encoding: 'utf8',
         timeout: options?.timeoutMs ?? 600_000,
         maxBuffer: 20 * 1024 * 1024,
-        env: options?.env ?? process.env,
+        env: scrubEnv(options?.env ?? process.env),
       },
       (err, stdout, stderr) => {
         if (err) {
@@ -225,7 +226,7 @@ function buildAugmentedEnv(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): N
   }
   const current = env.PATH ?? '';
   const merged = [...extra, ...current.split(pathSep).filter(Boolean)].join(pathSep);
-  return { ...env, PATH: merged };
+  return { ...scrubEnv(env), PATH: merged };
 }
 
 export function detectVoicePrerequisites(

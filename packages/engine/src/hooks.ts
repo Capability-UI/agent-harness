@@ -10,6 +10,10 @@ export interface DefaultHooksOptions {
   verifyOnStopCommand?: string;
   /** Blocked bash command patterns (deterministic pre-tool guardrail). */
   blockedBashPatterns?: RegExp[];
+  /** Optional secret redactor applied to hook command output. */
+  redact?: (text: string) => string;
+  /** OS sandbox policy for hook commands (defaults to 'auto'). */
+  osSandbox?: 'auto' | 'off';
 }
 
 export function createDefaultHooks(options: DefaultHooksOptions): LifecycleHooks {
@@ -17,6 +21,7 @@ export function createDefaultHooks(options: DefaultHooksOptions): LifecycleHooks
     /\brm\s+-rf\s+\/(?:\s|$)/,
     /:\(\)\{\s*:\|:&\s*\};:/,
   ];
+  const osSandbox = options.osSandbox ?? 'auto';
 
   return {
     async preTool(call, input) {
@@ -38,6 +43,8 @@ export function createDefaultHooks(options: DefaultHooksOptions): LifecycleHooks
       const res = await runSandboxedCommand({
         workspace: options.workspace,
         command: options.postEditCommand,
+        redact: options.redact,
+        osSandbox,
         timeoutMs: 30_000,
       });
       if (res.exitCode !== 0) {
@@ -51,6 +58,8 @@ export function createDefaultHooks(options: DefaultHooksOptions): LifecycleHooks
       const res = await runSandboxedCommand({
         workspace: options.workspace,
         command: options.verifyOnStopCommand,
+        redact: options.redact,
+        osSandbox,
         timeoutMs: 60_000,
       });
       if (res.exitCode !== 0) {

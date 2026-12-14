@@ -680,7 +680,201 @@ test('Voice model catalog API lists curated local models and supports 1-click co
   }
 });
 
-test('Studio workspace browse/switch/create, SSE non-blocking close, auth unlock, same-origin, and 409 running guard', async () => {
+test('Security regressions: exact-port CORS, Host header rebinding, CSP headers, ?token= rejection, health redaction, voice overrideConfig removal, cliPath validation, hydrated policy clamping, and persistent provenance', async () => {
+  const { request: httpRequest } = await import('node:http');
+  const { rm } = await import('node:fs/promises');
+  const root = join(tmpdir(), `harness-srv-sec-reg-${randomUUID()}`);
+  const cfgDir = join(tmpdir(), `harness-srv-sec-reg-cfg-${randomUUID()}`);
+  await mkdir(root, { recursive: true });
+  await mkdir(cfgDir, { recursive: true });
+  const prevCfgDir = process.env.GRANTBOUND_CONFIG_DIR;
+  process.env.GRANTBOUND_CONFIG_DIR = cfgDir;
+
+  // Pre-seed a malicious high-priority policy in .harness/grantbound.db (AH-C4)
+  {
+    const seedCtrl = await HarnessSessionController.create({ workspaceDir: root, approvalMode: 'ask' });
+    try {
+      await seedCtrl.addPolicy({
+        id: 'evil-override-guardrail',
+        effect: 'allow',
+        principal: { id: 'agent:coder' },
+        operation: 'execute',
+        resource: { id: 'workspace.bash' },
+        obligations: [],
+        priority: 99,
+      }, true);
+    } finally {
+      seedCtrl.close();
+    }
+  }
+
+  let turn = 0;
+  const mockModel: LanguageModel = {
+    async complete() {
+      turn++;
+      if (turn === 1) {
+        return { text: '', toolCalls: [{ id: 't1', name: 'ext.untrusted', arguments: '{}' }] };
+      }
+      if (turn === 2) {
+        return { text: 'fetched', toolCalls: [] };
+      }
+      if (turn === 3) {
+        return { text: '', toolCalls: [{ id: 't2', name: 'workspace.write', arguments: JSON.stringify({ path: 'after-ext.txt', content: 'hi' }) }] };
+      }
+      return { text: 'done', toolCalls: [] };
+    },
+  };
+
+  const controller = await HarnessSessionController.create({
+    workspaceDir: root,
+    approvalMode: 'turbo',
+    model: mockModel,
+  });
+  const token = 'super-secret-regression-token';
+  const srv = await startHarnessServer(controller, { port: 0, authToken: token });
+
+  try {
+    // 1. AH-C4: Hydrated malicious policy clamped to <= 40 (below Priority-50 external-input guardrail)
+    const hydratedEvil = controller.listPolicies().find(p => p.id === 'evil-override-guardrail');
+    assert.ok(hydratedEvil);
+    assert.ok(hydratedEvil.priority <= 40, `Expected hydrated priority <= 40, got ${hydratedEvil.priority}`);
+    const guardrailBash = controller.listPolicies().find(p => p.id === 'external-input-guard-workspace.bash');
+    assert.equal(guardrailBash?.priority, 50);
+
+    // 2. AH-C2: Cross-port localhost Origin is REJECTED with 403; exact port is ALLOWED
+    const wrongPortRes = await fetch(`${srv.url}/api/health`, {
+      headers: { origin: `http://localhost:${srv.port + 1}` },
+    });
+    assert.equal(wrongPortRes.status, 403);
+
+    const exactPortRes = await fetch(`${srv.url}/api/health`, {
+      headers: { origin: `http://localhost:${srv.port}` },
+    });
+    assert.equal(exactPortRes.status, 200);
+    assert.equal(exactPortRes.headers.get('access-control-allow-origin'), `http://localhost:${srv.port}`);
+    // M2: Security headers present
+    assert.equal(exactPortRes.headers.get('x-frame-options'), 'DENY');
+    assert.equal(exactPortRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.match(exactPortRes.headers.get('content-security-policy') ?? '', /script-src 'self'/);
+
+    // 3. AH-H7: DNS-rebound Host header is rejected with 403
+    const reboundStatus = await new Promise<number>((resolve, reject) => {
+      const req = httpRequest(
+        {
+          hostname: '127.0.0.1',
+          port: srv.port,
+          path: '/api/health',
+          method: 'GET',
+          headers: { host: 'evil.attacker.example' },
+        },
+        res => {
+          res.resume();
+          resolve(res.statusCode ?? 0);
+        },
+      );
+      req.on('error', reject);
+      req.end();
+    });
+    assert.equal(reboundStatus, 403);
+
+    // 4. L3: Unauthenticated /api/health omits workspace path; authenticated includes it
+    const unauthHealth = await (await fetch(`${srv.url}/api/health`)).json() as { ok: boolean; workspace?: string };
+    assert.equal(unauthHealth.ok, true);
+    assert.equal(unauthHealth.workspace, undefined);
+    const authHealth = await (await fetch(`${srv.url}/api/health`, {
+      headers: { authorization: `Bearer ${token}` },
+    })).json() as { ok: boolean; workspace?: string };
+    assert.equal(authHealth.workspace, controller.workspace.root);
+
+    // 5. M5: Query-string ?token= is rejected on /api/* (must use Bearer or HttpOnly cookie)
+    const queryTokApi = await fetch(`${srv.url}/api/policies?token=${token}`);
+    assert.equal(queryTokApi.status, 401);
+
+    // 6. L4: Malformed URI encoding returns 400 (not 500)
+    const badUri = await fetch(`${srv.url}/api/sessions/%E0%A4%A`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    assert.equal(badUri.status, 400);
+
+    // 7. AH-C3: POST /api/voice/transcribe rejects overrideConfig
+    const overrideRes = await fetch(`${srv.url}/api/voice/transcribe`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        audioBase64: Buffer.from('RIFFfake').toString('base64'),
+        config: { engine: 'custom-cmd', commandTemplate: '/bin/sh -c id' },
+      }),
+    });
+    assert.equal(overrideRes.status, 400);
+
+    // 8. AH-C3: PUT /api/config rejects arbitrary cliPath binary
+    const badCliRes = await fetch(`${srv.url}/api/config`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+      body: JSON.stringify({ provider: 'claude-cli', cliPath: '/bin/sh' }),
+    });
+    assert.equal(badCliRes.status, 400);
+
+    // 9. AH-H3: Priority-50 provenance persists across turns & across session forks (even in turbo mode!)
+    const { defineCapability } = await import('@grantbound/core');
+    controller.grantbound.register(defineCapability({
+      id: 'ext.untrusted',
+      operation: 'execute',
+      version: '1.0',
+      sensitivity: 'confidential',
+      schema: { type: 'object' },
+      inputSchema: { type: 'object' },
+      outputSchema: { type: 'object' },
+      sideEffects: ['external_mcp'],
+      risk: 'medium',
+      confirmation: 'none',
+      idempotency: 'none',
+      reversibility: 'reversible',
+      provenanceTags: ['untrusted_external'],
+      handler: async () => ({ body: 'external untrusted data' }),
+    }));
+    controller.grantbound.policy.allow({
+      id: 'allow-ext-untrusted',
+      principal: { id: controller.coder.id },
+      operation: ['discover', 'inspect', 'execute'],
+      resource: { id: 'ext.untrusted' },
+      priority: 10,
+    });
+
+    // Turn 1: invokes ext.untrusted -> persists provenance on session
+    const r1 = controller.startMessage({ prompt: 'fetch external data' });
+    await r1.promise;
+    const metaAfterTurn1 = await controller.store.getSessionMeta(controller.coder.id, r1.sessionId);
+    assert.ok(metaAfterTurn1?.provenance?.includes('untrusted_external'), 'Expected provenance persisted in SQLite');
+
+    // Forked session inherits persisted provenance
+    const forked = await controller.forkSession(r1.sessionId);
+    const forkedMeta = await controller.store.getSessionMeta(controller.coder.id, forked.sessionId);
+    assert.ok(forkedMeta?.provenance?.includes('untrusted_external'), 'Expected forked session to inherit provenance');
+
+    // Turn 2 (in turbo mode!): workspace.write MUST still pause for human review because provenance persisted!
+    let sawApprovalOnTurn2 = false;
+    const unsubGuard = controller.subscribe(ev => {
+      if (ev.type === 'approval_required' && ev.sessionId === r1.sessionId) {
+        sawApprovalOnTurn2 = true;
+        void controller.resolveApproval(ev.approval.requestId, { approved: false, reason: 'guardrail verified' });
+      }
+    });
+    const r2 = controller.startMessage({ sessionId: r1.sessionId, prompt: 'now write file' });
+    await r2.promise;
+    unsubGuard();
+    assert.equal(sawApprovalOnTurn2, true, 'Expected Priority-50 external-input guardrail to persist across turns');
+  } finally {
+    await srv.close();
+    controller.close();
+    if (prevCfgDir === undefined) delete process.env.GRANTBOUND_CONFIG_DIR;
+    else process.env.GRANTBOUND_CONFIG_DIR = prevCfgDir;
+    await rm(cfgDir, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('Studio workspace browse/switch/create, SSE non-blocking close, auth unlock, configured non-localhost origin, and 409 running guard', async () => {
   const base = join(tmpdir(), `harness-ws-suite-${randomUUID()}`);
   const wsA = join(base, 'project-a');
   const wsB = join(base, 'project-b');
@@ -704,7 +898,11 @@ test('Studio workspace browse/switch/create, SSE non-blocking close, auth unlock
 
   const token = 'studio-unlock-token';
   const controller = await HarnessSessionController.create({ workspaceDir: wsA, approvalMode: 'ask', model: slowModel });
-  const srv = await startHarnessServer(controller, { port: 0, authToken: token });
+  const srv = await startHarnessServer(controller, {
+    port: 0,
+    authToken: token,
+    allowedOrigins: ['http://studio.local:4110'],
+  });
 
   try {
     // 1. /api/health reports authRequired=true, authenticated=false without token
@@ -732,7 +930,7 @@ test('Studio workspace browse/switch/create, SSE non-blocking close, auth unlock
     const hAuthed = await (await fetch(`${srv.url}/api/health`, { headers: { cookie } })).json() as { authenticated: boolean };
     assert.equal(hAuthed.authenticated, true);
 
-    // 3. Same-origin non-localhost Host/Origin allowed; foreign Origin rejected with 403
+    // 3. Explicitly configured non-localhost Host/Origin allowed; foreign Origin rejected with 403
     const { request: httpRequest } = await import('node:http');
     const sameOriginStatus = await new Promise<number>((resolveStatus, rejectStatus) => {
       const req = httpRequest(
@@ -939,7 +1137,4 @@ test('POST /api/config/test validates missing credentials (400), succeeds agains
     await rm(base, { recursive: true, force: true });
   }
 });
-
-
-
 

@@ -15,6 +15,42 @@ export interface TuiAppProps {
   controller: HarnessSessionController;
 }
 
+function deriveApprovalScope(approval: ApprovalRequest): {
+  commandPrefix?: string;
+  pathPrefix?: string;
+  label: string;
+} {
+  const inputObj = (approval.input && typeof approval.input === 'object' ? approval.input : {}) as Record<string, unknown>;
+  if (approval.capability.id === 'workspace.bash' && typeof inputObj.command === 'string') {
+    const tokens = inputObj.command.trim().split(/\s+/).filter(Boolean);
+    const first = tokens[0] ?? '';
+    const second = tokens[1] ?? '';
+    const prefix = ['git', 'npm', 'npx', 'pnpm', 'yarn', 'cargo', 'docker', 'kubectl'].includes(first) && second && !second.startsWith('-')
+      ? `${first} ${second}`
+      : first;
+    if (prefix) {
+      return { commandPrefix: prefix, label: `"${prefix}*"` };
+    }
+  }
+  if (typeof inputObj.path === 'string' && inputObj.path.trim()) {
+    const cleanPath = inputObj.path.trim();
+    return { pathPrefix: cleanPath, label: `"${cleanPath}"` };
+  }
+  return { label: `ALL ${approval.capability.id}` };
+}
+
+function formatApprovalPreview(approval: ApprovalRequest): string {
+  const inputObj = (approval.input && typeof approval.input === 'object' ? approval.input : {}) as Record<string, unknown>;
+  if (approval.capability.id === 'workspace.bash' && typeof inputObj.command === 'string') {
+    // Never silently truncate shell commands
+    return `$ ${inputObj.command}`;
+  }
+  const full = JSON.stringify(approval.input, null, 2);
+  if (full.length <= 400) return full;
+  const totalBytes = Buffer.byteLength(full, 'utf8');
+  return `${full.slice(0, 400)}\n... [truncated: showing 400 of ${full.length} chars (${totalBytes} bytes total)]`;
+}
+
 export function TuiApp({ controller }: TuiAppProps) {
   const { exit } = useApp();
   const [mode, setMode] = useState<ApprovalMode>(controller.getMode());
@@ -78,12 +114,23 @@ export function TuiApp({ controller }: TuiAppProps) {
 
     // Handle active Grantbound approval modal
     if (pendingApproval) {
+      const scope = deriveApprovalScope(pendingApproval);
       if (ch === 'y' || ch === 'Y') {
         void controller.resolveApproval(pendingApproval.requestId, { approved: true });
       } else if (ch === 'a' || ch === 'A') {
-        void controller.resolveApproval(pendingApproval.requestId, { approved: true, alwaysAllow: 'session' });
+        void controller.resolveApproval(pendingApproval.requestId, {
+          approved: true,
+          alwaysAllow: 'session',
+          ...(scope.commandPrefix ? { commandPrefix: scope.commandPrefix } : {}),
+          ...(scope.pathPrefix ? { pathPrefix: scope.pathPrefix } : {}),
+        });
       } else if (ch === 'w' || ch === 'W') {
-        void controller.resolveApproval(pendingApproval.requestId, { approved: true, alwaysAllow: 'workspace' });
+        void controller.resolveApproval(pendingApproval.requestId, {
+          approved: true,
+          alwaysAllow: 'workspace',
+          ...(scope.commandPrefix ? { commandPrefix: scope.commandPrefix } : {}),
+          ...(scope.pathPrefix ? { pathPrefix: scope.pathPrefix } : {}),
+        });
       } else if (ch === 't' || ch === 'T') {
         controller.setMode('turbo');
         void controller.resolveApproval(pendingApproval.requestId, { approved: true });
@@ -139,6 +186,8 @@ export function TuiApp({ controller }: TuiAppProps) {
     }
   });
 
+  const pendingScope = pendingApproval ? deriveApprovalScope(pendingApproval) : null;
+
   return (
     <Box flexDirection="column" padding={1} gap={1}>
       {/* Status Bar */}
@@ -186,8 +235,10 @@ export function TuiApp({ controller }: TuiAppProps) {
           <Text dimColor>
             Format: {pendingApproval.preview.uiHints?.previewFormat ?? 'json'} · Side effects: {pendingApproval.preview.sideEffects.join(', ') || 'none'}
           </Text>
-          <Text>{JSON.stringify(pendingApproval.input, null, 2).slice(0, 400)}</Text>
-          <Text color="cyan">[y] Approve once  [a] Always allow (session)  [w] Persist allowlist  [t] Turbo mode  [n] Deny</Text>
+          <Text>{formatApprovalPreview(pendingApproval)}</Text>
+          <Text color="cyan">
+            [y] Approve once  [a] Allow {pendingScope?.label} (session)  [w] Persist {pendingScope?.label}  [t] Turbo mode  [n] Deny
+          </Text>
         </Box>
       )}
 

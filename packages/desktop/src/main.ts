@@ -1,10 +1,10 @@
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { app, BrowserWindow, dialog, ipcMain, Notification, session } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Notification, session, shell } from 'electron';
 import { loadUserConfig, type ApprovalMode } from '@grantbound/harness-engine';
 import {
   HarnessSessionController,
@@ -98,6 +98,24 @@ let currentWorkspace: string | undefined;
 let mainWindow: BrowserWindow | undefined;
 let unsubNotifications: (() => void) | undefined;
 
+function isTrustedStudioUrl(candidateUrl: string | undefined): boolean {
+  if (!candidateUrl || !activeServer) return false;
+  try {
+    return new URL(candidateUrl).origin === new URL(activeServer.url).origin;
+  } catch {
+    return false;
+  }
+}
+
+function isSafeExternalUrl(candidateUrl: string): boolean {
+  try {
+    const parsed = new URL(candidateUrl);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
 function attachApprovalNotifications(controller: HarnessSessionController): void {
   unsubNotifications?.();
   unsubNotifications = controller.subscribe(event => {
@@ -125,7 +143,7 @@ async function ensureWorkspaceBackend(workspaceDir: string): Promise<string> {
   const controller = await HarnessSessionController.create({
     workspaceDir,
     approvalMode,
-    osSandbox: userCfg.osSandbox ?? 'off',
+    osSandbox: userCfg.osSandbox ?? 'auto',
   });
   attachApprovalNotifications(controller);
 
@@ -171,14 +189,33 @@ async function createMainWindow(initialWorkspace: string): Promise<void> {
       sandbox: true,
     },
   });
+
+  // M2: Restrict webContents navigation strictly to the active local Studio server origin
+  mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
+    if (!isTrustedStudioUrl(targetUrl)) {
+      event.preventDefault();
+      if (isSafeExternalUrl(targetUrl)) {
+        void shell.openExternal(targetUrl);
+      }
+    }
+  });
+
+  // M2: Deny new Electron windows; open validated external http(s) links in the OS browser
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (isSafeExternalUrl(url)) {
+      void shell.openExternal(url);
+    }
+    return { action: 'deny' };
+  });
+
   await mainWindow.loadURL(launchUrl);
   mainWindow.on('closed', () => {
     mainWindow = undefined;
   });
 }
 
-ipcMain.handle('grantbound:pick-directory', async (_event, title?: unknown) => {
-  if (!mainWindow) return null;
+ipcMain.handle('grantbound:pick-directory', async (event, title?: unknown) => {
+  if (!mainWindow || !isTrustedStudioUrl(event.senderFrame?.url)) return null;
   const result = await dialog.showOpenDialog(mainWindow, {
     title: typeof title === 'string' && title.trim() ? title.trim() : 'Select Folder',
     properties: ['openDirectory', 'createDirectory'],
@@ -187,8 +224,8 @@ ipcMain.handle('grantbound:pick-directory', async (_event, title?: unknown) => {
   return result.filePaths[0];
 });
 
-ipcMain.handle('grantbound:open-workspace', async () => {
-  if (!mainWindow) return { canceled: true };
+ipcMain.handle('grantbound:open-workspace', async event => {
+  if (!mainWindow || !isTrustedStudioUrl(event.senderFrame?.url)) return { canceled: true };
   const result = await dialog.showOpenDialog(mainWindow, {
     title: 'Select Workspace Directory',
     properties: ['openDirectory', 'createDirectory'],
@@ -205,8 +242,11 @@ ipcMain.handle('grantbound:open-workspace', async () => {
   return { canceled: false, workspace: target };
 });
 
-ipcMain.handle('grantbound:switch-workspace', async (_event, workspaceDir: unknown) => {
-  if (!mainWindow || typeof workspaceDir !== 'string' || !workspaceDir.trim()) {
+ipcMain.handle('grantbound:switch-workspace', async (event, workspaceDir: unknown) => {
+  if (!mainWindow || !isTrustedStudioUrl(event.senderFrame?.url)) {
+    throw new Error('Unauthorized IPC origin');
+  }
+  if (typeof workspaceDir !== 'string' || !workspaceDir.trim()) {
     throw new Error('Workspace directory is required');
   }
   const target = resolve(workspaceDir);
@@ -229,17 +269,22 @@ function resolveInitialWorkspace(): string {
   const isUnusableRoot =
     !cwd
     || cwd === '/'
+    || cwd === homedir()
     || cwd.startsWith('/Applications')
     || /^[A-Za-z]:\\(Windows|Program Files)/i.test(cwd);
-  return isUnusableRoot ? homedir() : cwd;
+  if (isUnusableRoot) {
+    const defaultDir = join(homedir(), 'GrantboundWorkspace');
+    mkdirSync(defaultDir, { recursive: true });
+    return defaultDir;
+  }
+  return cwd;
 }
 
 app.whenReady().then(async () => {
   hydrateShellPath();
   session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
     const url = webContents.getURL();
-    const isLocalStudio = /^http:\/\/127\.0\.0\.1:\d+\//.test(url);
-    callback(isLocalStudio && permission === 'media');
+    callback(isTrustedStudioUrl(url) && permission === 'media');
   });
   const initialWorkspace = resolveInitialWorkspace();
   await createMainWindow(initialWorkspace);

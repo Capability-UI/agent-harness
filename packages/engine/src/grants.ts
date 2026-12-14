@@ -13,10 +13,43 @@ export type ApprovalMode = 'autonomous' | 'ask' | 'allowlist' | 'turbo';
 export const GUARDED_CAPABILITIES = [
   'workspace.write',
   'workspace.edit',
+  'workspace.revert',
   'workspace.bash',
   'workspace.exec',
   'harness.subagent.run',
 ] as const;
+
+export const EXTERNAL_INPUT_GUARDED_CAPABILITIES = [
+  'workspace.bash',
+  'workspace.exec',
+  'workspace.write',
+  'workspace.edit',
+  'workspace.revert',
+  'harness.subagent.run',
+] as const;
+
+/** Regex denying shell chaining/substitution/redirection/newline metacharacters in allowlisted commands. */
+export const SAFE_SHELL_COMMAND_NO_METACHARS_REGEX = '^[^;&|`><\\r\\n]+$';
+export const SAFE_SHELL_COMMAND_NO_SUBSHELL_REGEX = '^(?!.*\\$\\()';
+/** Regex denying absolute paths and parent-directory (`..`) traversal segments in allowlisted paths. */
+export const SAFE_RELATIVE_PATH_REGEX = '^(?!/)(?!.*(?:^|[\\\\/])\\.\\.(?:[\\\\/]|$))';
+
+/** Build declarative conditions for a safe `workspace.bash` command prefix rule without shell chaining metacharacters. */
+export function safeCommandPrefixConditions(prefix: string): DeclarativeCondition[] {
+  return [
+    conditions.inputPrefix('command', prefix),
+    { field: 'input.command', op: 'regex', value: SAFE_SHELL_COMMAND_NO_METACHARS_REGEX },
+    { field: 'input.command', op: 'regex', value: SAFE_SHELL_COMMAND_NO_SUBSHELL_REGEX },
+  ];
+}
+
+/** Build declarative conditions for a safe workspace-relative path prefix rule without `..` traversal or leading `/`. */
+export function safePathPrefixConditions(prefix: string): DeclarativeCondition[] {
+  return [
+    conditions.inputPrefix('path', prefix),
+    { field: 'input.path', op: 'regex', value: SAFE_RELATIVE_PATH_REGEX },
+  ];
+}
 
 /** Grant a subject discover/inspect/execute/delegate allow policies for a set of
  * capability ids. Deny-by-default ensures the subject gets nothing beyond
@@ -69,9 +102,9 @@ export function installDefaultResourcePolicies(grantbound: Grantbound, coderId: 
   });
 
   // Information-flow external-input guardrail: if session context carries untrusted external provenance,
-  // require explicit human_review before running shell, exec, or spawning subagents for ANY agent
+  // require explicit human_review before running shell, exec, file mutations, or spawning subagents for ANY agent
   // (priority 50 > normal 10 and > turbo 30 / session modes 22-35).
-  for (const capId of ['workspace.bash', 'workspace.exec', 'harness.subagent.run']) {
+  for (const capId of EXTERNAL_INPUT_GUARDED_CAPABILITIES) {
     grantbound.policy.replace({
       id: `external-input-guard-${capId}`,
       effect: 'allow',
@@ -174,7 +207,7 @@ export function clearSessionApprovalMode(
  * - 30: workspace default `turbo` mode
  * - 32: per-chat `turbo` mode (auto-allows GUARDED_CAPABILITIES only)
  * - 35: per-chat `autonomous` mode (auto-allows all already-granted capabilities for subjectId)
- * - 50: external-input guardrail (always escalates shell/exec/subagent to human_review)
+ * - 50: external-input guardrail (always escalates shell/exec/write/edit/revert/subagent to human_review)
  */
 export function applySessionApprovalMode(
   grantbound: Grantbound,
@@ -254,6 +287,24 @@ export function addAllowlistRule(
   const ruleConditions: DeclarativeCondition[] = [];
   if (options.condition) ruleConditions.push(options.condition);
   if (options.conditions) ruleConditions.push(...options.conditions);
+
+  // Enforce metacharacter & traversal guards whenever prefix rules are installed on command/path inputs
+  const hasCmdPrefix = ruleConditions.some(c => c.field === 'input.command' && c.op === 'prefix');
+  if (hasCmdPrefix) {
+    if (!ruleConditions.some(c => c.field === 'input.command' && c.op === 'regex' && c.value === SAFE_SHELL_COMMAND_NO_METACHARS_REGEX)) {
+      ruleConditions.push({ field: 'input.command', op: 'regex', value: SAFE_SHELL_COMMAND_NO_METACHARS_REGEX });
+    }
+    if (!ruleConditions.some(c => c.field === 'input.command' && c.op === 'regex' && c.value === SAFE_SHELL_COMMAND_NO_SUBSHELL_REGEX)) {
+      ruleConditions.push({ field: 'input.command', op: 'regex', value: SAFE_SHELL_COMMAND_NO_SUBSHELL_REGEX });
+    }
+  }
+  const hasPathPrefix = ruleConditions.some(c => c.field === 'input.path' && c.op === 'prefix');
+  if (hasPathPrefix) {
+    if (!ruleConditions.some(c => c.field === 'input.path' && c.op === 'regex' && c.value === SAFE_RELATIVE_PATH_REGEX)) {
+      ruleConditions.push({ field: 'input.path', op: 'regex', value: SAFE_RELATIVE_PATH_REGEX });
+    }
+  }
+
   if (options.sessionId) {
     ruleConditions.push({ field: 'context.sessionId', op: 'eq', value: options.sessionId });
   }

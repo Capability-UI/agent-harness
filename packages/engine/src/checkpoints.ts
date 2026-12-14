@@ -1,4 +1,4 @@
-import { unlink } from 'node:fs/promises';
+import { lstat, unlink } from 'node:fs/promises';
 import type { GrantboundStore } from './grantbound-store.js';
 import type { Workspace } from './workspace.js';
 
@@ -22,11 +22,16 @@ export class CheckpointManager {
   constructor(private readonly store?: GrantboundStore) {}
 
   async captureBeforeWrite(workspace: Workspace, requestId: string, relPath: string): Promise<FileCheckpoint> {
+    // Validate workspace containment BEFORE attempting readText so traversal paths immediately throw
+    workspace.resolvePath(relPath);
     let existed = true;
     let previousContent: string | undefined;
     try {
       previousContent = await workspace.readText(relPath);
-    } catch {
+    } catch (err) {
+      if (err instanceof Error && (err.message === 'PATH_OUTSIDE_WORKSPACE' || err.message === 'PATH_SENSITIVE_HOST_DENIED')) {
+        throw err;
+      }
       existed = false;
     }
     const checkpoint: FileCheckpoint = {
@@ -41,6 +46,17 @@ export class CheckpointManager {
       await this.store.saveCheckpoint(checkpoint);
     }
     return checkpoint;
+  }
+
+  async remove(requestId: string): Promise<void> {
+    const cp = this.byKey.get(requestId);
+    this.byKey.delete(requestId);
+    if (cp?.receiptId) {
+      this.byReceipt.delete(cp.receiptId);
+    }
+    if (this.store?.deleteCheckpoint) {
+      await this.store.deleteCheckpoint(requestId).catch(() => {});
+    }
   }
 
   bindReceipt(requestId: string, receiptId: string): void {
@@ -69,8 +85,25 @@ export class CheckpointManager {
       await workspace.writeText(cp.path, cp.previousContent ?? '');
       return { reverted: true, path: cp.path, action: 'restored' };
     }
-    const abs = workspace.join(cp.path);
-    await unlink(abs).catch(() => {});
+    const candidate = workspace.resolvePath(cp.path);
+    let linkInfo;
+    try {
+      linkInfo = await lstat(candidate);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT') {
+        return { reverted: true, path: cp.path, action: 'deleted' };
+      }
+      throw err;
+    }
+    if (linkInfo.isSymbolicLink()) {
+      throw new Error('REFUSE_UNLINK_SYMLINK');
+    }
+    if (linkInfo.isDirectory()) {
+      throw new Error('REFUSE_UNLINK_DIRECTORY');
+    }
+    const resolved = await workspace.resolveExisting(cp.path);
+    await unlink(resolved);
     return { reverted: true, path: cp.path, action: 'deleted' };
   }
 }

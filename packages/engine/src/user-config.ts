@@ -203,6 +203,29 @@ export interface DaemonSpec {
   uninstallHint: string;
 }
 
+function escapeXml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function assertNoControlChars(label: string, value: string): string {
+  if (/[\x00-\x1f\x7f]/.test(value)) {
+    throw new Error(`INVALID_DAEMON_FIELD:${label} contains control characters`);
+  }
+  return value;
+}
+
+function quoteSystemdArg(value: string): string {
+  assertNoControlChars('ExecStart', value);
+  if (/^[a-zA-Z0-9_./:@-]+$/.test(value)) return value;
+  const escaped = value.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/%/g, '%%');
+  return `"${escaped}"`;
+}
+
 export function generateDaemonSpec(options: {
   platform?: NodeJS.Platform;
   nodePath?: string;
@@ -212,18 +235,31 @@ export function generateDaemonSpec(options: {
   port?: number;
   mode?: ApprovalMode;
   homeDir?: string;
+  authToken?: string;
+  envFilePath?: string;
+  noAuth?: boolean;
 }): DaemonSpec {
   const platform = options.platform === 'darwin' ? 'darwin' : 'linux';
-  const home = (options.homeDir ?? homedir()).replace(/\\/g, '/');
-  const nodePath = options.nodePath ?? process.execPath;
-  const port = options.port ?? 4110;
-  const mode = options.mode ?? 'ask';
+  const home = assertNoControlChars('homeDir', (options.homeDir ?? homedir()).replace(/\\/g, '/'));
+  const nodePath = assertNoControlChars('nodePath', options.nodePath ?? process.execPath);
+  const binPath = assertNoControlChars('binPath', options.binPath);
+  const workspaceDir = assertNoControlChars('workspaceDir', options.workspaceDir);
+  const port = Number.isInteger(options.port) && (options.port ?? 0) > 0 && (options.port ?? 0) <= 65535
+    ? options.port!
+    : 4110;
+  const mode = options.mode && ['autonomous', 'ask', 'allowlist', 'turbo'].includes(options.mode)
+    ? options.mode
+    : 'ask';
 
   if (platform === 'darwin') {
     const unitPath = posix.join(home, 'Library', 'LaunchAgents', 'dev.grantbound.studio.plist');
     const progArgs = options.standaloneBin
-      ? `    <string>${options.binPath}</string>`
-      : `    <string>${nodePath}</string>\n    <string>--no-warnings=ExperimentalWarning</string>\n    <string>${options.binPath}</string>`;
+      ? `    <string>${escapeXml(binPath)}</string>`
+      : `    <string>${escapeXml(nodePath)}</string>\n    <string>--no-warnings=ExperimentalWarning</string>\n    <string>${escapeXml(binPath)}</string>`;
+    const extraArgs = options.noAuth ? '\n    <string>--no-auth</string>' : '';
+    const envBlock = options.authToken
+      ? `\n  <key>EnvironmentVariables</key>\n  <dict>\n    <key>GRANTBOUND_SERVER_TOKEN</key>\n    <string>${escapeXml(assertNoControlChars('authToken', options.authToken))}</string>\n  </dict>`
+      : '';
     const content = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -235,20 +271,20 @@ export function generateDaemonSpec(options: {
 ${progArgs}
     <string>serve</string>
     <string>--workspace</string>
-    <string>${options.workspaceDir}</string>
+    <string>${escapeXml(workspaceDir)}</string>
     <string>--port</string>
     <string>${port}</string>
     <string>--mode</string>
-    <string>${mode}</string>
-  </array>
+    <string>${escapeXml(mode)}</string>${extraArgs}
+  </array>${envBlock}
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
   <true/>
   <key>StandardOutPath</key>
-  <string>${posix.join(home, 'Library', 'Logs', 'grantbound-studio.log')}</string>
+  <string>${escapeXml(posix.join(home, 'Library', 'Logs', 'grantbound-studio.log'))}</string>
   <key>StandardErrorPath</key>
-  <string>${posix.join(home, 'Library', 'Logs', 'grantbound-studio.err.log')}</string>
+  <string>${escapeXml(posix.join(home, 'Library', 'Logs', 'grantbound-studio.err.log'))}</string>
 </dict>
 </plist>
 `;
@@ -263,15 +299,21 @@ ${progArgs}
 
   const unitPath = posix.join(home, '.config', 'systemd', 'user', 'grantbound-studio.service');
   const execPrefix = options.standaloneBin
-    ? options.binPath
-    : `${nodePath} --no-warnings=ExperimentalWarning ${options.binPath}`;
+    ? quoteSystemdArg(binPath)
+    : `${quoteSystemdArg(nodePath)} --no-warnings=ExperimentalWarning ${quoteSystemdArg(binPath)}`;
+  const extraFlags = options.noAuth ? ' --no-auth' : '';
+  const envFileLine = options.envFilePath
+    ? `EnvironmentFile=${quoteSystemdArg(options.envFilePath)}\n`
+    : options.authToken
+      ? `Environment=GRANTBOUND_SERVER_TOKEN=${quoteSystemdArg(options.authToken)}\n`
+      : '';
   const content = `[Unit]
 Description=Grantbound Studio Background Server
 After=network.target
 
 [Service]
 Type=simple
-ExecStart=${execPrefix} serve --workspace ${options.workspaceDir} --port ${port} --mode ${mode}
+${envFileLine}ExecStart=${execPrefix} serve --workspace ${quoteSystemdArg(workspaceDir)} --port ${port} --mode ${mode}${extraFlags}
 Restart=on-failure
 RestartSec=3
 

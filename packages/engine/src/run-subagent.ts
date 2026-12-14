@@ -50,6 +50,7 @@ export async function runNamedSubagent(options: {
 
   // Delegate attenuated, time-boxed, non-redelegable capability grants from parent -> subagent
   const grants: DelegationGrant[] = [];
+  const tempPolicyIds: string[] = [];
   try {
     for (const capId of spec.allow) {
       if (!options.grantbound.getResource(capId)) continue;
@@ -63,6 +64,34 @@ export async function runNamedSubagent(options: {
         maxDepth: 0,
       });
       grants.push(grant);
+
+      // Propagate active parent approval obligations (e.g. ask/allowlist mode) onto the subagent
+      // so delegating a guarded capability to a subagent can never strip human confirmation requirements.
+      const parentDecision = await options.grantbound.authorize({
+        subject: parent,
+        operation: 'execute',
+        resource: { id: capId },
+        purpose: 'coding',
+        context: {
+          purpose: 'coding',
+          workspace: options.workspace.root,
+          ...(options.parentSessionId ? { sessionId: options.parentSessionId } : {}),
+          provenance: options.initialProvenance ?? [],
+        },
+      });
+      if (parentDecision.obligations.length > 0) {
+        const polId = `sub-mode-${sub.id}-${grant.id}-${capId}`;
+        options.grantbound.policy.replace({
+          id: polId,
+          effect: 'allow',
+          principal: { id: sub.id },
+          operation: 'execute',
+          resource: { id: capId },
+          obligations: parentDecision.obligations,
+          priority: 20,
+        });
+        tempPolicyIds.push(polId);
+      }
     }
 
     const state = await loadHarnessState(options.workspace, options.store, sub.id);
@@ -92,7 +121,10 @@ export async function runNamedSubagent(options: {
       delegationIds: grants.map(g => g.id),
     };
   } finally {
-    // Always revoke temporary delegation grants when subagent finishes
+    // Always revoke temporary delegation grants and obligation policies when subagent finishes
+    for (const polId of tempPolicyIds) {
+      options.grantbound.policy.remove(polId);
+    }
     for (const grant of grants) {
       options.grantbound.revokeGrant(grant.id);
     }

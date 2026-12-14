@@ -21,8 +21,9 @@ const execFileAsync = promisify(execFile);
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_AUDIO_BYTES = 25 * 1024 * 1024;
-const LOCALHOST_ORIGIN_RE = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i;
+const MAX_SSE_CONNECTIONS = 32;
 const SESSION_COOKIE_NAME = 'gb_session';
+const CSP_HEADER = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
 
 const MIME_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -37,24 +38,70 @@ const MIME_TYPES: Record<string, string> = {
   '.txt': 'text/plain; charset=utf-8',
 };
 
-function isOriginAllowed(origin: string | undefined, reqHost: string | undefined, allowedOrigins?: string[]): boolean {
-  if (!origin) return true;
-  if (allowedOrigins && allowedOrigins.includes(origin)) return true;
-  if (LOCALHOST_ORIGIN_RE.test(origin)) return true;
-  if (reqHost) {
-    try {
-      const originHost = new URL(origin).host.toLowerCase();
-      if (originHost && originHost === reqHost.toLowerCase()) return true;
-    } catch {
-      // invalid Origin URL
-    }
-  }
-  return false;
+function isLoopbackBindHost(host: string): boolean {
+  const clean = host.toLowerCase().replace(/^\[|\]$/g, '');
+  return clean === '127.0.0.1' || clean === 'localhost' || clean === '::1';
 }
 
-function setCors(req: IncomingMessage, res: ServerResponse, allowedOrigins?: string[]): void {
+function buildAllowedSets(
+  host: string,
+  actualPort: number,
+  extraAllowedOrigins?: string[],
+): { origins: Set<string>; hosts: Set<string> } {
+  const origins = new Set<string>();
+  const hosts = new Set<string>();
+
+  const addHostPort = (h: string) => {
+    const formattedHost = h.includes(':') && !h.startsWith('[') ? `[${h}]` : h;
+    const hostPort = `${formattedHost}:${actualPort}`.toLowerCase();
+    hosts.add(hostPort);
+    origins.add(`http://${hostPort}`);
+    if (actualPort === 80) {
+      hosts.add(formattedHost.toLowerCase());
+      origins.add(`http://${formattedHost.toLowerCase()}`);
+    }
+  };
+
+  addHostPort(host);
+  if (isLoopbackBindHost(host)) {
+    addHostPort('127.0.0.1');
+    addHostPort('localhost');
+    addHostPort('[::1]');
+  }
+
+  for (const raw of extraAllowedOrigins ?? []) {
+    try {
+      const parsed = new URL(raw);
+      origins.add(parsed.origin.toLowerCase());
+      hosts.add(parsed.host.toLowerCase());
+    } catch {
+      // ignore invalid origin config
+    }
+  }
+  return { origins, hosts };
+}
+
+function isOriginAllowed(origin: string | undefined, allowedOrigins: Set<string>): boolean {
+  if (!origin) return true;
+  return allowedOrigins.has(origin.toLowerCase());
+}
+
+function isHostAllowed(hostHeader: string | undefined, allowedHosts: Set<string>): boolean {
+  if (!hostHeader) return false;
+  return allowedHosts.has(hostHeader.trim().toLowerCase());
+}
+
+function setSecurityHeaders(res: ServerResponse): void {
+  res.setHeader('x-frame-options', 'DENY');
+  res.setHeader('x-content-type-options', 'nosniff');
+  res.setHeader('referrer-policy', 'no-referrer');
+  res.setHeader('content-security-policy', CSP_HEADER);
+}
+
+function setCors(req: IncomingMessage, res: ServerResponse, allowedOrigins: Set<string>): void {
+  setSecurityHeaders(res);
   const origin = req.headers.origin;
-  if (origin && isOriginAllowed(origin, req.headers.host, allowedOrigins)) {
+  if (origin && isOriginAllowed(origin, allowedOrigins)) {
     res.setHeader('access-control-allow-origin', origin);
     res.setHeader('access-control-allow-credentials', 'true');
     res.setHeader('vary', 'Origin');
@@ -63,7 +110,7 @@ function setCors(req: IncomingMessage, res: ServerResponse, allowedOrigins?: str
   res.setHeader('access-control-allow-headers', 'content-type,authorization');
 }
 
-function sendJson(req: IncomingMessage, res: ServerResponse, status: number, body: unknown, allowedOrigins?: string[]): void {
+function sendJson(req: IncomingMessage, res: ServerResponse, status: number, body: unknown, allowedOrigins: Set<string>): void {
   setCors(req, res, allowedOrigins);
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' });
   res.end(JSON.stringify(body));
@@ -95,6 +142,14 @@ function validateProjectName(raw: string): string {
 class HttpClientError extends Error {
   constructor(readonly status: number, message: string) {
     super(message);
+  }
+}
+
+function safeDecodeParam(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    throw new HttpClientError(400, 'invalid_uri_encoding');
   }
 }
 
@@ -142,22 +197,23 @@ function parseCookies(header: string | undefined): Record<string, string> {
     if (idx <= 0) continue;
     const k = part.slice(0, idx).trim();
     const v = part.slice(idx + 1).trim();
-    if (k) out[k] = decodeURIComponent(v);
+    if (!k) continue;
+    try {
+      out[k] = decodeURIComponent(v);
+    } catch {
+      // skip malformed cookie value
+    }
   }
   return out;
 }
 
-function requestAuthorized(req: IncomingMessage, urlObj: URL, expectedToken: string): boolean {
+function requestAuthorized(req: IncomingMessage, expectedToken: string): boolean {
   const authHeader = req.headers.authorization;
   if (authHeader && authHeader.startsWith('Bearer ') && constantTimeEquals(authHeader.slice(7), expectedToken)) {
     return true;
   }
   const cookies = parseCookies(req.headers.cookie);
   if (cookies[SESSION_COOKIE_NAME] && constantTimeEquals(cookies[SESSION_COOKIE_NAME], expectedToken)) {
-    return true;
-  }
-  const queryToken = urlObj.searchParams.get('token');
-  if (queryToken && constantTimeEquals(queryToken, expectedToken)) {
     return true;
   }
   return false;
@@ -183,6 +239,10 @@ async function tryServeStatic(staticRoot: string, pathname: string, res: ServerR
   const headers: Record<string, string> = {
     'content-type': mime,
     'content-length': String(content.length),
+    'x-frame-options': 'DENY',
+    'x-content-type-options': 'nosniff',
+    'referrer-policy': 'no-referrer',
+    'content-security-policy': CSP_HEADER,
   };
   if (extname(target) === '.html' || cleanRel === 'sw.js') {
     headers['cache-control'] = 'no-cache';
@@ -229,8 +289,9 @@ export async function startHarnessServer(
   const host = options.host ?? '127.0.0.1';
   const port = options.port ?? 4110;
   const authToken = options.authToken;
-  const allowedOrigins = options.allowedOrigins;
   const staticRoot = options.staticDir ? resolve(options.staticDir) : undefined;
+  let allowedOrigins = new Set<string>();
+  let allowedHosts = new Set<string>();
 
   let controller = initialController;
   const buildMcp = (ctrl: HarnessSessionController) =>
@@ -326,8 +387,15 @@ export async function startHarnessServer(
 
   const server = createServer(async (req, res) => {
     try {
+      // AH-H7: Reject invalid/rebound Host headers immediately
+      if (!isHostAllowed(req.headers.host, allowedHosts)) {
+        sendJson(req, res, 403, { error: 'forbidden_host' }, allowedOrigins);
+        return;
+      }
+
+      // AH-C2: Exact-port origin check (never reflect arbitrary localhost ports)
       const origin = req.headers.origin;
-      if (origin && !isOriginAllowed(origin, req.headers.host, allowedOrigins)) {
+      if (origin && !isOriginAllowed(origin, allowedOrigins)) {
         sendJson(req, res, 403, { error: 'forbidden_origin' }, allowedOrigins);
         return;
       }
@@ -338,11 +406,11 @@ export async function startHarnessServer(
         return;
       }
 
-      const urlObj = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
+      const urlObj = new URL(req.url ?? '/', `http://${req.headers.host}`);
       const path = urlObj.pathname;
       const method = req.method ?? 'GET';
 
-      // Token-to-HttpOnly-cookie handshake when launching GUI via `/?token=<authToken>`
+      // Token-to-HttpOnly-cookie handshake ONLY on `GET /?token=<authToken>`
       if (method === 'GET' && path === '/' && authToken) {
         const tokenParam = urlObj.searchParams.get('token');
         if (tokenParam && constantTimeEquals(tokenParam, authToken)) {
@@ -383,19 +451,20 @@ export async function startHarnessServer(
         if (served) return;
       }
 
-      // Health (public)
+      // Health (public; omit workspace path when authToken is enabled and caller is unauthenticated)
       if (method === 'GET' && path === '/api/health') {
+        const isAuthed = !authToken || requestAuthorized(req, authToken);
         sendJson(
           req,
           res,
           200,
           {
             ok: true,
-            workspace: controller.workspace.root,
+            ...(isAuthed ? { workspace: controller.workspace.root } : {}),
             mode: controller.getMode(),
             policyVersion: controller.grantbound.policy.version(),
             authRequired: Boolean(authToken),
-            authenticated: !authToken || requestAuthorized(req, urlObj, authToken),
+            authenticated: isAuthed,
           },
           allowedOrigins,
         );
@@ -403,7 +472,7 @@ export async function startHarnessServer(
       }
 
       // Optional Bearer / HttpOnly cookie authentication on all non-health API and MCP endpoints
-      if (authToken && !requestAuthorized(req, urlObj, authToken)) {
+      if (authToken && !requestAuthorized(req, authToken)) {
         sendJson(req, res, 401, { error: 'unauthorized' }, allowedOrigins);
         return;
       }
@@ -539,9 +608,13 @@ export async function startHarnessServer(
         return;
       }
 
-      // Global or per-session SSE stream
+      // Global or per-session SSE stream (capped to prevent connection exhaustion)
       if (method === 'GET' && (path === '/api/events' || /^\/api\/sessions\/[^/]+\/events$/.test(path))) {
-        const filterSessionId = path.startsWith('/api/sessions/') ? decodeURIComponent(path.split('/')[3]!) : undefined;
+        if (sseClients.size >= MAX_SSE_CONNECTIONS) {
+          sendJson(req, res, 429, { error: 'too_many_sse_connections' }, allowedOrigins);
+          return;
+        }
+        const filterSessionId = path.startsWith('/api/sessions/') ? safeDecodeParam(path.split('/')[3]!) : undefined;
         res.writeHead(200, {
           'content-type': 'text/event-stream; charset=utf-8',
           'cache-control': 'no-cache, no-transform',
@@ -558,9 +631,11 @@ export async function startHarnessServer(
         );
         const client: SseClient = { res, filterSessionId };
         sseClients.add(client);
-        req.on('close', () => {
+        const cleanup = () => {
           sseClients.delete(client);
-        });
+        };
+        req.on('close', cleanup);
+        res.on('close', cleanup);
         return;
       }
 
@@ -621,7 +696,7 @@ export async function startHarnessServer(
           sendJson(req, res, 400, { error: 'invalid approvalMode' }, allowedOrigins);
           return;
         }
-        const targetSid = decodeURIComponent(msgMatch[1]!);
+        const targetSid = safeDecodeParam(msgMatch[1]!);
         if (controller.isSessionRunning(targetSid)) {
           sendJson(req, res, 409, { error: 'This chat is already running. Stop the current response before sending another message.' }, allowedOrigins);
           return;
@@ -638,17 +713,17 @@ export async function startHarnessServer(
       }
       const cancelMatch = path.match(/^\/api\/sessions\/([^/]+)\/cancel$/);
       if (method === 'POST' && cancelMatch) {
-        sendJson(req, res, 200, { cancelled: controller.cancelSession(decodeURIComponent(cancelMatch[1]!)) }, allowedOrigins);
+        sendJson(req, res, 200, { cancelled: controller.cancelSession(safeDecodeParam(cancelMatch[1]!)) }, allowedOrigins);
         return;
       }
       const forkMatch = path.match(/^\/api\/sessions\/([^/]+)\/fork$/);
       if (method === 'POST' && forkMatch) {
-        sendJson(req, res, 201, await controller.forkSession(decodeURIComponent(forkMatch[1]!)), allowedOrigins);
+        sendJson(req, res, 201, await controller.forkSession(safeDecodeParam(forkMatch[1]!)), allowedOrigins);
         return;
       }
       const sessionItemMatch = path.match(/^\/api\/sessions\/([^/]+)$/);
       if (sessionItemMatch) {
-        const sid = decodeURIComponent(sessionItemMatch[1]!);
+        const sid = safeDecodeParam(sessionItemMatch[1]!);
         if (method === 'GET') {
           sendJson(req, res, 200, await controller.getSessionDetail(sid), allowedOrigins);
           return;
@@ -680,7 +755,7 @@ export async function startHarnessServer(
       const approvalMatch = path.match(/^\/api\/approvals\/([^/]+)$/);
       if (method === 'POST' && approvalMatch) {
         const body = await readJsonBody(req);
-        const resolved = await controller.resolveApproval(approvalMatch[1]!, {
+        const resolved = await controller.resolveApproval(safeDecodeParam(approvalMatch[1]!), {
           approved: Boolean(body.approved),
           reason: typeof body.reason === 'string' ? body.reason : undefined,
           alwaysAllow: body.alwaysAllow === 'session' || body.alwaysAllow === 'workspace' ? body.alwaysAllow : undefined,
@@ -714,7 +789,7 @@ export async function startHarnessServer(
       }
       const allowlistItemMatch = path.match(/^\/api\/allowlist\/([^/]+)$/);
       if (allowlistItemMatch) {
-        const ruleId = decodeURIComponent(allowlistItemMatch[1]!);
+        const ruleId = safeDecodeParam(allowlistItemMatch[1]!);
         if (method === 'PUT') {
           const body = await readJsonBody(req);
           try {
@@ -797,7 +872,7 @@ export async function startHarnessServer(
       }
       const policyRestoreMatch = path.match(/^\/api\/policies\/([^/]+)\/restore$/);
       if (method === 'POST' && policyRestoreMatch) {
-        const restored = await controller.restorePolicy(decodeURIComponent(policyRestoreMatch[1]!));
+        const restored = await controller.restorePolicy(safeDecodeParam(policyRestoreMatch[1]!));
         sendJson(
           req,
           res,
@@ -811,7 +886,7 @@ export async function startHarnessServer(
       }
       const policyDelMatch = path.match(/^\/api\/policies\/([^/]+)$/);
       if (method === 'DELETE' && policyDelMatch) {
-        const removed = await controller.removePolicy(decodeURIComponent(policyDelMatch[1]!));
+        const removed = await controller.removePolicy(safeDecodeParam(policyDelMatch[1]!));
         sendJson(req, res, removed ? 200 : 404, { removed, policyVersion: controller.grantbound.policy.version() }, allowedOrigins);
         return;
       }
@@ -848,7 +923,7 @@ export async function startHarnessServer(
       const connectorTestMatch = path.match(/^\/api\/connectors\/([^/]+)\/test$/);
       if (method === 'POST' && connectorTestMatch) {
         try {
-          const connector = await controller.testConnector(decodeURIComponent(connectorTestMatch[1]!));
+          const connector = await controller.testConnector(safeDecodeParam(connectorTestMatch[1]!));
           sendJson(req, res, 200, { connector }, allowedOrigins);
         } catch (err) {
           sendJson(req, res, 404, { error: err instanceof Error ? err.message : 'connector not found' }, allowedOrigins);
@@ -857,7 +932,7 @@ export async function startHarnessServer(
       }
       const connectorItemMatch = path.match(/^\/api\/connectors\/([^/]+)$/);
       if (connectorItemMatch) {
-        const name = decodeURIComponent(connectorItemMatch[1]!);
+        const name = safeDecodeParam(connectorItemMatch[1]!);
         if (method === 'PUT') {
           const body = await readJsonBody(req);
           try {
@@ -927,18 +1002,22 @@ export async function startHarnessServer(
         const voice = body.voice && typeof body.voice === 'object' && !Array.isArray(body.voice)
           ? (body.voice as VoiceConfig)
           : undefined;
-        const settings = await controller.updateSettings({
-          provider,
-          model: typeof body.model === 'string' ? body.model : undefined,
-          baseUrl: typeof body.baseUrl === 'string' ? body.baseUrl : undefined,
-          cliPath: typeof body.cliPath === 'string' ? body.cliPath : undefined,
-          apiKey: typeof body.apiKey === 'string' ? body.apiKey : undefined,
-          approvalMode: typeof body.approvalMode === 'string' ? (body.approvalMode as ApprovalMode) : undefined,
-          osSandbox: body.osSandbox === 'auto' || body.osSandbox === 'off' ? body.osSandbox : undefined,
-          theme: body.theme === 'dark' || body.theme === 'light' ? body.theme : undefined,
-          voice,
-        });
-        sendJson(req, res, 200, settings, allowedOrigins);
+        try {
+          const settings = await controller.updateSettings({
+            provider,
+            model: typeof body.model === 'string' ? body.model : undefined,
+            baseUrl: typeof body.baseUrl === 'string' ? body.baseUrl : undefined,
+            cliPath: typeof body.cliPath === 'string' ? body.cliPath : undefined,
+            apiKey: typeof body.apiKey === 'string' ? body.apiKey : undefined,
+            approvalMode: typeof body.approvalMode === 'string' ? (body.approvalMode as ApprovalMode) : undefined,
+            osSandbox: body.osSandbox === 'auto' || body.osSandbox === 'off' ? body.osSandbox : undefined,
+            theme: body.theme === 'dark' || body.theme === 'light' ? body.theme : undefined,
+            voice,
+          });
+          sendJson(req, res, 200, settings, allowedOrigins);
+        } catch (err) {
+          sendJson(req, res, 400, { error: err instanceof Error ? err.message : 'invalid config' }, allowedOrigins);
+        }
         return;
       }
       if (method === 'POST' && path === '/api/config/test') {
@@ -958,15 +1037,18 @@ export async function startHarnessServer(
         return;
       }
 
-      // Local Voice / Speech-to-Text Transcription (Parakeet, Cohere, Whisper, Local CLI)
+      // Local Voice / Speech-to-Text Transcription (always uses persisted server-side voice config)
       if (method === 'POST' && path === '/api/voice/transcribe') {
         const contentType = String(req.headers['content-type'] ?? '').toLowerCase();
         let audioBuf: Buffer;
         let mimeType = 'audio/wav';
-        let overrideConfig: Partial<VoiceConfig> | undefined;
 
         if (contentType.includes('application/json')) {
           const body = await readJsonBody(req, MAX_AUDIO_BYTES);
+          if ('config' in body && body.config !== undefined) {
+            sendJson(req, res, 400, { error: 'override_config_not_allowed' }, allowedOrigins);
+            return;
+          }
           const b64 = typeof body.audioBase64 === 'string' ? body.audioBase64.trim() : '';
           if (!b64) {
             sendJson(req, res, 400, { error: 'audioBase64 is required' }, allowedOrigins);
@@ -975,9 +1057,6 @@ export async function startHarnessServer(
           audioBuf = Buffer.from(b64, 'base64');
           if (typeof body.mimeType === 'string' && body.mimeType.trim()) {
             mimeType = body.mimeType.trim();
-          }
-          if (body.config && typeof body.config === 'object' && !Array.isArray(body.config)) {
-            overrideConfig = body.config as Partial<VoiceConfig>;
           }
         } else {
           audioBuf = await readRawBody(req, MAX_AUDIO_BYTES);
@@ -989,7 +1068,7 @@ export async function startHarnessServer(
           return;
         }
         try {
-          const result = await controller.transcribeAudio(audioBuf, { mimeType, overrideConfig });
+          const result = await controller.transcribeAudio(audioBuf, { mimeType });
           sendJson(req, res, 200, result, allowedOrigins);
         } catch (err) {
           sendJson(req, res, 502, { error: err instanceof Error ? err.message : 'Transcription failed' }, allowedOrigins);
@@ -1040,7 +1119,7 @@ export async function startHarnessServer(
       }
       const voiceModelDelMatch = path.match(/^\/api\/voice\/models\/([^/]+)$/);
       if (method === 'DELETE' && voiceModelDelMatch) {
-        const removed = await controller.removeVoiceModel(decodeURIComponent(voiceModelDelMatch[1]!));
+        const removed = await controller.removeVoiceModel(safeDecodeParam(voiceModelDelMatch[1]!));
         sendJson(req, res, removed ? 200 : 404, { removed, ...(await controller.getVoiceModels()) }, allowedOrigins);
         return;
       }
@@ -1052,7 +1131,7 @@ export async function startHarnessServer(
       }
       const reverseMatch = path.match(/^\/api\/receipts\/([^/]+)\/reverse$/);
       if (method === 'POST' && reverseMatch) {
-        const receipt = await controller.reverseReceipt(reverseMatch[1]!);
+        const receipt = await controller.reverseReceipt(safeDecodeParam(reverseMatch[1]!));
         sendJson(req, res, 200, { receipt }, allowedOrigins);
         return;
       }
@@ -1068,7 +1147,7 @@ export async function startHarnessServer(
       }
       const delDelMatch = path.match(/^\/api\/delegations\/([^/]+)$/);
       if (method === 'DELETE' && delDelMatch) {
-        controller.revokeDelegation(delDelMatch[1]!);
+        controller.revokeDelegation(safeDecodeParam(delDelMatch[1]!));
         sendJson(req, res, 200, { revoked: true }, allowedOrigins);
         return;
       }
@@ -1124,7 +1203,7 @@ export async function startHarnessServer(
       if (method === 'DELETE' && secretDelMatch) {
         const scope: SecretScope = urlObj.searchParams.get('scope') === 'global' ? 'global' : 'workspace';
         try {
-          const deleted = await controller.deleteSecret(decodeURIComponent(secretDelMatch[1]!), scope);
+          const deleted = await controller.deleteSecret(safeDecodeParam(secretDelMatch[1]!), scope);
           sendJson(req, res, deleted ? 200 : 404, { deleted }, allowedOrigins);
         } catch (err) {
           sendJson(req, res, 400, { error: err instanceof Error ? err.message : 'invalid secret name' }, allowedOrigins);
@@ -1157,7 +1236,7 @@ export async function startHarnessServer(
       if (method === 'DELETE' && varDelMatch) {
         const scope: SecretScope = urlObj.searchParams.get('scope') === 'global' ? 'global' : 'workspace';
         try {
-          const deleted = await controller.deleteVar(decodeURIComponent(varDelMatch[1]!), scope);
+          const deleted = await controller.deleteVar(safeDecodeParam(varDelMatch[1]!), scope);
           sendJson(req, res, deleted ? 200 : 404, { deleted }, allowedOrigins);
         } catch (err) {
           sendJson(req, res, 400, { error: err instanceof Error ? err.message : 'invalid variable name' }, allowedOrigins);
@@ -1179,7 +1258,7 @@ export async function startHarnessServer(
         sendJson(req, res, error.status, { error: error.message }, allowedOrigins);
         return;
       }
-      sendJson(req, res, 500, { error: error instanceof Error ? error.message : String(error) }, allowedOrigins);
+      sendJson(req, res, 500, { error: 'internal_server_error' }, allowedOrigins);
     }
   });
 
@@ -1188,6 +1267,9 @@ export async function startHarnessServer(
   });
   const addr = server.address();
   const actualPort = typeof addr === 'object' && addr ? addr.port : port;
+  const sets = buildAllowedSets(host, actualPort, options.allowedOrigins);
+  allowedOrigins = sets.origins;
+  allowedHosts = sets.hosts;
   const url = `http://${host}:${actualPort}`;
 
   return {

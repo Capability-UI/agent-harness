@@ -1,7 +1,9 @@
 import { spawn, spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { isAbsolute, relative, sep } from 'node:path';
 import type { ProgressChunk } from '@grantbound/core';
 import { BASH_TIMEOUT_MS } from './constants.js';
-import type { Workspace } from './workspace.js';
+import { getSensitiveHostDirs, type Workspace } from './workspace.js';
 
 const MAX_BUFFER_BYTES = 2 * 1024 * 1024;
 
@@ -39,7 +41,31 @@ const SECRET_ENV_PATTERNS = [
   /^SLACK_/i,
   /^DISCORD_/i,
   /^SSH_/i,
+  /^GRANTBOUND_MASTER_KEY$/i,
+  /^GRANTBOUND_SERVER_TOKEN$/i,
 ];
+
+/** Escape a string literal for macOS Seatbelt (SBPL) profiles. */
+export function escapeSbplString(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
+/** Build a hardened macOS Seatbelt (SBPL) profile with escaped path literals and sensitive directory read denial. */
+export function buildSeatbeltProfile(workspaceRoot: string, allowNetwork: boolean, sensitiveDirs: string[] = getSensitiveHostDirs()): string {
+  const wsEsc = escapeSbplString(workspaceRoot);
+  const denyReads = sensitiveDirs
+    .filter(d => !isAncestorPath(d, workspaceRoot))
+    .map(d => `(subpath "${escapeSbplString(d)}")`)
+    .join(' ');
+  const denyReadClause = denyReads ? `(deny file-read* ${denyReads})` : '';
+  const netClause = allowNetwork ? '' : '(deny network*)';
+  return `(version 1)(allow default)${netClause}${denyReadClause}(deny file-write* (subpath "/"))(allow file-write* (subpath "${wsEsc}") (subpath "/tmp") (subpath "/private/tmp"))`;
+}
+
+function isAncestorPath(candidate: string, target: string): boolean {
+  const rel = relative(candidate, target);
+  return rel === '' || (!isAbsolute(rel) && rel.split(sep)[0] !== '..');
+}
 
 /** Return a scrubbed copy of process.env with credentials/secrets removed. */
 export function scrubEnv(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
@@ -86,6 +112,8 @@ export interface SandboxedCommandOptions {
   extraEnv?: Record<string, string>;
   /** Optional secret redactor applied to stdout, stderr, and streaming progress chunks. */
   redact?: (text: string) => string;
+  /** Maximum length of any secret being redacted (used for streaming chunk overlap buffering). */
+  redactMaxLen?: number;
   timeoutMs?: number;
   signal?: AbortSignal;
   onProgress?: (chunk: ProgressChunk) => void;
@@ -123,22 +151,29 @@ function killProcessGroup(pid: number | undefined, sig: NodeJS.Signals): void {
 }
 
 export async function runSandboxedCommand(options: SandboxedCommandOptions): Promise<SandboxedCommandResult> {
-  const { workspace, command, argv, extraEnv, redact, timeoutMs = BASH_TIMEOUT_MS, signal, onProgress, osSandbox = 'off', allowNetwork = false } = options;
+  const { workspace, command, argv, extraEnv, redact, redactMaxLen, timeoutMs = BASH_TIMEOUT_MS, signal, onProgress, osSandbox = 'off', allowNetwork = false } = options;
   if (!argv && (!command || !command.trim())) throw new Error('COMMAND_REQUIRED');
 
   const env = { ...scrubEnv(process.env), ...(extraEnv ?? {}) };
   const sandbox: OsSandboxKind = osSandbox === 'auto' ? detectOsSandbox() : 'none';
 
   const targetBin = argv ? argv[0] : 'bash';
-  const targetArgs = argv ? argv[1] : ['-lc', command!];
+  const targetArgs = argv ? argv[1] : ['--noprofile', '--norc', '-c', command!];
 
   let bin = targetBin;
   let args = targetArgs;
 
   if (sandbox === 'bwrap') {
+    const maskArgs: string[] = [];
+    for (const dir of getSensitiveHostDirs()) {
+      if (existsSync(dir) && !isAncestorPath(dir, workspace.root)) {
+        maskArgs.push('--tmpfs', dir);
+      }
+    }
     bin = 'bwrap';
     args = [
       '--ro-bind', '/', '/',
+      ...maskArgs,
       '--bind', workspace.root, workspace.root,
       '--dev', '/dev',
       '--proc', '/proc',
@@ -150,9 +185,7 @@ export async function runSandboxedCommand(options: SandboxedCommandOptions): Pro
       ...targetArgs,
     ];
   } else if (sandbox === 'sandbox-exec') {
-    const profile = allowNetwork
-      ? `(version 1)(allow default)(deny file-write* (subpath "/"))(allow file-write* (subpath "${workspace.root}") (subpath "/tmp") (subpath "/private/tmp"))`
-      : `(version 1)(allow default)(deny network*)(deny file-write* (subpath "/"))(allow file-write* (subpath "${workspace.root}") (subpath "/tmp") (subpath "/private/tmp"))`;
+    const profile = buildSeatbeltProfile(workspace.root, allowNetwork);
     bin = 'sandbox-exec';
     args = ['-p', profile, targetBin, ...targetArgs];
   }
@@ -187,12 +220,51 @@ export async function runSandboxedCommand(options: SandboxedCommandOptions): Pro
     let settled = false;
 
     const cleanOut = (text: string) => (redact ? redact(text) : text);
+    const overlapLen = redact ? Math.max(redactMaxLen ?? 0, 128) : 0;
+    let stdoutPending = '';
+    let stderrPending = '';
+
+    const emitStreaming = (stream: 'stdout' | 'stderr', text: string) => {
+      if (!onProgress) return;
+      if (!redact) {
+        onProgress({ stream, text });
+        return;
+      }
+      if (stream === 'stdout') {
+        stdoutPending = cleanOut(stdoutPending + text);
+        if (stdoutPending.length > overlapLen) {
+          const emitPart = stdoutPending.slice(0, stdoutPending.length - overlapLen);
+          stdoutPending = stdoutPending.slice(stdoutPending.length - overlapLen);
+          onProgress({ stream, text: emitPart });
+        }
+      } else {
+        stderrPending = cleanOut(stderrPending + text);
+        if (stderrPending.length > overlapLen) {
+          const emitPart = stderrPending.slice(0, stderrPending.length - overlapLen);
+          stderrPending = stderrPending.slice(stderrPending.length - overlapLen);
+          onProgress({ stream, text: emitPart });
+        }
+      }
+    };
+
+    const flushStreaming = () => {
+      if (!onProgress || !redact) return;
+      if (stdoutPending) {
+        onProgress({ stream: 'stdout', text: cleanOut(stdoutPending) });
+        stdoutPending = '';
+      }
+      if (stderrPending) {
+        onProgress({ stream: 'stderr', text: cleanOut(stderrPending) });
+        stderrPending = '';
+      }
+    };
 
     const finish = (code: number | null, exitSignal: NodeJS.Signals | null) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
+      flushStreaming();
       const rawOut = stdoutTruncated ? `${stdout}\n[stdout truncated at ${MAX_BUFFER_BYTES} bytes]` : stdout;
       const rawErr = stderrTruncated ? `${stderr}\n[stderr truncated at ${MAX_BUFFER_BYTES} bytes]` : stderr;
       const result: SandboxedCommandResult = {
@@ -238,7 +310,7 @@ export async function runSandboxedCommand(options: SandboxedCommandOptions): Pro
       } else {
         stdoutTruncated = true;
       }
-      onProgress?.({ stream: 'stdout', text: cleanOut(text) });
+      emitStreaming('stdout', text);
     });
     child.stderr.on('data', chunk => {
       const text = String(chunk);
@@ -247,7 +319,7 @@ export async function runSandboxedCommand(options: SandboxedCommandOptions): Pro
       } else {
         stderrTruncated = true;
       }
-      onProgress?.({ stream: 'stderr', text: cleanOut(text) });
+      emitStreaming('stderr', text);
     });
     child.on('error', error => {
       if (settled) return;

@@ -1,5 +1,49 @@
+import { realpathSync } from 'node:fs';
 import { lstat, mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { userConfigDir } from './user-config.js';
+
+function canonicalSync(p: string): string {
+  try {
+    return realpathSync(p);
+  } catch {
+    return resolve(p);
+  }
+}
+
+function isInsideOrEqual(candidate: string, base: string): boolean {
+  const rel = relative(base, candidate);
+  return rel === '' || (!isAbsolute(rel) && rel.split(sep)[0] !== '..');
+}
+
+/** Sensitive host directories that agent workspace operations must never read or write. */
+export function getSensitiveHostDirs(env: NodeJS.ProcessEnv = process.env): string[] {
+  const home = homedir();
+  const dirs = [
+    userConfigDir(env),
+    join(home, '.ssh'),
+    join(home, '.aws'),
+    join(home, '.gnupg'),
+  ];
+  const out = new Set<string>();
+  for (const d of dirs) {
+    out.add(resolve(d));
+    out.add(canonicalSync(d));
+  }
+  return [...out];
+}
+
+export function isSensitiveHostPath(absPath: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  const resolved = resolve(absPath);
+  const canon = canonicalSync(absPath);
+  for (const dir of getSensitiveHostDirs(env)) {
+    if (isInsideOrEqual(resolved, dir) || isInsideOrEqual(canon, dir)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 export class Workspace {
   readonly root: string;
@@ -16,6 +60,9 @@ export class Workspace {
     if (!input || input.trim() === '') throw new Error('PATH_REQUIRED');
     const abs = resolve(this.root, input);
     this.assertInside(abs);
+    if (isSensitiveHostPath(abs)) {
+      throw new Error('PATH_SENSITIVE_HOST_DENIED');
+    }
     return abs;
   }
 
@@ -36,6 +83,9 @@ export class Workspace {
     const rootReal = await this.canonicalRoot();
     const real = await realpath(abs);
     this.assertInside(real, rootReal);
+    if (isSensitiveHostPath(real)) {
+      throw new Error('PATH_SENSITIVE_HOST_DENIED');
+    }
     return real;
   }
 
@@ -48,8 +98,18 @@ export class Workspace {
       try {
         const realParent = await realpath(probe);
         this.assertInside(realParent, rootReal);
+        if (isSensitiveHostPath(realParent)) {
+          throw new Error('PATH_SENSITIVE_HOST_DENIED');
+        }
         break;
-      } catch {
+      } catch (err) {
+        if (err instanceof Error && (err.message === 'PATH_OUTSIDE_WORKSPACE' || err.message === 'PATH_SENSITIVE_HOST_DENIED')) {
+          throw err;
+        }
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code !== 'ENOENT') {
+          throw err;
+        }
         const parent = dirname(probe);
         if (parent === probe) throw new Error('PATH_OUTSIDE_WORKSPACE');
         probe = parent;
@@ -67,9 +127,14 @@ export class Workspace {
           throw new Error('PATH_OUTSIDE_WORKSPACE');
         }
         this.assertInside(targetReal, rootReal);
+        if (isSensitiveHostPath(targetReal)) {
+          throw new Error('PATH_SENSITIVE_HOST_DENIED');
+        }
       }
     } catch (err) {
-      if (err instanceof Error && err.message === 'PATH_OUTSIDE_WORKSPACE') throw err;
+      if (err instanceof Error && (err.message === 'PATH_OUTSIDE_WORKSPACE' || err.message === 'PATH_SENSITIVE_HOST_DENIED')) {
+        throw err;
+      }
       // ENOENT is normal when creating a new file
     }
   }

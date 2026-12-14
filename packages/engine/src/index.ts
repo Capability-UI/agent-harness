@@ -1,9 +1,17 @@
 export { runCli, parseHarnessArgv, HARNESS_COMMANDS } from './cli.js';
 export {
+  GUARDED_CAPABILITIES,
+  EXTERNAL_INPUT_GUARDED_CAPABILITIES,
+  SAFE_SHELL_COMMAND_NO_METACHARS_REGEX,
+  SAFE_SHELL_COMMAND_NO_SUBSHELL_REGEX,
+  SAFE_RELATIVE_PATH_REGEX,
+  safeCommandPrefixConditions,
+  safePathPrefixConditions,
+} from './grants.js';
+export {
   createHarnessCup,
   coderSubject,
   humanSubject,
-  GUARDED_CAPABILITIES,
   allowCapabilitiesFor,
   applyApprovalMode,
   applySessionApprovalMode,
@@ -36,7 +44,7 @@ export {
   type ApprovalRequest,
   type ApprovalResponse,
 } from './loop.js';
-export { Workspace } from './workspace.js';
+export { Workspace, getSensitiveHostDirs, isSensitiveHostPath } from './workspace.js';
 export { createUnimplementedRlm } from './repl.js';
 export { buildSystemPrompt, maskObservations, type ChatMessage, type ToolCall } from './context.js';
 export { openGrantboundStore, type GrantboundStore, type SessionMeta, type SessionSummary } from './grantbound-store.js';
@@ -70,7 +78,15 @@ export {
   viewResourceId,
   type AgentGeneratedView,
 } from './resources.js';
-export { scrubEnv, detectOsSandbox, runSandboxedCommand, type OsSandboxKind, type SandboxedCommandResult } from './sandbox.js';
+export {
+  scrubEnv,
+  detectOsSandbox,
+  runSandboxedCommand,
+  escapeSbplString,
+  buildSeatbeltProfile,
+  type OsSandboxKind,
+  type SandboxedCommandResult,
+} from './sandbox.js';
 export { codingCapabilities } from './tools.js';
 export { AnthropicModel, type AnthropicConfig } from './anthropic-provider.js';
 export {
@@ -78,6 +94,7 @@ export {
   buildCliPrompt,
   parseCliToolCalls,
   detectLocalCliProviders,
+  validateCliBinaryPath,
   type CliModelOptions,
   type CliProviderKind,
   type DetectedCliProvider,
@@ -87,6 +104,8 @@ export {
   detectLocalVoiceBinaries,
   tokenizeCommandTemplate,
   resolveVoiceBinary,
+  validateVoiceEndpoint,
+  validateVoiceBinaryPath,
   voiceDataDir,
   voiceModelsDir,
   voiceVenvDir,
@@ -143,6 +162,8 @@ export {
   secretVaultPath,
   varStorePath,
   assertValidVarName,
+  assertSafeVarName,
+  BLOCKED_VAR_NAMES,
   type SecretScope,
   type SecretMetadata,
 } from './secrets.js';

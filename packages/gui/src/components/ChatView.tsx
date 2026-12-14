@@ -111,6 +111,10 @@ function ApprovalPromptCard({
   const isWrite = capId === 'workspace.write' && typeof inputObj.content === 'string';
 
   const [cmdPrefix, setCmdPrefix] = useState(() => (isBash ? suggestCommandPrefix(rawCommand) : ''));
+  const [showFullWrite, setShowFullWrite] = useState(false);
+  const writeContent = isWrite ? String(inputObj.content) : '';
+  const writeBytes = isWrite ? new TextEncoder().encode(writeContent).length : 0;
+  const writeTruncated = isWrite && !showFullWrite && writeContent.length > 1200;
 
   return (
     <div className="approval-card">
@@ -132,15 +136,28 @@ function ApprovalPromptCard({
 
       {isBash ? (
         <div className="terminal-preview">
-          <div className="terminal-preview-bar"><TerminalIcon size={12} /> Shell command</div>
+          <div className="terminal-preview-bar"><TerminalIcon size={12} /> Shell command ({new TextEncoder().encode(rawCommand).length} bytes)</div>
           <pre className="code"><code>$ {rawCommand}</code></pre>
         </div>
       ) : isEdit ? (
         <DiffPreview path={rawPath} oldString={String(inputObj.oldString)} newString={String(inputObj.newString)} />
       ) : isWrite ? (
         <div className="terminal-preview">
-          <div className="terminal-preview-bar">Write {rawPath}</div>
-          <pre className="code"><code>{String(inputObj.content).slice(0, 1200)}</code></pre>
+          <div className="terminal-preview-bar" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <span>Write {rawPath} ({writeBytes} bytes)</span>
+            {writeContent.length > 1200 && (
+              <button type="button" className="btn subtle" onClick={() => setShowFullWrite(v => !v)}>
+                {showFullWrite ? 'Collapse' : `Show all ${writeBytes} bytes`}
+              </button>
+            )}
+          </div>
+          <pre className="code">
+            <code>
+              {writeTruncated
+                ? `${writeContent.slice(0, 1200)}\n... [truncated: showing 1200 of ${writeContent.length} chars (${writeBytes} bytes total)]`
+                : writeContent}
+            </code>
+          </pre>
         </div>
       ) : (
         <pre className="code"><code>{JSON.stringify(approval.input, null, 2)}</code></pre>
@@ -214,6 +231,7 @@ function ToolActivityRow({
 }) {
   const [expanded, setExpanded] = useState(false);
   const status = item.toolStatus ?? 'succeeded';
+  const toolOutBytes = item.toolOutput ? new TextEncoder().encode(item.toolOutput).length : 0;
 
   return (
     <div className={`tool-row status-${status}`}>
@@ -247,8 +265,14 @@ function ToolActivityRow({
           )}
           {item.toolOutput && (
             <div className="tool-detail-block">
-              <div className="tool-detail-label">Output</div>
-              <pre className="code"><code>{item.toolOutput.slice(0, 2400)}</code></pre>
+              <div className="tool-detail-label">Output ({toolOutBytes} bytes)</div>
+              <pre className="code">
+                <code>
+                  {item.toolOutput.length > 2400
+                    ? `${item.toolOutput.slice(0, 2400)}\n... [truncated: showing 2400 of ${item.toolOutput.length} chars (${toolOutBytes} bytes total)]`
+                    : item.toolOutput}
+                </code>
+              </pre>
             </div>
           )}
           {item.receiptId && (

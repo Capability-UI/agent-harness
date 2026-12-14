@@ -23,6 +23,7 @@ export interface LoopResult {
   stopReason: string;
   sessionId: string;
   usage?: { inputTokens: number; outputTokens: number; cachedTokens: number };
+  provenance?: string[];
 }
 
 export interface ApprovalRequest {
@@ -45,6 +46,20 @@ export interface LoopCallbacks {
   onToolProgress?: (callId: string, chunk: ProgressChunk) => void;
   onToolEnd?: (call: ToolCall, receipt: Receipt, observation: string) => void;
   onApprovalRequired?: (req: ApprovalRequest) => Promise<ApprovalResponse>;
+  onProvenanceAdded?: (provenance: string[]) => void | Promise<void>;
+}
+
+/** Active approval-callback registry keyed by Grantbound instance & sessionId so nested subagents inherit human approval callbacks. */
+const activeApprovalCallbacks = new WeakMap<Grantbound, Map<string, NonNullable<LoopCallbacks['onApprovalRequired']>>>();
+
+export function lookupActiveApprovalCallback(
+  grantbound: Grantbound,
+  sessionId?: string,
+): LoopCallbacks['onApprovalRequired'] | undefined {
+  const bySession = activeApprovalCallbacks.get(grantbound);
+  if (!bySession) return undefined;
+  if (sessionId && bySession.has(sessionId)) return bySession.get(sessionId);
+  return undefined;
 }
 
 export interface LifecycleHooks {
@@ -154,140 +169,160 @@ export async function runAgentLoop(options: {
   const provenanceKey = () => [...sessionProvenance].sort().join(',');
   const usage = { inputTokens: 0, outputTokens: 0, cachedTokens: 0 };
 
-  // Re-project AuthorizedView on demand so actionTokens and obligations always reflect live policies & provenance
-  const projectView = async () => {
-    const pKey = provenanceKey();
-    const view = await grantbound.project({
-      subject: coder,
-      goal,
-      context: {
-        purpose: 'coding',
-        channel,
-        workspace: workspace.root,
-        sessionId: session.id,
-        provenance: [...sessionProvenance],
-        onBehalfOf,
-      },
-    });
-    const byId = new Map<string, AuthorizedCapability>();
-    for (const cap of view.capabilities) byId.set(cap.id, cap);
-    return { view, byId, tools: view.capabilities.map(toToolSpec), provenanceKey: pKey };
-  };
-
-  let projectedView = await projectView();
-  const ensureFreshView = async () => {
-    if (projectedView.view.policyVersion !== grantbound.policy.version() || projectedView.provenanceKey !== provenanceKey()) {
-      projectedView = await projectView();
+  // Register approval callback so in-process subagents spawned during this session inherit human approval prompts
+  let registeredApprovalCallback = false;
+  if (callbacks?.onApprovalRequired) {
+    let bySession = activeApprovalCallbacks.get(grantbound);
+    if (!bySession) {
+      bySession = new Map();
+      activeApprovalCallbacks.set(grantbound, bySession);
     }
-    return projectedView;
-  };
-  const messages: ChatMessage[] = options.initialMessages
-    ? [...options.initialMessages, { role: 'user', content: goal }]
-    : [
-        { role: 'system', content: buildSystemPrompt(state, workspace.root, goal) },
-        { role: 'user', content: goal },
-      ];
-  await session.append({ kind: 'user', at: nowIso(), text: goal });
+    bySession.set(session.id, callbacks.onApprovalRequired);
+    registeredApprovalCallback = true;
+  }
 
-  let lastText = '';
-  let consecutiveFailures = 0;
-  let lastFailureSignature = '';
-
-  for (let turn = 1; turn <= maxTurns; turn++) {
-    if (signal?.aborted) {
-      await session.append({ kind: 'stop', at: nowIso(), reason: 'aborted' });
-      return { text: lastText, turns: turn - 1, stopReason: 'aborted', sessionId: session.id, usage };
-    }
-    if (tokenBudget && usage.inputTokens + usage.outputTokens >= tokenBudget) {
-      await session.append({ kind: 'stop', at: nowIso(), reason: 'budget_exceeded' });
-      return { text: lastText, turns: turn - 1, stopReason: 'budget_exceeded', sessionId: session.id, usage };
-    }
-
-    // Re-project if policy version or session provenance changed
-    await ensureFreshView();
-
-    const compacted = await compactMessages(messages);
-    const masked = compacted.messages;
-    const assistant = model.stream
-      ? await model.stream(masked, projectedView.tools, {
-          signal,
-          onTextDelta: callbacks?.onTextDelta,
-          onReasoningDelta: callbacks?.onReasoningDelta,
-        })
-      : await model.complete(masked, projectedView.tools);
-
-    if (assistant.usage) {
-      usage.inputTokens += assistant.usage.inputTokens;
-      usage.outputTokens += assistant.usage.outputTokens;
-      usage.cachedTokens += assistant.usage.cachedTokens ?? 0;
-    }
-
-    lastText = assistant.text;
-    messages.push({
-      role: 'assistant',
-      content: assistant.text,
-      toolCalls: assistant.toolCalls.length ? assistant.toolCalls : undefined,
-    });
-    await session.append({ kind: 'assistant', at: nowIso(), text: assistant.text });
-
-    if (assistant.toolCalls.length === 0) {
-      if (hooks?.onStop) {
-        const decision = await hooks.onStop({ turns: turn, text: lastText, workspace });
-        if (decision && !decision.allowStop && turn < maxTurns) {
-          const feedback = decision.feedback ?? 'Verification failed. Please fix the remaining issues before stopping.';
-          messages.push({ role: 'user', content: feedback });
-          await session.append({ kind: 'user', at: nowIso(), text: `[stop-hook] ${feedback}` });
-          continue;
-        }
-      }
-      const stop: SessionEvent = { kind: 'stop', at: nowIso(), reason: 'model_halt' };
-      await session.append(stop);
-      return { text: lastText, turns: turn, stopReason: 'model_halt', sessionId: session.id, usage };
-    }
-
-    for (const call of assistant.toolCalls) {
-      if (signal?.aborted) break;
-      await ensureFreshView();
-      const failed = await dispatchTool({
-        grantbound,
-        coder,
-        workspace,
-        session,
-        secrets,
-        messages,
-        call,
-        channel,
-        onBehalfOf,
-        sessionProvenance,
-        authorizedCap: projectedView.byId.get(call.name),
-        refreshView: ensureFreshView,
-        checkpoints,
-        signal,
-        callbacks,
-        hooks,
+  try {
+    // Re-project AuthorizedView on demand so actionTokens and obligations always reflect live policies & provenance
+    const projectView = async () => {
+      const pKey = provenanceKey();
+      const view = await grantbound.project({
+        subject: coder,
+        goal,
+        context: {
+          purpose: 'coding',
+          channel,
+          workspace: workspace.root,
+          sessionId: session.id,
+          provenance: [...sessionProvenance],
+          onBehalfOf,
+        },
       });
-      if (failed) {
-        const sig = `${call.name}:${call.arguments}`;
-        consecutiveFailures = sig === lastFailureSignature ? consecutiveFailures + 1 : 1;
-        lastFailureSignature = sig;
-        if (consecutiveFailures >= maxConsecutiveFailures) {
-          await session.append({ kind: 'stop', at: nowIso(), reason: 'loop_circuit_breaker' });
-          return {
-            text: `${lastText}\n\n[Circuit breaker triggered after ${consecutiveFailures} repeated failing calls to ${call.name}]`,
-            turns: turn,
-            stopReason: 'loop_circuit_breaker',
-            sessionId: session.id,
-            usage,
-          };
-        }
-      } else {
-        consecutiveFailures = 0;
-        lastFailureSignature = '';
+      const byId = new Map<string, AuthorizedCapability>();
+      for (const cap of view.capabilities) byId.set(cap.id, cap);
+      return { view, byId, tools: view.capabilities.map(toToolSpec), provenanceKey: pKey };
+    };
+
+    let projectedView = await projectView();
+    const ensureFreshView = async () => {
+      if (projectedView.view.policyVersion !== grantbound.policy.version() || projectedView.provenanceKey !== provenanceKey()) {
+        projectedView = await projectView();
       }
+      return projectedView;
+    };
+    const messages: ChatMessage[] = options.initialMessages
+      ? [...options.initialMessages, { role: 'user', content: goal }]
+      : [
+          { role: 'system', content: buildSystemPrompt(state, workspace.root, goal) },
+          { role: 'user', content: goal },
+        ];
+    await session.append({ kind: 'user', at: nowIso(), text: goal });
+
+    let lastText = '';
+    let consecutiveFailures = 0;
+    let lastFailureSignature = '';
+
+    for (let turn = 1; turn <= maxTurns; turn++) {
+      if (signal?.aborted) {
+        await session.append({ kind: 'stop', at: nowIso(), reason: 'aborted' });
+        return { text: lastText, turns: turn - 1, stopReason: 'aborted', sessionId: session.id, usage, provenance: [...sessionProvenance] };
+      }
+      if (tokenBudget && usage.inputTokens + usage.outputTokens >= tokenBudget) {
+        await session.append({ kind: 'stop', at: nowIso(), reason: 'budget_exceeded' });
+        return { text: lastText, turns: turn - 1, stopReason: 'budget_exceeded', sessionId: session.id, usage, provenance: [...sessionProvenance] };
+      }
+
+      // Re-project if policy version or session provenance changed
+      await ensureFreshView();
+
+      const compacted = await compactMessages(messages);
+      const masked = compacted.messages;
+      const assistant = model.stream
+        ? await model.stream(masked, projectedView.tools, {
+            signal,
+            onTextDelta: callbacks?.onTextDelta,
+            onReasoningDelta: callbacks?.onReasoningDelta,
+          })
+        : await model.complete(masked, projectedView.tools);
+
+      if (assistant.usage) {
+        usage.inputTokens += assistant.usage.inputTokens;
+        usage.outputTokens += assistant.usage.outputTokens;
+        usage.cachedTokens += assistant.usage.cachedTokens ?? 0;
+      }
+
+      lastText = assistant.text;
+      messages.push({
+        role: 'assistant',
+        content: assistant.text,
+        toolCalls: assistant.toolCalls.length ? assistant.toolCalls : undefined,
+      });
+      await session.append({ kind: 'assistant', at: nowIso(), text: assistant.text });
+
+      if (assistant.toolCalls.length === 0) {
+        if (hooks?.onStop) {
+          const decision = await hooks.onStop({ turns: turn, text: lastText, workspace });
+          if (decision && !decision.allowStop && turn < maxTurns) {
+            const feedback = decision.feedback ?? 'Verification failed. Please fix the remaining issues before stopping.';
+            messages.push({ role: 'user', content: feedback });
+            await session.append({ kind: 'user', at: nowIso(), text: `[stop-hook] ${feedback}` });
+            continue;
+          }
+        }
+        const stop: SessionEvent = { kind: 'stop', at: nowIso(), reason: 'model_halt' };
+        await session.append(stop);
+        return { text: lastText, turns: turn, stopReason: 'model_halt', sessionId: session.id, usage, provenance: [...sessionProvenance] };
+      }
+
+      for (const call of assistant.toolCalls) {
+        if (signal?.aborted) break;
+        await ensureFreshView();
+        const failed = await dispatchTool({
+          grantbound,
+          coder,
+          workspace,
+          session,
+          secrets,
+          messages,
+          call,
+          channel,
+          onBehalfOf,
+          sessionProvenance,
+          authorizedCap: projectedView.byId.get(call.name),
+          refreshView: ensureFreshView,
+          checkpoints,
+          signal,
+          callbacks,
+          hooks,
+        });
+        if (failed) {
+          const sig = `${call.name}:${call.arguments}`;
+          consecutiveFailures = sig === lastFailureSignature ? consecutiveFailures + 1 : 1;
+          lastFailureSignature = sig;
+          if (consecutiveFailures >= maxConsecutiveFailures) {
+            await session.append({ kind: 'stop', at: nowIso(), reason: 'loop_circuit_breaker' });
+            return {
+              text: `${lastText}\n\n[Circuit breaker triggered after ${consecutiveFailures} repeated failing calls to ${call.name}]`,
+              turns: turn,
+              stopReason: 'loop_circuit_breaker',
+              sessionId: session.id,
+              usage,
+              provenance: [...sessionProvenance],
+            };
+          }
+        } else {
+          consecutiveFailures = 0;
+          lastFailureSignature = '';
+        }
+      }
+    }
+
+    await session.append({ kind: 'stop', at: nowIso(), reason: 'max_turns' });
+    return { text: lastText, turns: maxTurns, stopReason: 'max_turns', sessionId: session.id, usage, provenance: [...sessionProvenance] };
+  } finally {
+    if (registeredApprovalCallback) {
+      activeApprovalCallbacks.get(grantbound)?.delete(session.id);
     }
   }
-  await session.append({ kind: 'stop', at: nowIso(), reason: 'max_turns' });
-  return { text: lastText, turns: maxTurns, stopReason: 'max_turns', sessionId: session.id, usage };
 }
 
 async function dispatchTool(options: {
@@ -442,10 +477,24 @@ async function dispatchTool(options: {
     checkpoints.bindReceipt(receipt.decision.requestId, receipt.id);
   }
 
-  // Propagate any provenance tags from external MCP or restricted capabilities
+  // Propagate any provenance tags from external MCP, restricted capabilities, or subagent return-path provenance
+  const provenanceBefore = sessionProvenance.size;
   const capObj = grantbound.getResource(call.name);
   if (capObj?.provenanceTags) {
     for (const tag of capObj.provenanceTags) sessionProvenance.add(tag);
+  }
+  if (
+    call.name === 'harness.subagent.run'
+    && result
+    && typeof result === 'object'
+    && Array.isArray((result as { provenance?: unknown }).provenance)
+  ) {
+    for (const tag of (result as { provenance: unknown[] }).provenance) {
+      if (typeof tag === 'string' && tag.trim()) sessionProvenance.add(tag);
+    }
+  }
+  if (sessionProvenance.size > provenanceBefore && callbacks?.onProvenanceAdded) {
+    await callbacks.onProvenanceAdded([...sessionProvenance]);
   }
 
   let observation = formatObservation(receipt, result);

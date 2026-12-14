@@ -3,9 +3,11 @@ import { lstat, readdir } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { BASH_TIMEOUT_MS } from './constants.js';
 import { capObservationSync } from './observations.js';
+import { scrubEnv } from './sandbox.js';
 import type { Workspace } from './workspace.js';
 
 const SKIP_DIR = new Set(['.git', 'node_modules', 'dist', '.harness']);
+const MAX_PATTERN_LENGTH = 256;
 
 function matchGlob(relPath: string, pattern: string): boolean {
   const normalized = pattern.replace(/\\/g, '/');
@@ -54,6 +56,9 @@ export async function walkFiles(root: string, acc: string[] = [], dir = root): P
 }
 
 export async function globWorkspace(workspace: Workspace, pattern: string): Promise<string[]> {
+  if (pattern.length > MAX_PATTERN_LENGTH) {
+    throw new Error(`GLOB_PATTERN_TOO_LONG: max ${MAX_PATTERN_LENGTH} chars`);
+  }
   const files = await walkFiles(workspace.root);
   const hits: string[] = [];
   for (const abs of files) {
@@ -64,6 +69,9 @@ export async function globWorkspace(workspace: Workspace, pattern: string): Prom
 }
 
 export async function grepWorkspace(workspace: Workspace, pattern: string, pathPrefix?: string): Promise<string[]> {
+  if (pattern.length > MAX_PATTERN_LENGTH) {
+    throw new Error(`GREP_PATTERN_TOO_LONG: max ${MAX_PATTERN_LENGTH} chars`);
+  }
   let regex: RegExp;
   try {
     regex = new RegExp(pattern);
@@ -111,9 +119,9 @@ export async function runBash(
 ): Promise<BashResult> {
   if (!command.trim()) throw new Error('COMMAND_REQUIRED');
   return new Promise((resolvePromise, reject) => {
-    const child = spawn('bash', ['-lc', command], {
+    const child = spawn('bash', ['--noprofile', '--norc', '-c', command], {
       cwd: workspace.root,
-      env: { ...process.env, TERM: 'dumb' },
+      env: scrubEnv(process.env),
     });
     let stdout = '';
     let stderr = '';

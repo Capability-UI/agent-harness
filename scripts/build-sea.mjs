@@ -70,7 +70,7 @@ if (process.platform === 'darwin') {
 }
 
 const postjectArgs = [
-  'postject',
+  'postject@1.0.0-alpha.6',
   outBin,
   'NODE_SEA_BLOB',
   blobPath,

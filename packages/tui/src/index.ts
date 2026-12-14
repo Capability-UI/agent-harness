@@ -1,6 +1,6 @@
 import React from 'react';
 import { render } from 'ink';
-import type { ApprovalMode } from '@grantbound/harness-engine';
+import { loadUserConfig, type ApprovalMode } from '@grantbound/harness-engine';
 import { HarnessSessionController } from '@grantbound/harness-server';
 import { TuiApp } from './App.js';
 
@@ -10,10 +10,13 @@ export { inkAuthorizedViewRenderer } from './renderer.js';
 export async function runHarnessTui(options: {
   workspaceDir: string;
   approvalMode?: ApprovalMode;
+  osSandbox?: 'auto' | 'off';
 }): Promise<void> {
+  const userCfg = await loadUserConfig().catch(() => ({} as { osSandbox?: 'auto' | 'off' }));
   const controller = await HarnessSessionController.create({
     workspaceDir: options.workspaceDir,
     approvalMode: options.approvalMode ?? 'ask',
+    osSandbox: options.osSandbox ?? userCfg.osSandbox ?? 'auto',
   });
   const app = render(React.createElement(TuiApp, { controller }));
   await app.waitUntilExit();

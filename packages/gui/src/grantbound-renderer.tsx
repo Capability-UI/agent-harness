@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 
 export interface AuthorizedCapabilityDto {
   id: string;
@@ -40,6 +40,23 @@ export interface AgentViewDto {
   createdAt: string;
 }
 
+const READ_ONLY_CAPABILITIES = new Set([
+  'workspace.read',
+  'workspace.glob',
+  'workspace.grep',
+  'harness.memory.read',
+  'harness.skill.read',
+  'harness.features.read',
+]);
+
+function requiresActionConfirmation(cap: AuthorizedCapabilityDto): boolean {
+  if (!READ_ONLY_CAPABILITIES.has(cap.id)) return true;
+  if (cap.risk !== 'low') return true;
+  if (cap.sideEffects.length > 0) return true;
+  if (cap.confirmation !== 'none' || cap.obligations.length > 0) return true;
+  return false;
+}
+
 /**
  * React Grantbound RendererAdapter: renders agent-generated `view` resources
  * and schema-driven capability actions bound to AuthorizedView `actionToken`s.
@@ -54,6 +71,7 @@ export function GenerativeViewCard({
   onRunAction: (capabilityId: string, input: Record<string, unknown>, actionToken?: string) => void;
 }) {
   const capMap = new Map((authorizedView?.capabilities ?? []).map(c => [c.id, c]));
+  const [confirmingIdx, setConfirmingIdx] = useState<number | null>(null);
 
   return (
     <div className="panel-card view-card">
@@ -89,20 +107,62 @@ export function GenerativeViewCard({
       ) : null}
 
       {view.actions && view.actions.length > 0 && (
-        <div className="approval-actions">
+        <div className="approval-actions" style={{ flexDirection: 'column', alignItems: 'stretch', gap: '8px' }}>
           {view.actions.map((act, idx) => {
             const authCap = capMap.get(act.capabilityId);
+            const needsConfirm = authCap ? requiresActionConfirmation(authCap) : true;
+            const isConfirming = confirmingIdx === idx;
+            const formattedInput = JSON.stringify(act.presetInput ?? {}, null, 2);
+
             return (
-              <button
-                key={idx}
-                type="button"
-                className="btn primary"
-                disabled={!authCap}
-                title={authCap ? `Authorized (${authCap.risk} risk)` : 'Not authorized in current Grantbound AuthorizedView'}
-                onClick={() => onRunAction(act.capabilityId, act.presetInput ?? {}, authCap?.actionToken)}
-              >
-                {act.label} {authCap ? '' : '(Unauthorized)'}
-              </button>
+              <div key={idx} className="view-action-item" style={{ border: '1px solid var(--border, #333)', borderRadius: '6px', padding: '8px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
+                  <div>
+                    <strong>{act.label}</strong>{' '}
+                    <code className="mono">{act.capabilityId}</code>
+                    {authCap && <span className={`risk-pill risk-${authCap.risk}`} style={{ marginLeft: '6px' }}>{authCap.risk} risk</span>}
+                  </div>
+                  {!isConfirming ? (
+                    <button
+                      type="button"
+                      className="btn primary"
+                      disabled={!authCap}
+                      title={authCap ? `Capability: ${act.capabilityId} (${authCap.risk} risk)` : 'Not authorized in current Grantbound AuthorizedView'}
+                      onClick={() => {
+                        if (!authCap) return;
+                        if (needsConfirm) {
+                          setConfirmingIdx(idx);
+                        } else {
+                          onRunAction(act.capabilityId, act.presetInput ?? {}, authCap.actionToken);
+                        }
+                      }}
+                    >
+                      {!authCap ? `${act.label} (Unauthorized)` : needsConfirm ? `Review & Run` : act.label}
+                    </button>
+                  ) : (
+                    <div style={{ display: 'flex', gap: '6px' }}>
+                      <button
+                        type="button"
+                        className="btn danger-outline"
+                        onClick={() => setConfirmingIdx(null)}
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        className="btn primary"
+                        onClick={() => {
+                          setConfirmingIdx(null);
+                          onRunAction(act.capabilityId, act.presetInput ?? {}, authCap?.actionToken);
+                        }}
+                      >
+                        Confirm & Execute {act.capabilityId}
+                      </button>
+                    </div>
+                  )}
+                </div>
+                <pre className="code" style={{ marginTop: '6px', marginBottom: 0 }}><code>{formattedInput}</code></pre>
+              </div>
             );
           })}
         </div>
