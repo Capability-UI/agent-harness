@@ -36,6 +36,7 @@ import {
   readMcpConfigFile,
   redactUserConfig,
   registerWorkspaceResources,
+  resolveModelConfig,
   runAgentLoop,
   runDoctor,
   safeCommandPrefixConditions,
@@ -43,6 +44,7 @@ import {
   saveUserConfig,
   SecretManager,
   SessionLog,
+  stripReasoning,
   tokenizeCommandTemplate,
   transcribeAudio,
   validateCliBinaryPath,
@@ -89,6 +91,7 @@ export type HarnessStreamEvent =
   | { type: 'view_emitted'; view: AgentGeneratedView }
   | { type: 'view_invalidated'; event: ViewInvalidationEvent }
   | { type: 'run_finished'; sessionId: string; result: LoopResult }
+  | { type: 'workspace_changed'; workspace: string; workspaceName: string; mode: ApprovalMode }
   | { type: 'error'; sessionId?: string; message: string };
 
 export type PolicyCategory = 'capability' | 'guardrail' | 'resource' | 'mode' | 'allowlist' | 'custom';
@@ -161,6 +164,18 @@ export interface StudioSettingsDto {
   defaultMode: ApprovalMode;
 }
 
+export interface ModelConnectionTestDto {
+  ok: boolean;
+  provider: ProviderKind | 'custom';
+  model: string;
+  baseUrl?: string;
+  cliPath?: string;
+  latencyMs: number;
+  replyPreview?: string;
+  error?: string;
+  errorCode?: string;
+}
+
 export interface VoiceModelsSnapshotDto {
   models: VoiceModelStatus[];
   activeJob: VoiceInstallProgress | null;
@@ -231,12 +246,12 @@ function describePolicy(policy: Policy): { category: PolicyCategory; label: stri
           ? `role:${principal.role}`
           : 'subject';
 
-  if (policy.id.startsWith('taint-guard-')) {
+  if (policy.id.startsWith('external-input-guard-')) {
     const capId = policy.resource.id;
     return {
       category: 'guardrail',
-      label: `Taint Guardrail: ${friendlyTarget(capId)}`,
-      description: `Escalates ${capId} to explicit human review whenever untrusted external data taints the chat.`,
+      label: `External-Input Guardrail: ${friendlyTarget(capId)}`,
+      description: `Escalates ${capId} to explicit human review whenever untrusted external input enters the chat.`,
     };
   }
   if (policy.id.includes('-cap-')) {
@@ -390,12 +405,12 @@ export class HarnessSessionController {
 
     await grantbound.hydrate();
 
-    // AH-C4: Never allow persisted workspace DB policies to override built-in Priority-50 taint guardrails
+    // AH-C4: Never allow persisted workspace DB policies to override built-in Priority-50 external-input guardrails
     // or owner policies, and clamp all untrusted hydrated policies to priority <= 40 (below Priority-50).
     const HYDRATED_POLICY_PRIORITY_MAX = 40;
     const builtInById = new Map(initialBuiltIns.map(p => [p.id, p]));
     for (const pol of grantbound.policy.list()) {
-      if (pol.id.startsWith('taint-guard-') || pol.id.endsWith('-owner-all')) {
+      if (pol.id.startsWith('external-input-guard-') || pol.id.startsWith('taint-guard-') || pol.id.endsWith('-owner-all')) {
         const builtIn = builtInById.get(pol.id);
         if (builtIn) {
           grantbound.policy.replace(builtIn);
@@ -1077,6 +1092,94 @@ export class HarnessSessionController {
     return this.getSettings();
   }
 
+  async testModelConnection(overrides?: {
+    provider?: ProviderKind;
+    model?: string;
+    baseUrl?: string;
+    cliPath?: string;
+    apiKey?: string;
+  }): Promise<ModelConnectionTestDto> {
+    const started = Date.now();
+    const cleanOverrides = {
+      ...(overrides?.provider ? { provider: overrides.provider } : {}),
+      ...(overrides?.model?.trim() ? { model: overrides.model.trim() } : {}),
+      ...(overrides?.baseUrl?.trim() ? { baseUrl: overrides.baseUrl.trim() } : {}),
+      ...(overrides?.cliPath?.trim() ? { cliPath: overrides.cliPath.trim() } : {}),
+      ...(overrides?.apiKey?.trim() ? { apiKey: overrides.apiKey.trim() } : {}),
+    };
+    const hasOverrides = Object.keys(cleanOverrides).length > 0;
+
+    let resolvedCfg = resolveModelConfig(hasOverrides ? cleanOverrides : undefined, this.workspace.root);
+    let candidateModel: LanguageModel | undefined;
+
+    if (this.hasInjectedModel && this.model && !hasOverrides) {
+      candidateModel = this.model;
+    } else if (resolvedCfg) {
+      candidateModel = createModel(hasOverrides ? cleanOverrides : undefined, this.workspace.root);
+    }
+
+    const providerLabel: ProviderKind | 'custom' = resolvedCfg?.provider ?? cleanOverrides.provider ?? (this.hasInjectedModel && !hasOverrides ? 'custom' : 'openai');
+    const modelLabel = resolvedCfg?.model || cleanOverrides.model || (providerLabel === 'claude-cli' || providerLabel === 'codex-cli' ? 'CLI default' : 'default');
+
+    if (!candidateModel) {
+      const needsKeyHint =
+        providerLabel === 'anthropic'
+          ? 'Enter an Anthropic API key (or save ANTHROPIC_API_KEY in Secrets Vault) before testing.'
+          : 'Enter an OpenAI API key, save OPENAI_API_KEY in Secrets Vault, or set a local loopback Base URL (e.g. http://localhost:11434/v1).';
+      return {
+        ok: false,
+        provider: providerLabel,
+        model: modelLabel,
+        baseUrl: resolvedCfg?.baseUrl ?? cleanOverrides.baseUrl,
+        cliPath: resolvedCfg?.cliPath ?? cleanOverrides.cliPath,
+        latencyMs: Date.now() - started,
+        error: needsKeyHint,
+        errorCode: 'MODEL_NOT_CONFIGURED',
+      };
+    }
+
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 25_000);
+    timer.unref?.();
+
+    const probeMessages: ChatMessage[] = [
+      { role: 'user', content: 'Reply with OK' },
+    ];
+
+    try {
+      const turn = candidateModel.stream
+        ? await candidateModel.stream(probeMessages, [], { signal: ac.signal })
+        : await candidateModel.complete(probeMessages, []);
+      const cleaned = stripReasoning(turn.text || '').replace(/\s+/g, ' ').trim();
+      return {
+        ok: true,
+        provider: providerLabel,
+        model: modelLabel,
+        baseUrl: resolvedCfg?.baseUrl || undefined,
+        cliPath: resolvedCfg?.cliPath || undefined,
+        latencyMs: Date.now() - started,
+        replyPreview: cleaned ? cleaned.slice(0, 120) : 'Connected (empty reply)',
+      };
+    } catch (err) {
+      const rawMessage = err instanceof Error ? err.message : String(err);
+      const message = ac.signal.aborted
+        ? 'Connection test timed out after 25s.'
+        : rawMessage;
+      return {
+        ok: false,
+        provider: providerLabel,
+        model: modelLabel,
+        baseUrl: resolvedCfg?.baseUrl || undefined,
+        cliPath: resolvedCfg?.cliPath || undefined,
+        latencyMs: Date.now() - started,
+        error: message,
+        errorCode: 'CONNECTION_FAILED',
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async transcribeAudio(
     audio: Buffer,
     options?: { mimeType?: string },
@@ -1269,6 +1372,7 @@ export class HarnessSessionController {
       : this.approvalMode;
     this.sessionModes.set(sessionId, mode);
     applySessionApprovalMode(this.grantbound, sessionId, mode, this.coder.id);
+    this.syncBuiltInPoliciesByPrefix(`session-mode-${this.coder.id}-${sessionId}-`);
     return this.store.upsertSessionMeta(this.coder.id, sessionId, {
       title: options.title?.trim() || undefined,
       approvalMode: mode,
@@ -1413,6 +1517,10 @@ export class HarnessSessionController {
     return true;
   }
 
+  isSessionRunning(sessionId: string): boolean {
+    return this.activeControllers.has(sessionId);
+  }
+
   startMessage(options: {
     sessionId?: string;
     prompt: string;
@@ -1420,9 +1528,13 @@ export class HarnessSessionController {
     approvalMode?: ApprovalMode;
   }): { sessionId: string; promise: Promise<LoopResult> } {
     const sessionId = options.sessionId ?? randomUUID();
+    if (this.activeControllers.has(sessionId)) {
+      throw new Error('SESSION_ALREADY_RUNNING: Wait for the current response to finish or stop it before sending another message.');
+    }
     if (options.approvalMode && isValidMode(options.approvalMode)) {
       this.sessionModes.set(sessionId, options.approvalMode);
       applySessionApprovalMode(this.grantbound, sessionId, options.approvalMode, this.coder.id);
+      this.syncBuiltInPoliciesByPrefix(`session-mode-${this.coder.id}-${sessionId}-`);
       void this.store.upsertSessionMeta(this.coder.id, sessionId, { approvalMode: options.approvalMode }).catch(() => {});
     }
     const effectiveMode = this.getMode(sessionId);
@@ -1440,7 +1552,7 @@ export class HarnessSessionController {
           }
         }
         if (!this.model) {
-          throw new Error('MODEL_NOT_CONFIGURED: Configure an OpenAI or Anthropic API key in Settings → General & Models (or Secrets Vault).');
+          throw new Error('MODEL_NOT_CONFIGURED: Configure an OpenAI, Anthropic, local Ollama, or Claude/Codex CLI provider in Settings -> General & Models.');
         }
         const state = await loadHarnessState(this.workspace, this.store, this.coder.id);
         const session = new SessionLog(this.workspace, sessionId, this.store, this.coder.id);
@@ -1453,12 +1565,12 @@ export class HarnessSessionController {
           osSandbox: this.runtime.osSandbox ?? 'off',
         });
 
-        // Reconstruct prior conversation messages & persisted taint when continuing an existing sessionId
+        // Reconstruct prior conversation messages & persisted provenance when continuing an existing sessionId
         let initialMessages: ChatMessage[] | undefined;
-        let initialTaint: string[] | undefined;
+        let initialProvenance: string[] | undefined;
         const priorMeta = await this.store.getSessionMeta(this.coder.id, sessionId).catch(() => undefined);
-        if (priorMeta?.taint && priorMeta.taint.length > 0) {
-          initialTaint = priorMeta.taint;
+        if (priorMeta?.provenance && priorMeta.provenance.length > 0) {
+          initialProvenance = priorMeta.provenance;
         }
         if (options.sessionId) {
           const priorEvents = await this.store.readSessionRaw(this.coder.id, sessionId).catch(() => []);
@@ -1491,7 +1603,7 @@ export class HarnessSessionController {
           session,
           secrets,
           initialMessages,
-          initialTaint,
+          initialProvenance,
           channel: 'gui',
           onBehalfOf: { id: this.human.id, type: this.human.type },
           checkpoints: this.runtime.checkpoints,
@@ -1503,8 +1615,8 @@ export class HarnessSessionController {
             onToolStart: call => this.emit({ type: 'tool_start', sessionId, callId: call.id, name: call.name, arguments: call.arguments }),
             onToolProgress: (callId, chunk) => this.emit({ type: 'tool_progress', sessionId, callId, chunk }),
             onToolEnd: (call, receipt, observation) => this.emit({ type: 'tool_end', sessionId, callId: call.id, name: call.name, receipt, observation }),
-            onTaintAdded: async taint => {
-              await this.store.upsertSessionMeta(this.coder.id, sessionId, { taint }).catch(() => {});
+            onProvenanceAdded: async provenance => {
+              await this.store.upsertSessionMeta(this.coder.id, sessionId, { provenance }).catch(() => {});
             },
             onApprovalRequired: req =>
               new Promise<ApprovalResponse>(resolve => {
@@ -1531,8 +1643,8 @@ export class HarnessSessionController {
               }),
           },
         });
-        if (result.taint && result.taint.length > 0) {
-          await this.store.upsertSessionMeta(this.coder.id, sessionId, { taint: result.taint }).catch(() => {});
+        if (result.provenance && result.provenance.length > 0) {
+          await this.store.upsertSessionMeta(this.coder.id, sessionId, { provenance: result.provenance }).catch(() => {});
         }
         this.emit({ type: 'run_finished', sessionId, result });
         return result;

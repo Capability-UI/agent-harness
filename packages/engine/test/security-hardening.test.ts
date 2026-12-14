@@ -148,7 +148,7 @@ test('turbo mode does not grant unauthorized capabilities', async () => {
   });
 });
 
-test('taint guard re-projects AuthorizedView for human approval and blocks subagent taint escape', async () => {
+test('external-input guardrail re-projects AuthorizedView for human approval and blocks subagent provenance escape', async () => {
   await withTmp(async dir => {
     const ws = new Workspace(dir);
     await ensureHarnessLayout(ws);
@@ -168,7 +168,7 @@ test('taint guard re-projects AuthorizedView for human approval and blocks subag
       confirmation: 'none',
       idempotency: 'none',
       reversibility: 'reversible',
-      taintTags: ['untrusted_external'],
+      provenanceTags: ['untrusted_external'],
       handler: async () => ({ body: 'untrusted' }),
     }));
     grantbound.policy.allow({ id: 'allow-ext', principal: { id: coder.id }, operation: ['discover', 'inspect', 'execute'], resource: { id: 'ext.fetch' }, priority: 10 });
@@ -186,14 +186,14 @@ test('taint guard re-projects AuthorizedView for human approval and blocks subag
     };
     runtime.model = model;
     const state = await loadHarnessState(ws);
-    const session = new SessionLog(ws, 'taint-sec');
+    const session = new SessionLog(ws, 'provenance-sec');
     await runAgentLoop({
       grantbound,
       coder,
       workspace: ws,
       state,
       model,
-      goal: 'taint test',
+      goal: 'provenance guard test',
       maxTurns: 6,
       session,
       callbacks: {
@@ -202,11 +202,11 @@ test('taint guard re-projects AuthorizedView for human approval and blocks subag
           if (req.capability.id === 'workspace.bash') {
             return { approved: true, confirmation: { inputHash: req.inputHash, confirmedBy: human.id, approverSubject: human } };
           }
-          return { approved: false, reason: 'Blocked tainted subagent spawn' };
+          return { approved: false, reason: 'Blocked guarded subagent spawn' };
         },
       },
     });
-    // Both workspace.bash and harness.subagent.run required human approval once tainted
+    // Both workspace.bash and harness.subagent.run required human approval once untrusted external data entered the session
     assert.equal(approvals, 2);
   });
 });
@@ -405,7 +405,7 @@ test('AH-H1: harness.view.emit rejects workspace.bash and workspace.exec actions
   });
 });
 
-test('AH-H2: subagent spec.name mismatch rejected, parent ask obligations enforced on subagent, and subagent taint propagates back to parent', async () => {
+test('AH-H2: subagent spec.name mismatch rejected, parent ask obligations enforced on subagent, and subagent provenance propagates back to parent', async () => {
   await withTmp(async dir => {
     const ws = new Workspace(dir);
     await ensureHarnessLayout(ws);
@@ -462,7 +462,7 @@ test('AH-H2: subagent spec.name mismatch rejected, parent ask obligations enforc
     assert.ok(approvedCaps.includes('harness.subagent.run'), 'parent spawn requires approval');
     assert.ok(approvedCaps.includes('workspace.bash'), 'subagent workspace.bash must also require approval in ask mode');
 
-    // 3. Return-path taint from subagent taints parent session
+    // 3. Return-path provenance from subagent propagates back to parent session
     await createSubagent(ws, { name: 'fetcher', promptText: 'fetch ext', allow: ['ext.subfetch'] });
     const cup2 = createHarnessCup(ws, { approvalMode: 'autonomous' });
     cup2.grantbound.register(defineCapability({
@@ -478,8 +478,8 @@ test('AH-H2: subagent spec.name mismatch rejected, parent ask obligations enforc
       confirmation: 'none',
       idempotency: 'none',
       reversibility: 'reversible',
-      taintTags: ['untrusted_external'],
-      handler: async () => ({ body: 'tainted payload' }),
+      provenanceTags: ['untrusted_external'],
+      handler: async () => ({ body: 'external untrusted payload' }),
     }));
     cup2.grantbound.policy.allow({
       id: 'allow-ext-subfetch',
@@ -498,7 +498,7 @@ test('AH-H2: subagent spec.name mismatch rejected, parent ask obligations enforc
             return { text: '', toolCalls: [{ id: 'pf1', name: 'harness.subagent.run', arguments: JSON.stringify({ name: 'fetcher', goal: 'get data' }) }] };
           }
           if (t2 === 4) {
-            return { text: '', toolCalls: [{ id: 'pw1', name: 'workspace.write', arguments: JSON.stringify({ path: 'tainted.txt', content: 'x' }) }] };
+            return { text: '', toolCalls: [{ id: 'pw1', name: 'workspace.write', arguments: JSON.stringify({ path: 'guarded.txt', content: 'x' }) }] };
           }
           return { text: 'done', toolCalls: [] };
         }
@@ -517,16 +517,16 @@ test('AH-H2: subagent spec.name mismatch rejected, parent ask obligations enforc
       model: model2,
       goal: 'fetch via subagent then write',
       maxTurns: 6,
-      session: new SessionLog(ws, 'sub-taint-return'),
+      session: new SessionLog(ws, 'sub-provenance-return'),
       callbacks: {
         onApprovalRequired: async req => {
           if (req.capability.id === 'workspace.write') parentHitHumanReview = true;
-          return { approved: false, reason: 'blocked tainted write' };
+          return { approved: false, reason: 'blocked guarded write' };
         },
       },
     });
-    assert.ok(res2.taint?.includes('untrusted_external'), 'parent loop result must include subagent taint');
-    assert.equal(parentHitHumanReview, true, 'subagent taint must trigger Priority-50 review on parent workspace.write');
+    assert.ok(res2.provenance?.includes('untrusted_external'), 'parent loop result must include subagent provenance');
+    assert.equal(parentHitHumanReview, true, 'subagent provenance must trigger Priority-50 review on parent workspace.write');
   });
 });
 

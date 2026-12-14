@@ -561,7 +561,7 @@ if (verb === 'serve' || verb === 'ui') {
   }
   process.on('SIGINT', async () => {
     await srv.close();
-    controller.close();
+    srv.getController().close();
     process.exit(0);
   });
 } else if (verb === 'tui' || (!verb && process.stdin.isTTY)) {

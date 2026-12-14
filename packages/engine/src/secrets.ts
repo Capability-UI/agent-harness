@@ -437,7 +437,7 @@ export class SecretManager {
         version: '1.0',
         sensitivity: 'restricted',
         description: `Encrypted secret (${meta.scope}; allowed targets: ${meta.allow.join(', ') || 'none'})`,
-        taintTags: ['secret_value'],
+        provenanceTags: ['secret_value'],
         schema: { type: 'object' },
         metadata: { scope: meta.scope, allow: meta.allow, updatedAt: meta.updatedAt },
       });

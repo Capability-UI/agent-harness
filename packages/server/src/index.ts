@@ -6,6 +6,7 @@ export {
   type HarnessStreamEvent,
   type InstructionsSnapshotDto,
   type MemorySnapshotDto,
+  type ModelConnectionTestDto,
   type PolicyCatalogEntry,
   type PolicyCategory,
   type SessionDetailDto,

@@ -70,7 +70,7 @@ export function subagentRunCapability(workspace: Workspace, runtime: HarnessRunt
         secrets: runtime.secrets,
         maxTurns,
         parentSessionId: ctxSessionId ?? (typeof context.requestId === 'string' ? context.requestId : undefined),
-        initialTaint: context.taint,
+        initialProvenance: context.provenance,
         callbacks: parentApprovalCb ? { onApprovalRequired: parentApprovalCb } : undefined,
         signal: context.signal,
       });
@@ -82,7 +82,7 @@ export function subagentRunCapability(workspace: Workspace, runtime: HarnessRunt
         stopReason: result.stopReason,
         sessionId: result.sessionId,
         delegationIds: result.delegationIds,
-        taint: result.taint ?? [],
+        provenance: result.provenance ?? [],
         parentRequestId: context.requestId,
       };
     },

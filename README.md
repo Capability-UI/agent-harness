@@ -13,7 +13,7 @@ Grantbound Agent Harness proves this model end-to-end: every file read, write, e
 - **Installable CLI (`grantbound` / `gb`)**: Interactive Ink TUI, one-shot headless mode (`-p`), configuration (`login`, `config`, `doctor`), encrypted secret vault (`secret`, `var`), and background daemon (`launchd` / `systemd`).
 - **Installable Studio App (PWA + Electron Desktop)**: Local HTTP/SSE/MCP server with per-boot `authToken` (`HttpOnly; SameSite=Strict` cookie / Bearer auth), live `AuthorizedView` & receipt inspector, one-click approval/undo cards, Secrets & Vars vault UI, installable PWA, and native Electron desktop wrapper.
 - **Model-agnostic**: Native Anthropic Messages API (`ANTHROPIC_API_KEY`) and any OpenAI-compatible `/chat/completions` endpoint (OpenAI, OpenRouter, Ollama, vLLM).
-- **Approval modes purely as policies**: `ask`, `allowlist`, `autonomous`, and `turbo` compile into Grantbound policies below a priority-50 taint guardrail, never hard-coded `if` checks.
+- **Approval modes purely as policies**: `ask`, `allowlist`, `autonomous`, and `turbo` compile into Grantbound policies below a priority-50 external-input guardrail, never hard-coded `if` checks.
 - **Hardened workspace jail & process sandbox**: Symlink-safe canonical writes, shell-free `workspace.exec`, detached process-group timeouts, optional OS sandboxing (`bwrap` / `sandbox-exec`), and 33-pattern ambient env scrubbing.
 - **Capability-scoped encrypted secrets**: AES-256-GCM vault stored outside git (`~/.config/grantbound/`, `0600`), per-target `--allow` gating (`workspace.bash`, `mcp:github`), fail-closed `${secret:NAME}` interpolation, and automatic output redaction.
 - **Durable SQLite state & cross-restart undo**: Memory, sessions, policies, delegations, receipts, and pre-write file checkpoints persist in `.harness/grantbound.db` via Node's built-in `node:sqlite`.
@@ -197,9 +197,9 @@ Approval modes are compiled purely into Grantbound policies ([`applyApprovalMode
 |---|---|---:|
 | `ask` | Read-only tools run freely; writes, edits, shell, and subagents require HMAC-bound human approval (`preview` / `explicit`) | 20 |
 | `allowlist` | Like `ask`, plus per-session or persisted workspace allowlist rules (e.g. command prefix rules) created via *Always Allow* | 20 / 25 |
-| `autonomous` | Base agent capabilities run without per-call prompts; taint guardrails remain enforced | 10 |
+| `autonomous` | Base agent capabilities run without per-call prompts; external-input guardrails remain enforced | 10 |
 | `turbo` | Fast-path execution strictly scoped to `GUARDED_CAPABILITIES` (never `resource: '**'`) | 30 |
-| **Taint Guard** | Once any untrusted external resource/MCP tool taints the session, `workspace.bash`, `workspace.exec`, and `harness.subagent.run` escalate to mandatory `human_review` transitively across all subagents | **50** |
+| **External-Input Guardrail** | Once any untrusted external resource/MCP tool enters the session, `workspace.bash`, `workspace.exec`, and `harness.subagent.run` escalate to mandatory `human_review` transitively across all subagents | **50** |
 
 ---
 
@@ -226,7 +226,7 @@ Approval modes are compiled purely into Grantbound policies ([`applyApprovalMode
 
 ## Subagents
 
-A subagent is a reusable persona (`agent:sub:<name>`) persisted under `.harness/agents/<name>/` with isolated SQLite memory, strictly attenuated delegation grants (`maxDepth: 0`, revoked immediately on completion), and transitive taint propagation:
+A subagent is a reusable persona (`agent:sub:<name>`) persisted under `.harness/agents/<name>/` with isolated SQLite memory, strictly attenuated delegation grants (`maxDepth: 0`, revoked immediately on completion), and transitive external-input provenance propagation:
 
 ```bash
 grantbound subagent create reviewer --prompt ./reviewer-prompt.md \

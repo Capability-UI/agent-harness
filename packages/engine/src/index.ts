@@ -1,7 +1,7 @@
 export { runCli, parseHarnessArgv, HARNESS_COMMANDS } from './cli.js';
 export {
   GUARDED_CAPABILITIES,
-  TAINT_GUARDED_CAPABILITIES,
+  EXTERNAL_INPUT_GUARDED_CAPABILITIES,
   SAFE_SHELL_COMMAND_NO_METACHARS_REGEX,
   SAFE_SHELL_COMMAND_NO_SUBSHELL_REGEX,
   SAFE_RELATIVE_PATH_REGEX,
@@ -52,8 +52,10 @@ export { SessionLog, nowIso, type SessionEvent } from './session.js';
 export { ensureHarnessLayout, loadHarnessState, skillCatalogText, type HarnessState, type SkillIndexEntry } from './harness-state.js';
 export {
   createModel,
+  resolveModelConfig,
   stripReasoning,
   createToolNameCodec,
+  type ModelConfig,
   type LanguageModel,
   type ToolSpec,
   type AssistantTurn,

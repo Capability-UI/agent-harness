@@ -1,7 +1,8 @@
+import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { app, BrowserWindow, dialog, ipcMain, Notification, session, shell } from 'electron';
 import { loadUserConfig, type ApprovalMode } from '@grantbound/harness-engine';
@@ -12,6 +13,60 @@ import {
 } from '@grantbound/harness-server';
 
 const here = dirname(fileURLToPath(import.meta.url));
+
+/**
+ * Packaged macOS/Linux GUI apps inherit a minimal PATH (e.g. /usr/bin:/bin).
+ * Hydrate user login shell PATH and common toolchain directories so local CLIs
+ * (claude, codex, git, node, python3, uv, whisper-cli, parakeet-mlx) work reliably.
+ */
+function hydrateShellPath(): void {
+  if (process.platform === 'win32') return;
+  const home = homedir();
+  const candidates: string[] = [];
+
+  const shell = process.env.SHELL || (process.platform === 'darwin' ? '/bin/zsh' : '/bin/sh');
+  try {
+    const out = execFileSync(shell, ['-ilc', 'printf "%s" "$PATH"'], {
+      encoding: 'utf8',
+      timeout: 1500,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    if (out) {
+      candidates.push(...out.split(delimiter));
+    }
+  } catch {
+    // Fall back to common paths below if login shell probe fails
+  }
+
+  candidates.push(
+    ...(process.env.PATH ?? '').split(delimiter),
+    '/opt/homebrew/bin',
+    '/opt/homebrew/sbin',
+    '/usr/local/bin',
+    '/usr/local/sbin',
+    join(home, '.local', 'bin'),
+    join(home, '.npm-global', 'bin'),
+    join(home, '.volta', 'bin'),
+    join(home, '.cargo', 'bin'),
+    join(home, '.bun', 'bin'),
+    '/usr/bin',
+    '/bin',
+    '/usr/sbin',
+    '/sbin',
+  );
+
+  const seen = new Set<string>();
+  const merged: string[] = [];
+  for (const dir of candidates) {
+    const trimmed = dir.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    merged.push(trimmed);
+  }
+  if (merged.length > 0) {
+    process.env.PATH = merged.join(delimiter);
+  }
+}
 
 function resolveGuiDir(): string {
   const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
@@ -37,9 +92,11 @@ function resolveAppIconPath(): string | undefined {
   return candidates.find(p => existsSync(p));
 }
 
-let activeController: HarnessSessionController | undefined;
 let activeServer: HarnessHttpServer | undefined;
+let activeAuthToken: string | undefined;
+let currentWorkspace: string | undefined;
 let mainWindow: BrowserWindow | undefined;
+let unsubNotifications: (() => void) | undefined;
 
 function isTrustedStudioUrl(candidateUrl: string | undefined): boolean {
   if (!candidateUrl || !activeServer) return false;
@@ -59,14 +116,25 @@ function isSafeExternalUrl(candidateUrl: string): boolean {
   }
 }
 
-async function startWorkspaceBackend(workspaceDir: string): Promise<string> {
-  if (activeServer) {
-    await activeServer.close().catch(() => {});
-    activeServer = undefined;
-  }
-  if (activeController) {
-    activeController.close();
-    activeController = undefined;
+function attachApprovalNotifications(controller: HarnessSessionController): void {
+  unsubNotifications?.();
+  unsubNotifications = controller.subscribe(event => {
+    if (event.type === 'approval_required' && mainWindow && !mainWindow.isFocused() && Notification.isSupported()) {
+      const note = new Notification({
+        title: 'Grantbound Approval Required',
+        body: `${event.approval.capability.id} (${event.approval.preview.risk} risk)`,
+      });
+      note.on('click', () => mainWindow?.focus());
+      note.show();
+    }
+  });
+}
+
+async function ensureWorkspaceBackend(workspaceDir: string): Promise<string> {
+  if (activeServer && activeAuthToken) {
+    const ctrl = await activeServer.switchWorkspace(workspaceDir);
+    currentWorkspace = ctrl.workspace.root;
+    return `${activeServer.url}/?token=${activeAuthToken}`;
   }
 
   const userCfg = await loadUserConfig();
@@ -77,33 +145,27 @@ async function startWorkspaceBackend(workspaceDir: string): Promise<string> {
     approvalMode,
     osSandbox: userCfg.osSandbox ?? 'auto',
   });
-
-  // Native OS notification when Grantbound pauses on human approval while window is unfocused
-  controller.subscribe(event => {
-    if (event.type === 'approval_required' && mainWindow && !mainWindow.isFocused() && Notification.isSupported()) {
-      const note = new Notification({
-        title: 'Grantbound Approval Required',
-        body: `${event.approval.capability.id} (${event.approval.preview.risk} risk)`,
-      });
-      note.on('click', () => mainWindow?.focus());
-      note.show();
-    }
-  });
+  attachApprovalNotifications(controller);
 
   const server = await startHarnessServer(controller, {
     host: '127.0.0.1',
     port: 0,
     authToken,
     staticDir: resolveGuiDir(),
+    onWorkspaceSwitched: nextCtrl => {
+      currentWorkspace = nextCtrl.workspace.root;
+      attachApprovalNotifications(nextCtrl);
+    },
   });
 
-  activeController = controller;
   activeServer = server;
+  activeAuthToken = authToken;
+  currentWorkspace = controller.workspace.root;
   return `${server.url}/?token=${authToken}`;
 }
 
 async function createMainWindow(initialWorkspace: string): Promise<void> {
-  const launchUrl = await startWorkspaceBackend(initialWorkspace);
+  const launchUrl = await ensureWorkspaceBackend(initialWorkspace);
   const iconPath = resolveAppIconPath();
   if (iconPath && process.platform === 'darwin') {
     try {
@@ -152,24 +214,53 @@ async function createMainWindow(initialWorkspace: string): Promise<void> {
   });
 }
 
+ipcMain.handle('grantbound:pick-directory', async (event, title?: unknown) => {
+  if (!mainWindow || !isTrustedStudioUrl(event.senderFrame?.url)) return null;
+  const result = await dialog.showOpenDialog(mainWindow, {
+    title: typeof title === 'string' && title.trim() ? title.trim() : 'Select Folder',
+    properties: ['openDirectory', 'createDirectory'],
+  });
+  if (result.canceled || !result.filePaths[0]) return null;
+  return result.filePaths[0];
+});
+
 ipcMain.handle('grantbound:open-workspace', async event => {
-  if (!mainWindow || !isTrustedStudioUrl(event.senderFrame?.url)) return;
+  if (!mainWindow || !isTrustedStudioUrl(event.senderFrame?.url)) return { canceled: true };
   const result = await dialog.showOpenDialog(mainWindow, {
     title: 'Select Workspace Directory',
     properties: ['openDirectory', 'createDirectory'],
   });
-  if (result.canceled || !result.filePaths[0]) return;
-  const launchUrl = await startWorkspaceBackend(result.filePaths[0]);
+  if (result.canceled || !result.filePaths[0]) return { canceled: true };
+  const target = result.filePaths[0];
+  if (activeServer) {
+    const ctrl = await activeServer.switchWorkspace(target);
+    currentWorkspace = ctrl.workspace.root;
+    return { canceled: false, workspace: ctrl.workspace.root };
+  }
+  const launchUrl = await ensureWorkspaceBackend(target);
   await mainWindow.loadURL(launchUrl);
+  return { canceled: false, workspace: target };
 });
 
 ipcMain.handle('grantbound:switch-workspace', async (event, workspaceDir: unknown) => {
-  if (!mainWindow || !isTrustedStudioUrl(event.senderFrame?.url)) return;
-  if (typeof workspaceDir !== 'string' || !workspaceDir.trim()) return;
+  if (!mainWindow || !isTrustedStudioUrl(event.senderFrame?.url)) {
+    throw new Error('Unauthorized IPC origin');
+  }
+  if (typeof workspaceDir !== 'string' || !workspaceDir.trim()) {
+    throw new Error('Workspace directory is required');
+  }
   const target = resolve(workspaceDir);
-  if (!existsSync(target)) return;
-  const launchUrl = await startWorkspaceBackend(target);
+  if (!existsSync(target)) {
+    throw new Error(`Directory does not exist: ${target}`);
+  }
+  if (activeServer) {
+    const ctrl = await activeServer.switchWorkspace(target);
+    currentWorkspace = ctrl.workspace.root;
+    return { workspace: ctrl.workspace.root };
+  }
+  const launchUrl = await ensureWorkspaceBackend(target);
   await mainWindow.loadURL(launchUrl);
+  return { workspace: target };
 });
 
 function resolveInitialWorkspace(): string {
@@ -190,6 +281,7 @@ function resolveInitialWorkspace(): string {
 }
 
 app.whenReady().then(async () => {
+  hydrateShellPath();
   session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
     const url = webContents.getURL();
     callback(isTrustedStudioUrl(url) && permission === 'media');
@@ -198,7 +290,7 @@ app.whenReady().then(async () => {
   await createMainWindow(initialWorkspace);
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
-      void createMainWindow(initialWorkspace);
+      void createMainWindow(currentWorkspace ?? initialWorkspace);
     }
   });
 });
@@ -210,6 +302,12 @@ app.on('window-all-closed', () => {
 });
 
 app.on('before-quit', () => {
-  if (activeServer) void activeServer.close().catch(() => {});
-  if (activeController) activeController.close();
+  unsubNotifications?.();
+  unsubNotifications = undefined;
+  if (activeServer) {
+    const ctrl = activeServer.getController();
+    void activeServer.close().catch(() => {});
+    ctrl.close();
+    activeServer = undefined;
+  }
 });

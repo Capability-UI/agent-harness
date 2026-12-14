@@ -1,10 +1,23 @@
+import { execFile } from 'node:child_process';
 import { timingSafeEqual } from 'node:crypto';
-import { readFile, stat } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, readdir, readFile, stat } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { extname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { homedir } from 'node:os';
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { promisify } from 'node:util';
 import { createMCPServer, type MCPRequest, type Policy } from '@grantbound/core';
-import type { ApprovalMode, McpServerConfig, ProviderKind, SecretScope, VoiceConfig } from '@grantbound/harness-engine';
-import type { HarnessSessionController } from './controller.js';
+import {
+  loadUserConfig,
+  type ApprovalMode,
+  type McpServerConfig,
+  type ProviderKind,
+  type SecretScope,
+  type VoiceConfig,
+} from '@grantbound/harness-engine';
+import { HarnessSessionController, type HarnessStreamEvent } from './controller.js';
+
+const execFileAsync = promisify(execFile);
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_AUDIO_BYTES = 25 * 1024 * 1024;
@@ -101,6 +114,29 @@ function sendJson(req: IncomingMessage, res: ServerResponse, status: number, bod
   setCors(req, res, allowedOrigins);
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' });
   res.end(JSON.stringify(body));
+}
+
+function expandHomePath(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed === '~') return homedir();
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    return join(homedir(), trimmed.slice(2));
+  }
+  return trimmed;
+}
+
+function validateProjectName(raw: string): string {
+  const name = raw.trim();
+  if (!name) {
+    throw new HttpClientError(400, 'Project name is required');
+  }
+  if (name === '.' || name === '..' || /[/\\:\0]/.test(name)) {
+    throw new HttpClientError(400, 'Project name cannot contain path separators or reserved characters');
+  }
+  if (name.length > 120) {
+    throw new HttpClientError(400, 'Project name must be 120 characters or fewer');
+  }
+  return name;
 }
 
 class HttpClientError extends Error {
@@ -223,6 +259,8 @@ export interface HarnessHttpServer {
   url: string;
   port: number;
   authToken?: string;
+  getController(): HarnessSessionController;
+  switchWorkspace(workspaceDir: string, options?: { create?: boolean }): Promise<HarnessSessionController>;
   close(): Promise<void>;
 }
 
@@ -233,10 +271,19 @@ export interface StartHarnessServerOptions {
   allowedOrigins?: string[];
   /** Optional directory containing built GUI static assets (e.g. `packages/gui/dist`). */
   staticDir?: string;
+  /** Optional factory for creating a new controller when switching workspaces. */
+  createController?: (workspaceDir: string) => Promise<HarnessSessionController>;
+  /** Optional hook invoked after active workspace controller changes. */
+  onWorkspaceSwitched?: (controller: HarnessSessionController) => void;
+}
+
+interface SseClient {
+  res: ServerResponse;
+  filterSessionId?: string;
 }
 
 export async function startHarnessServer(
-  controller: HarnessSessionController,
+  initialController: HarnessSessionController,
   options: StartHarnessServerOptions = {},
 ): Promise<HarnessHttpServer> {
   const host = options.host ?? '127.0.0.1';
@@ -245,13 +292,98 @@ export async function startHarnessServer(
   const staticRoot = options.staticDir ? resolve(options.staticDir) : undefined;
   let allowedOrigins = new Set<string>();
   let allowedHosts = new Set<string>();
-  let activeSseCount = 0;
 
-  const mcp = createMCPServer({
-    grantbound: controller.grantbound,
-    name: 'agent-harness',
-    authenticate: () => controller.coder,
-  });
+  let controller = initialController;
+  const buildMcp = (ctrl: HarnessSessionController) =>
+    createMCPServer({
+      grantbound: ctrl.grantbound,
+      name: 'agent-harness',
+      authenticate: () => ctrl.coder,
+    });
+  let mcp = buildMcp(controller);
+
+  const sseClients = new Set<SseClient>();
+  const broadcastEvent = (event: HarnessStreamEvent) => {
+    const payload = `data: ${JSON.stringify(event)}\n\n`;
+    for (const client of sseClients) {
+      if (client.filterSessionId && 'sessionId' in event && event.sessionId && event.sessionId !== client.filterSessionId) {
+        continue;
+      }
+      try {
+        client.res.write(payload);
+      } catch {
+        sseClients.delete(client);
+      }
+    }
+  };
+  let unsubController = controller.subscribe(broadcastEvent);
+
+  const heartbeat = setInterval(() => {
+    for (const client of sseClients) {
+      try {
+        client.res.write(': keepalive\n\n');
+      } catch {
+        sseClients.delete(client);
+      }
+    }
+  }, 25_000);
+  heartbeat.unref?.();
+
+  let switchQueue: Promise<unknown> = Promise.resolve();
+  const switchWorkspace = async (
+    workspaceDir: string,
+    opts?: { create?: boolean },
+  ): Promise<HarnessSessionController> => {
+    const run = async (): Promise<HarnessSessionController> => {
+      const target = resolve(expandHomePath(workspaceDir));
+      const existingStat = await stat(target).catch(() => undefined);
+      if (!existingStat) {
+        if (opts?.create) {
+          await mkdir(target, { recursive: true });
+        } else {
+          throw new HttpClientError(400, `Directory does not exist: ${target}`);
+        }
+      } else if (!existingStat.isDirectory()) {
+        throw new HttpClientError(400, `Path is not a directory: ${target}`);
+      }
+
+      if (resolve(controller.workspace.root) === target) {
+        return controller;
+      }
+
+      const userCfg = await loadUserConfig().catch(() => ({} as { approvalMode?: ApprovalMode; osSandbox?: 'auto' | 'off' }));
+      const nextController = options.createController
+        ? await options.createController(target)
+        : await HarnessSessionController.create({
+            workspaceDir: target,
+            approvalMode: userCfg.approvalMode ?? controller.getMode(),
+            osSandbox: userCfg.osSandbox ?? controller.runtime.osSandbox ?? 'off',
+          });
+
+      const prevController = controller;
+      unsubController();
+      controller = nextController;
+      mcp = buildMcp(controller);
+      unsubController = controller.subscribe(broadcastEvent);
+      try {
+        prevController.close();
+      } catch {
+        // ignore close errors on previous workspace
+      }
+      options.onWorkspaceSwitched?.(controller);
+      broadcastEvent({
+        type: 'workspace_changed',
+        workspace: controller.workspace.root,
+        workspaceName: basename(controller.workspace.root) || controller.workspace.root,
+        mode: controller.getMode(),
+      });
+      return controller;
+    };
+
+    const next = switchQueue.then(run, run);
+    switchQueue = next.catch(() => {});
+    return next;
+  };
 
   const server = createServer(async (req, res) => {
     try {
@@ -291,6 +423,28 @@ export async function startHarnessServer(
         }
       }
 
+      // Exchange a token for an HttpOnly session cookie (used by GUI unlock prompt)
+      if (method === 'POST' && path === '/api/auth/session') {
+        if (!authToken) {
+          sendJson(req, res, 200, { ok: true, authRequired: false }, allowedOrigins);
+          return;
+        }
+        const body = await readJsonBody(req);
+        const bearer = req.headers.authorization?.startsWith('Bearer ') ? req.headers.authorization.slice(7).trim() : '';
+        const submitted = (typeof body.token === 'string' ? body.token.trim() : '') || bearer;
+        if (!submitted || !constantTimeEquals(submitted, authToken)) {
+          sendJson(req, res, 401, { error: 'invalid_token' }, allowedOrigins);
+          return;
+        }
+        setCors(req, res, allowedOrigins);
+        res.writeHead(200, {
+          'content-type': 'application/json; charset=utf-8',
+          'set-cookie': `${SESSION_COOKIE_NAME}=${encodeURIComponent(authToken)}; HttpOnly; SameSite=Strict; Path=/`,
+        });
+        res.end(JSON.stringify({ ok: true, authRequired: true }));
+        return;
+      }
+
       // Serve static GUI assets (index.html, JS/CSS, PWA manifest, icon, service worker)
       if (method === 'GET' && staticRoot && !path.startsWith('/api/') && path !== '/mcp') {
         const served = await tryServeStatic(staticRoot, path, res);
@@ -309,6 +463,8 @@ export async function startHarnessServer(
             ...(isAuthed ? { workspace: controller.workspace.root } : {}),
             mode: controller.getMode(),
             policyVersion: controller.grantbound.policy.version(),
+            authRequired: Boolean(authToken),
+            authenticated: isAuthed,
           },
           allowedOrigins,
         );
@@ -318,6 +474,127 @@ export async function startHarnessServer(
       // Optional Bearer / HttpOnly cookie authentication on all non-health API and MCP endpoints
       if (authToken && !requestAuthorized(req, authToken)) {
         sendJson(req, res, 401, { error: 'unauthorized' }, allowedOrigins);
+        return;
+      }
+
+      // Workspace browsing, switching, and new project creation
+      if (method === 'GET' && path === '/api/workspace/browse') {
+        const rawDir = urlObj.searchParams.get('dir')?.trim() || controller.workspace.root;
+        const showHidden = urlObj.searchParams.get('showHidden') === '1';
+        const targetDir = resolve(expandHomePath(rawDir));
+        const info = await stat(targetDir).catch(() => undefined);
+        if (!info || !info.isDirectory()) {
+          sendJson(req, res, 400, { error: `Directory not found: ${targetDir}` }, allowedOrigins);
+          return;
+        }
+        const dirents = await readdir(targetDir, { withFileTypes: true }).catch(err => {
+          throw new HttpClientError(400, err instanceof Error ? err.message : `Cannot read directory: ${targetDir}`);
+        });
+        const entries = dirents
+          .filter(d => d.isDirectory() && (showHidden || !d.name.startsWith('.')))
+          .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }))
+          .map(d => {
+            const full = join(targetDir, d.name);
+            return {
+              name: d.name,
+              path: full,
+              isGitRepo: existsSync(join(full, '.git')),
+              hasHarness: existsSync(join(full, '.harness')),
+            };
+          });
+        const parentDir = dirname(targetDir);
+        sendJson(
+          req,
+          res,
+          200,
+          {
+            dir: targetDir,
+            parent: parentDir !== targetDir ? parentDir : null,
+            home: homedir(),
+            entries,
+          },
+          allowedOrigins,
+        );
+        return;
+      }
+      if (method === 'POST' && path === '/api/workspace/switch') {
+        const body = await readJsonBody(req);
+        const rawPath = typeof body.path === 'string' ? body.path.trim() : '';
+        if (!rawPath) {
+          sendJson(req, res, 400, { error: 'Workspace path is required' }, allowedOrigins);
+          return;
+        }
+        const nextCtrl = await switchWorkspace(rawPath, { create: Boolean(body.create) });
+        const settings = await nextCtrl.getSettings();
+        sendJson(
+          req,
+          res,
+          200,
+          {
+            ok: true,
+            workspace: nextCtrl.workspace.root,
+            workspaceName: settings.workspaceName,
+            mode: nextCtrl.getMode(),
+            recentWorkspaces: settings.recentWorkspaces,
+          },
+          allowedOrigins,
+        );
+        return;
+      }
+      if (method === 'POST' && path === '/api/workspace/create') {
+        const body = await readJsonBody(req);
+        const initGit = body.initGit !== false;
+        let target: string;
+        if (typeof body.name === 'string' && body.name.trim()) {
+          const cleanName = validateProjectName(body.name);
+          const rawParent =
+            typeof body.parentDir === 'string' && body.parentDir.trim()
+              ? body.parentDir.trim()
+              : dirname(controller.workspace.root);
+          const parentPath = resolve(expandHomePath(rawParent));
+          const parentStat = await stat(parentPath).catch(() => undefined);
+          if (!parentStat || !parentStat.isDirectory()) {
+            sendJson(req, res, 400, { error: `Parent directory does not exist: ${parentPath}` }, allowedOrigins);
+            return;
+          }
+          target = join(parentPath, cleanName);
+        } else if (typeof body.path === 'string' && body.path.trim()) {
+          target = resolve(expandHomePath(body.path));
+        } else {
+          sendJson(req, res, 400, { error: 'Project name or path is required' }, allowedOrigins);
+          return;
+        }
+
+        if (existsSync(target)) {
+          sendJson(req, res, 409, { error: `Folder already exists: ${target}. Use Open Folder to open it.` }, allowedOrigins);
+          return;
+        }
+        await mkdir(target, { recursive: true });
+        let gitInitialized = false;
+        if (initGit) {
+          try {
+            await execFileAsync('git', ['init'], { cwd: target, timeout: 10_000 });
+            gitInitialized = true;
+          } catch {
+            // git is optional
+          }
+        }
+        const nextCtrl = await switchWorkspace(target, { create: false });
+        const settings = await nextCtrl.getSettings();
+        sendJson(
+          req,
+          res,
+          201,
+          {
+            ok: true,
+            workspace: nextCtrl.workspace.root,
+            workspaceName: settings.workspaceName,
+            mode: nextCtrl.getMode(),
+            gitInitialized,
+            recentWorkspaces: settings.recentWorkspaces,
+          },
+          allowedOrigins,
+        );
         return;
       }
 
@@ -333,28 +610,29 @@ export async function startHarnessServer(
 
       // Global or per-session SSE stream (capped to prevent connection exhaustion)
       if (method === 'GET' && (path === '/api/events' || /^\/api\/sessions\/[^/]+\/events$/.test(path))) {
-        if (activeSseCount >= MAX_SSE_CONNECTIONS) {
+        if (sseClients.size >= MAX_SSE_CONNECTIONS) {
           sendJson(req, res, 429, { error: 'too_many_sse_connections' }, allowedOrigins);
           return;
         }
         const filterSessionId = path.startsWith('/api/sessions/') ? safeDecodeParam(path.split('/')[3]!) : undefined;
-        activeSseCount += 1;
         res.writeHead(200, {
           'content-type': 'text/event-stream; charset=utf-8',
-          'cache-control': 'no-cache',
+          'cache-control': 'no-cache, no-transform',
           connection: 'keep-alive',
+          'x-accel-buffering': 'no',
         });
-        res.write(`data: ${JSON.stringify({ type: 'connected', mode: controller.getMode(filterSessionId), policyVersion: controller.grantbound.policy.version() })}\n\n`);
-        const unsub = controller.subscribe(event => {
-          if (filterSessionId && 'sessionId' in event && event.sessionId && event.sessionId !== filterSessionId) return;
-          res.write(`data: ${JSON.stringify(event)}\n\n`);
-        });
-        let cleaned = false;
+        res.write(
+          `data: ${JSON.stringify({
+            type: 'connected',
+            workspace: controller.workspace.root,
+            mode: controller.getMode(filterSessionId),
+            policyVersion: controller.grantbound.policy.version(),
+          })}\n\n`,
+        );
+        const client: SseClient = { res, filterSessionId };
+        sseClients.add(client);
         const cleanup = () => {
-          if (cleaned) return;
-          cleaned = true;
-          activeSseCount = Math.max(0, activeSseCount - 1);
-          unsub();
+          sseClients.delete(client);
         };
         req.on('close', cleanup);
         res.on('close', cleanup);
@@ -392,8 +670,13 @@ export async function startHarnessServer(
           sendJson(req, res, 400, { error: 'invalid approvalMode' }, allowedOrigins);
           return;
         }
+        const targetSid = typeof body.sessionId === 'string' ? body.sessionId : undefined;
+        if (targetSid && controller.isSessionRunning(targetSid)) {
+          sendJson(req, res, 409, { error: 'This chat is already running. Stop the current response before sending another message.' }, allowedOrigins);
+          return;
+        }
         const { sessionId, promise } = controller.startMessage({
-          sessionId: typeof body.sessionId === 'string' ? body.sessionId : undefined,
+          sessionId: targetSid,
           prompt,
           maxTurns: typeof body.maxTurns === 'number' ? body.maxTurns : undefined,
           approvalMode,
@@ -413,8 +696,13 @@ export async function startHarnessServer(
           sendJson(req, res, 400, { error: 'invalid approvalMode' }, allowedOrigins);
           return;
         }
+        const targetSid = safeDecodeParam(msgMatch[1]!);
+        if (controller.isSessionRunning(targetSid)) {
+          sendJson(req, res, 409, { error: 'This chat is already running. Stop the current response before sending another message.' }, allowedOrigins);
+          return;
+        }
         const { sessionId, promise } = controller.startMessage({
-          sessionId: safeDecodeParam(msgMatch[1]!),
+          sessionId: targetSid,
           prompt,
           maxTurns: typeof body.maxTurns === 'number' ? body.maxTurns : undefined,
           approvalMode,
@@ -732,6 +1020,22 @@ export async function startHarnessServer(
         }
         return;
       }
+      if (method === 'POST' && path === '/api/config/test') {
+        const body = await readJsonBody(req);
+        const validProviders: ProviderKind[] = ['openai', 'anthropic', 'claude-cli', 'codex-cli'];
+        const provider = typeof body.provider === 'string' && validProviders.includes(body.provider as ProviderKind)
+          ? (body.provider as ProviderKind)
+          : undefined;
+        const result = await controller.testModelConnection({
+          provider,
+          model: typeof body.model === 'string' ? body.model : undefined,
+          baseUrl: typeof body.baseUrl === 'string' ? body.baseUrl : undefined,
+          cliPath: typeof body.cliPath === 'string' ? body.cliPath : undefined,
+          apiKey: typeof body.apiKey === 'string' ? body.apiKey : undefined,
+        });
+        sendJson(req, res, result.ok ? 200 : (result.errorCode === 'MODEL_NOT_CONFIGURED' ? 400 : 502), result, allowedOrigins);
+        return;
+      }
 
       // Local Voice / Speech-to-Text Transcription (always uses persisted server-side voice config)
       if (method === 'POST' && path === '/api/voice/transcribe') {
@@ -973,6 +1277,23 @@ export async function startHarnessServer(
     url,
     port: actualPort,
     authToken,
-    close: () => new Promise<void>((resolve, reject) => server.close(err => (err ? reject(err) : resolve()))),
+    getController: () => controller,
+    switchWorkspace,
+    close: () =>
+      new Promise<void>((resolveClose, rejectClose) => {
+        clearInterval(heartbeat);
+        unsubController();
+        for (const client of sseClients) {
+          try {
+            client.res.end();
+          } catch {
+            // ignore broken SSE stream
+          }
+        }
+        sseClients.clear();
+        server.close(err => (err ? rejectClose(err) : resolveClose()));
+        server.closeIdleConnections?.();
+        server.closeAllConnections?.();
+      }),
   };
 }

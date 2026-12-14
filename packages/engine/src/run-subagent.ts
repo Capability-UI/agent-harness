@@ -32,7 +32,7 @@ export async function runNamedSubagent(options: {
   maxTurns?: number;
   ttlMs?: number;
   parentSessionId?: string;
-  initialTaint?: string[];
+  initialProvenance?: string[];
   callbacks?: LoopCallbacks;
   signal?: AbortSignal;
 }): Promise<RunNamedSubagentResult> {
@@ -76,7 +76,7 @@ export async function runNamedSubagent(options: {
           purpose: 'coding',
           workspace: options.workspace.root,
           ...(options.parentSessionId ? { sessionId: options.parentSessionId } : {}),
-          taint: options.initialTaint ?? [],
+          provenance: options.initialProvenance ?? [],
         },
       });
       if (parentDecision.obligations.length > 0) {
@@ -109,7 +109,7 @@ export async function runNamedSubagent(options: {
       session,
       secrets: options.secrets ?? new SecretManager(options.workspace.root),
       onBehalfOf: { id: parent.id, type: parent.type },
-      initialTaint: options.initialTaint,
+      initialProvenance: options.initialProvenance,
       callbacks: options.callbacks,
       signal: options.signal,
     });

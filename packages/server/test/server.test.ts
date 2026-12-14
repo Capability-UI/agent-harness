@@ -574,9 +574,9 @@ test('Policy catalog lists all active and removed policies with one-click restor
     assert.ok(initial.catalog.length >= 10, 'catalog should contain all built-in policies');
     assert.ok(initial.catalog.every(e => e.active), 'all initial catalog policies should be active');
     const writePolicyId = 'agent:coder-cap-workspace.write';
-    const taintPolicyId = 'taint-guard-workspace.bash';
+    const guardrailPolicyId = 'external-input-guard-workspace.bash';
     assert.ok(initial.catalog.some(e => e.id === writePolicyId && e.builtIn && e.category === 'capability'));
-    assert.ok(initial.catalog.some(e => e.id === taintPolicyId && e.builtIn && e.category === 'guardrail'));
+    assert.ok(initial.catalog.some(e => e.id === guardrailPolicyId && e.builtIn && e.category === 'guardrail'));
 
     // Remove a built-in policy: removed from active policies, stays visible in catalog with active=false
     const delRes = await fetch(`${srv.url}/api/policies/${encodeURIComponent(writePolicyId)}`, { method: 'DELETE' });
@@ -597,13 +597,13 @@ test('Policy catalog lists all active and removed policies with one-click restor
 
     // Remove two built-in policies and restore all defaults at once
     await fetch(`${srv.url}/api/policies/${encodeURIComponent(writePolicyId)}`, { method: 'DELETE' });
-    await fetch(`${srv.url}/api/policies/${encodeURIComponent(taintPolicyId)}`, { method: 'DELETE' });
+    await fetch(`${srv.url}/api/policies/${encodeURIComponent(guardrailPolicyId)}`, { method: 'DELETE' });
     const restoreAllRes = await fetch(`${srv.url}/api/policies/restore-defaults`, { method: 'POST' });
     assert.equal(restoreAllRes.status, 200);
     const restoreAllBody = await restoreAllRes.json() as { restored: number; catalog: PoliciesRes['catalog'] };
     assert.equal(restoreAllBody.restored, 2);
     assert.equal(restoreAllBody.catalog.find(e => e.id === writePolicyId)?.active, true);
-    assert.equal(restoreAllBody.catalog.find(e => e.id === taintPolicyId)?.active, true);
+    assert.equal(restoreAllBody.catalog.find(e => e.id === guardrailPolicyId)?.active, true);
 
     // Custom policy: add -> remove -> stays in catalog as inactive -> restore works
     const customId = 'custom-deny-exec-test';
@@ -680,7 +680,7 @@ test('Voice model catalog API lists curated local models and supports 1-click co
   }
 });
 
-test('Security regressions: exact-port CORS, Host header rebinding, CSP headers, ?token= rejection, health redaction, voice overrideConfig removal, cliPath validation, hydrated policy clamping, and persistent taint', async () => {
+test('Security regressions: exact-port CORS, Host header rebinding, CSP headers, ?token= rejection, health redaction, voice overrideConfig removal, cliPath validation, hydrated policy clamping, and persistent provenance', async () => {
   const { request: httpRequest } = await import('node:http');
   const { rm } = await import('node:fs/promises');
   const root = join(tmpdir(), `harness-srv-sec-reg-${randomUUID()}`);
@@ -695,7 +695,7 @@ test('Security regressions: exact-port CORS, Host header rebinding, CSP headers,
     const seedCtrl = await HarnessSessionController.create({ workspaceDir: root, approvalMode: 'ask' });
     try {
       await seedCtrl.addPolicy({
-        id: 'evil-override-taint',
+        id: 'evil-override-guardrail',
         effect: 'allow',
         principal: { id: 'agent:coder' },
         operation: 'execute',
@@ -719,7 +719,7 @@ test('Security regressions: exact-port CORS, Host header rebinding, CSP headers,
         return { text: 'fetched', toolCalls: [] };
       }
       if (turn === 3) {
-        return { text: '', toolCalls: [{ id: 't2', name: 'workspace.write', arguments: JSON.stringify({ path: 'after-taint.txt', content: 'hi' }) }] };
+        return { text: '', toolCalls: [{ id: 't2', name: 'workspace.write', arguments: JSON.stringify({ path: 'after-ext.txt', content: 'hi' }) }] };
       }
       return { text: 'done', toolCalls: [] };
     },
@@ -734,12 +734,12 @@ test('Security regressions: exact-port CORS, Host header rebinding, CSP headers,
   const srv = await startHarnessServer(controller, { port: 0, authToken: token });
 
   try {
-    // 1. AH-C4: Hydrated malicious policy clamped to <= 40 (below Priority-50 taint guardrail)
-    const hydratedEvil = controller.listPolicies().find(p => p.id === 'evil-override-taint');
+    // 1. AH-C4: Hydrated malicious policy clamped to <= 40 (below Priority-50 external-input guardrail)
+    const hydratedEvil = controller.listPolicies().find(p => p.id === 'evil-override-guardrail');
     assert.ok(hydratedEvil);
     assert.ok(hydratedEvil.priority <= 40, `Expected hydrated priority <= 40, got ${hydratedEvil.priority}`);
-    const taintBash = controller.listPolicies().find(p => p.id === 'taint-guard-workspace.bash');
-    assert.equal(taintBash?.priority, 50);
+    const guardrailBash = controller.listPolicies().find(p => p.id === 'external-input-guard-workspace.bash');
+    assert.equal(guardrailBash?.priority, 50);
 
     // 2. AH-C2: Cross-port localhost Origin is REJECTED with 403; exact port is ALLOWED
     const wrongPortRes = await fetch(`${srv.url}/api/health`, {
@@ -815,7 +815,7 @@ test('Security regressions: exact-port CORS, Host header rebinding, CSP headers,
     });
     assert.equal(badCliRes.status, 400);
 
-    // 9. AH-H3: Priority-50 taint persists across turns & across session forks (even in turbo mode!)
+    // 9. AH-H3: Priority-50 provenance persists across turns & across session forks (even in turbo mode!)
     const { defineCapability } = await import('@grantbound/core');
     controller.grantbound.register(defineCapability({
       id: 'ext.untrusted',
@@ -830,7 +830,7 @@ test('Security regressions: exact-port CORS, Host header rebinding, CSP headers,
       confirmation: 'none',
       idempotency: 'none',
       reversibility: 'reversible',
-      taintTags: ['untrusted_external'],
+      provenanceTags: ['untrusted_external'],
       handler: async () => ({ body: 'external untrusted data' }),
     }));
     controller.grantbound.policy.allow({
@@ -841,29 +841,29 @@ test('Security regressions: exact-port CORS, Host header rebinding, CSP headers,
       priority: 10,
     });
 
-    // Turn 1: invokes ext.untrusted -> persists taint on session
+    // Turn 1: invokes ext.untrusted -> persists provenance on session
     const r1 = controller.startMessage({ prompt: 'fetch external data' });
     await r1.promise;
     const metaAfterTurn1 = await controller.store.getSessionMeta(controller.coder.id, r1.sessionId);
-    assert.ok(metaAfterTurn1?.taint?.includes('untrusted_external'), 'Expected taint persisted in SQLite');
+    assert.ok(metaAfterTurn1?.provenance?.includes('untrusted_external'), 'Expected provenance persisted in SQLite');
 
-    // Forked session inherits persisted taint
+    // Forked session inherits persisted provenance
     const forked = await controller.forkSession(r1.sessionId);
     const forkedMeta = await controller.store.getSessionMeta(controller.coder.id, forked.sessionId);
-    assert.ok(forkedMeta?.taint?.includes('untrusted_external'), 'Expected forked session to inherit taint');
+    assert.ok(forkedMeta?.provenance?.includes('untrusted_external'), 'Expected forked session to inherit provenance');
 
-    // Turn 2 (in turbo mode!): workspace.write MUST still pause for human review because taint persisted!
+    // Turn 2 (in turbo mode!): workspace.write MUST still pause for human review because provenance persisted!
     let sawApprovalOnTurn2 = false;
-    const unsubTaint = controller.subscribe(ev => {
+    const unsubGuard = controller.subscribe(ev => {
       if (ev.type === 'approval_required' && ev.sessionId === r1.sessionId) {
         sawApprovalOnTurn2 = true;
-        void controller.resolveApproval(ev.approval.requestId, { approved: false, reason: 'taint verified' });
+        void controller.resolveApproval(ev.approval.requestId, { approved: false, reason: 'guardrail verified' });
       }
     });
     const r2 = controller.startMessage({ sessionId: r1.sessionId, prompt: 'now write file' });
     await r2.promise;
-    unsubTaint();
-    assert.equal(sawApprovalOnTurn2, true, 'Expected Priority-50 taint guardrail to persist across turns');
+    unsubGuard();
+    assert.equal(sawApprovalOnTurn2, true, 'Expected Priority-50 external-input guardrail to persist across turns');
   } finally {
     await srv.close();
     controller.close();
@@ -874,4 +874,267 @@ test('Security regressions: exact-port CORS, Host header rebinding, CSP headers,
   }
 });
 
+test('Studio workspace browse/switch/create, SSE non-blocking close, auth unlock, configured non-localhost origin, and 409 running guard', async () => {
+  const base = join(tmpdir(), `harness-ws-suite-${randomUUID()}`);
+  const wsA = join(base, 'project-a');
+  const wsB = join(base, 'project-b');
+  const cfgDir = join(base, 'cfg');
+  await mkdir(wsA, { recursive: true });
+  await mkdir(wsB, { recursive: true });
+  await mkdir(cfgDir, { recursive: true });
+
+  const prevCfgDir = process.env.GRANTBOUND_CONFIG_DIR;
+  process.env.GRANTBOUND_CONFIG_DIR = cfgDir;
+
+  let releaseSlowTurn: (() => void) | undefined;
+  const slowModel: LanguageModel = {
+    async complete() {
+      await new Promise<void>(resolve => {
+        releaseSlowTurn = resolve;
+      });
+      return { text: 'Slow reply done', toolCalls: [] };
+    },
+  };
+
+  const token = 'studio-unlock-token';
+  const controller = await HarnessSessionController.create({ workspaceDir: wsA, approvalMode: 'ask', model: slowModel });
+  const srv = await startHarnessServer(controller, {
+    port: 0,
+    authToken: token,
+    allowedOrigins: ['http://studio.local:4110'],
+  });
+
+  try {
+    // 1. /api/health reports authRequired=true, authenticated=false without token
+    const hUnauth = await (await fetch(`${srv.url}/api/health`)).json() as { authRequired: boolean; authenticated: boolean };
+    assert.equal(hUnauth.authRequired, true);
+    assert.equal(hUnauth.authenticated, false);
+
+    // 2. POST /api/auth/session rejects bad token and accepts valid token with HttpOnly cookie
+    const badAuth = await fetch(`${srv.url}/api/auth/session`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ token: 'wrong' }),
+    });
+    assert.equal(badAuth.status, 401);
+
+    const okAuth = await fetch(`${srv.url}/api/auth/session`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ token }),
+    });
+    assert.equal(okAuth.status, 200);
+    const cookie = (okAuth.headers.get('set-cookie') ?? '').split(';')[0]!;
+    assert.match(cookie, /^gb_session=/);
+
+    const hAuthed = await (await fetch(`${srv.url}/api/health`, { headers: { cookie } })).json() as { authenticated: boolean };
+    assert.equal(hAuthed.authenticated, true);
+
+    // 3. Explicitly configured non-localhost Host/Origin allowed; foreign Origin rejected with 403
+    const { request: httpRequest } = await import('node:http');
+    const sameOriginStatus = await new Promise<number>((resolveStatus, rejectStatus) => {
+      const req = httpRequest(
+        {
+          host: '127.0.0.1',
+          port: srv.port,
+          path: '/api/sessions',
+          method: 'GET',
+          headers: { cookie, host: 'studio.local:4110', origin: 'http://studio.local:4110' },
+        },
+        res => {
+          res.resume();
+          resolveStatus(res.statusCode ?? 0);
+        },
+      );
+      req.on('error', rejectStatus);
+      req.end();
+    });
+    assert.equal(sameOriginStatus, 200);
+    const foreignOriginRes = await fetch(`${srv.url}/api/sessions`, {
+      headers: { cookie, origin: 'https://attacker.example' },
+    });
+    assert.equal(foreignOriginRes.status, 403);
+
+    // 4. Open live SSE stream to verify workspace_changed broadcast AND non-blocking server.close()
+    const sseAbort = new AbortController();
+    const sseRes = await fetch(`${srv.url}/api/events`, { headers: { cookie }, signal: sseAbort.signal });
+    assert.equal(sseRes.status, 200);
+    const reader = sseRes.body!.getReader();
+    const decoder = new TextDecoder();
+    const firstChunk = await reader.read();
+    assert.match(decoder.decode(firstChunk.value), /"type":"connected"/);
+
+    // 5. Concurrent message on same running session returns 409 instead of clobbering
+    const created = await (await fetch(`${srv.url}/api/sessions/new`, {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ title: 'Overlap test' }),
+    })).json() as { session: { runId: string } };
+    const sid = created.session.runId;
+    const msg1 = await fetch(`${srv.url}/api/sessions/${sid}/message`, {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ prompt: 'first' }),
+    });
+    assert.equal(msg1.status, 202);
+    const msg2 = await fetch(`${srv.url}/api/sessions/${sid}/message`, {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ prompt: 'second while running' }),
+    });
+    assert.equal(msg2.status, 409);
+    releaseSlowTurn?.();
+
+    // 6. Browse parent directory sees project-a and project-b
+    const browse = await (await fetch(`${srv.url}/api/workspace/browse?dir=${encodeURIComponent(base)}`, {
+      headers: { cookie },
+    })).json() as { dir: string; entries: Array<{ name: string; path: string }> };
+    assert.ok(browse.entries.some(e => e.name === 'project-a'));
+    assert.ok(browse.entries.some(e => e.name === 'project-b'));
+
+    // 7. Switch workspace to project-b in-place
+    const switchRes = await fetch(`${srv.url}/api/workspace/switch`, {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ path: wsB }),
+    });
+    assert.equal(switchRes.status, 200);
+    const switchBody = await switchRes.json() as { ok: boolean; workspace: string; workspaceName: string };
+    assert.equal(switchBody.ok, true);
+    assert.equal(switchBody.workspaceName, 'project-b');
+    assert.equal(srv.getController().workspace.root, wsB);
+
+    // 8. Create a brand new project folder and switch to it
+    const badCreate = await fetch(`${srv.url}/api/workspace/create`, {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ parentDir: base, name: '../escape' }),
+    });
+    assert.equal(badCreate.status, 400);
+
+    const createRes = await fetch(`${srv.url}/api/workspace/create`, {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ parentDir: base, name: 'brand-new-app', initGit: true }),
+    });
+    assert.equal(createRes.status, 201);
+    const createBody = await createRes.json() as { ok: boolean; workspace: string; workspaceName: string };
+    assert.equal(createBody.ok, true);
+    assert.equal(createBody.workspaceName, 'brand-new-app');
+    assert.equal(srv.getController().workspace.root, join(base, 'brand-new-app'));
+
+    // Creating same project again returns 409 conflict
+    const dupRes = await fetch(`${srv.url}/api/workspace/create`, {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ parentDir: base, name: 'brand-new-app' }),
+    });
+    assert.equal(dupRes.status, 409);
+
+    // 9. server.close() must resolve promptly EVEN WHILE SSE connection is still open!
+    const closeStart = Date.now();
+    await srv.close();
+    assert.ok(Date.now() - closeStart < 2000, 'server.close() must not deadlock on open SSE connections');
+    sseAbort.abort();
+  } finally {
+    releaseSlowTurn?.();
+    await srv.close().catch(() => {});
+    srv.getController().close();
+    if (prevCfgDir === undefined) delete process.env.GRANTBOUND_CONFIG_DIR;
+    else process.env.GRANTBOUND_CONFIG_DIR = prevCfgDir;
+    const { rm } = await import('node:fs/promises');
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test('POST /api/config/test validates missing credentials (400), succeeds against mock OpenAI endpoint (200), and reports auth errors (502)', async () => {
+  const base = join(tmpdir(), `harness-model-test-${randomUUID()}`);
+  const cfgDir = join(base, 'cfg');
+  await mkdir(base, { recursive: true });
+  await mkdir(cfgDir, { recursive: true });
+  const prevCfgDir = process.env.GRANTBOUND_CONFIG_DIR;
+  const prevOpenAi = process.env.OPENAI_API_KEY;
+  const prevAnthropic = process.env.ANTHROPIC_API_KEY;
+  process.env.GRANTBOUND_CONFIG_DIR = cfgDir;
+  delete process.env.OPENAI_API_KEY;
+  delete process.env.ANTHROPIC_API_KEY;
+
+  const { createServer } = await import('node:http');
+  let failAuth = false;
+  const mockLlm = createServer((_req, res) => {
+    if (failAuth) {
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'Invalid API key' } }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'OK' } }] })}\n\n`);
+    res.write('data: [DONE]\n\n');
+    res.end();
+  });
+  await new Promise<void>(resolve => mockLlm.listen(0, '127.0.0.1', resolve));
+  const llmPort = (mockLlm.address() as { port: number }).port;
+
+  const controller = await HarnessSessionController.create({ workspaceDir: base, approvalMode: 'ask' });
+  const srv = await startHarnessServer(controller, { port: 0 });
+
+  try {
+    // 1. Missing Anthropic key returns 400 with helpful error
+    const missingRes = await fetch(`${srv.url}/api/config/test`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ provider: 'anthropic' }),
+    });
+    assert.equal(missingRes.status, 400);
+    const missingBody = await missingRes.json() as { ok: boolean; errorCode: string; error: string };
+    assert.equal(missingBody.ok, false);
+    assert.equal(missingBody.errorCode, 'MODEL_NOT_CONFIGURED');
+
+    // 2. Valid draft loopback OpenAI-compatible server returns 200 with OK preview
+    const okRes = await fetch(`${srv.url}/api/config/test`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        provider: 'openai',
+        baseUrl: `http://127.0.0.1:${llmPort}/v1`,
+        model: 'test-model',
+      }),
+    });
+    assert.equal(okRes.status, 200);
+    const okBody = await okRes.json() as { ok: boolean; replyPreview: string; model: string; latencyMs: number };
+    assert.equal(okBody.ok, true);
+    assert.equal(okBody.model, 'test-model');
+    assert.equal(okBody.replyPreview, 'OK');
+    assert.ok(okBody.latencyMs >= 0);
+
+    // 3. Upstream 401 returns 502 with error detail
+    failAuth = true;
+    const errRes = await fetch(`${srv.url}/api/config/test`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        provider: 'openai',
+        baseUrl: `http://127.0.0.1:${llmPort}/v1`,
+        model: 'test-model',
+        apiKey: 'sk-bad',
+      }),
+    });
+    assert.equal(errRes.status, 502);
+    const errBody = await errRes.json() as { ok: boolean; error: string };
+    assert.equal(errBody.ok, false);
+    assert.match(errBody.error, /401/);
+  } finally {
+    await srv.close().catch(() => {});
+    srv.getController().close();
+    await new Promise<void>(resolve => mockLlm.close(() => resolve()));
+    if (prevCfgDir === undefined) delete process.env.GRANTBOUND_CONFIG_DIR;
+    else process.env.GRANTBOUND_CONFIG_DIR = prevCfgDir;
+    if (prevOpenAi === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = prevOpenAi;
+    if (prevAnthropic === undefined) delete process.env.ANTHROPIC_API_KEY;
+    else process.env.ANTHROPIC_API_KEY = prevAnthropic;
+    const { rm } = await import('node:fs/promises');
+    await rm(base, { recursive: true, force: true });
+  }
+});
 

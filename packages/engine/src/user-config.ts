@@ -149,7 +149,10 @@ export async function runDoctor(options: { guiDistDir?: string; env?: NodeJS.Pro
   const isCliProvider = userCfg.provider === 'claude-cli' || userCfg.provider === 'codex-cli';
   const cliReady = isCliProvider && Boolean(detectedClis.find(c => c.id === userCfg.provider && c.available));
   const hasEnvKey = Boolean(env.OPENAI_API_KEY || env.ANTHROPIC_API_KEY);
-  const hasCfgKey = Boolean(userCfg.apiKey);
+  const isLoopbackBaseUrl = Boolean(
+    userCfg.baseUrl && /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/i.test(userCfg.baseUrl.trim()),
+  );
+  const hasCfgKey = Boolean(userCfg.apiKey || (userCfg.provider !== 'anthropic' && isLoopbackBaseUrl));
   const hasVaultKey = Boolean(
     sm.getSecretForTarget('OPENAI_API_KEY', 'internal:provider')
     || sm.getSecretForTarget('ANTHROPIC_API_KEY', 'internal:provider'),

@@ -23,7 +23,7 @@ export interface LoopResult {
   stopReason: string;
   sessionId: string;
   usage?: { inputTokens: number; outputTokens: number; cachedTokens: number };
-  taint?: string[];
+  provenance?: string[];
 }
 
 export interface ApprovalRequest {
@@ -46,7 +46,7 @@ export interface LoopCallbacks {
   onToolProgress?: (callId: string, chunk: ProgressChunk) => void;
   onToolEnd?: (call: ToolCall, receipt: Receipt, observation: string) => void;
   onApprovalRequired?: (req: ApprovalRequest) => Promise<ApprovalResponse>;
-  onTaintAdded?: (taint: string[]) => void | Promise<void>;
+  onProvenanceAdded?: (provenance: string[]) => void | Promise<void>;
 }
 
 /** Active approval-callback registry keyed by Grantbound instance & sessionId so nested subagents inherit human approval callbacks. */
@@ -141,7 +141,7 @@ export async function runAgentLoop(options: {
   callbacks?: LoopCallbacks;
   hooks?: LifecycleHooks;
   initialMessages?: ChatMessage[];
-  initialTaint?: string[];
+  initialProvenance?: string[];
   maxConsecutiveFailures?: number;
   tokenBudget?: number;
 }): Promise<LoopResult> {
@@ -165,8 +165,8 @@ export async function runAgentLoop(options: {
     tokenBudget,
   } = options;
 
-  const sessionTaint = new Set<string>(options.initialTaint ?? []);
-  const taintKey = () => [...sessionTaint].sort().join(',');
+  const sessionProvenance = new Set<string>(options.initialProvenance ?? []);
+  const provenanceKey = () => [...sessionProvenance].sort().join(',');
   const usage = { inputTokens: 0, outputTokens: 0, cachedTokens: 0 };
 
   // Register approval callback so in-process subagents spawned during this session inherit human approval prompts
@@ -182,9 +182,9 @@ export async function runAgentLoop(options: {
   }
 
   try {
-    // Re-project AuthorizedView on demand so actionTokens and obligations always reflect live policies & taint
+    // Re-project AuthorizedView on demand so actionTokens and obligations always reflect live policies & provenance
     const projectView = async () => {
-      const tKey = taintKey();
+      const pKey = provenanceKey();
       const view = await grantbound.project({
         subject: coder,
         goal,
@@ -193,18 +193,18 @@ export async function runAgentLoop(options: {
           channel,
           workspace: workspace.root,
           sessionId: session.id,
-          taint: [...sessionTaint],
+          provenance: [...sessionProvenance],
           onBehalfOf,
         },
       });
       const byId = new Map<string, AuthorizedCapability>();
       for (const cap of view.capabilities) byId.set(cap.id, cap);
-      return { view, byId, tools: view.capabilities.map(toToolSpec), taintKey: tKey };
+      return { view, byId, tools: view.capabilities.map(toToolSpec), provenanceKey: pKey };
     };
 
     let projectedView = await projectView();
     const ensureFreshView = async () => {
-      if (projectedView.view.policyVersion !== grantbound.policy.version() || projectedView.taintKey !== taintKey()) {
+      if (projectedView.view.policyVersion !== grantbound.policy.version() || projectedView.provenanceKey !== provenanceKey()) {
         projectedView = await projectView();
       }
       return projectedView;
@@ -224,14 +224,14 @@ export async function runAgentLoop(options: {
     for (let turn = 1; turn <= maxTurns; turn++) {
       if (signal?.aborted) {
         await session.append({ kind: 'stop', at: nowIso(), reason: 'aborted' });
-        return { text: lastText, turns: turn - 1, stopReason: 'aborted', sessionId: session.id, usage, taint: [...sessionTaint] };
+        return { text: lastText, turns: turn - 1, stopReason: 'aborted', sessionId: session.id, usage, provenance: [...sessionProvenance] };
       }
       if (tokenBudget && usage.inputTokens + usage.outputTokens >= tokenBudget) {
         await session.append({ kind: 'stop', at: nowIso(), reason: 'budget_exceeded' });
-        return { text: lastText, turns: turn - 1, stopReason: 'budget_exceeded', sessionId: session.id, usage, taint: [...sessionTaint] };
+        return { text: lastText, turns: turn - 1, stopReason: 'budget_exceeded', sessionId: session.id, usage, provenance: [...sessionProvenance] };
       }
 
-      // Re-project if policy version or session taint changed
+      // Re-project if policy version or session provenance changed
       await ensureFreshView();
 
       const compacted = await compactMessages(messages);
@@ -270,7 +270,7 @@ export async function runAgentLoop(options: {
         }
         const stop: SessionEvent = { kind: 'stop', at: nowIso(), reason: 'model_halt' };
         await session.append(stop);
-        return { text: lastText, turns: turn, stopReason: 'model_halt', sessionId: session.id, usage, taint: [...sessionTaint] };
+        return { text: lastText, turns: turn, stopReason: 'model_halt', sessionId: session.id, usage, provenance: [...sessionProvenance] };
       }
 
       for (const call of assistant.toolCalls) {
@@ -286,7 +286,7 @@ export async function runAgentLoop(options: {
           call,
           channel,
           onBehalfOf,
-          sessionTaint,
+          sessionProvenance,
           authorizedCap: projectedView.byId.get(call.name),
           refreshView: ensureFreshView,
           checkpoints,
@@ -306,7 +306,7 @@ export async function runAgentLoop(options: {
               stopReason: 'loop_circuit_breaker',
               sessionId: session.id,
               usage,
-              taint: [...sessionTaint],
+              provenance: [...sessionProvenance],
             };
           }
         } else {
@@ -317,7 +317,7 @@ export async function runAgentLoop(options: {
     }
 
     await session.append({ kind: 'stop', at: nowIso(), reason: 'max_turns' });
-    return { text: lastText, turns: maxTurns, stopReason: 'max_turns', sessionId: session.id, usage, taint: [...sessionTaint] };
+    return { text: lastText, turns: maxTurns, stopReason: 'max_turns', sessionId: session.id, usage, provenance: [...sessionProvenance] };
   } finally {
     if (registeredApprovalCallback) {
       activeApprovalCallbacks.get(grantbound)?.delete(session.id);
@@ -335,7 +335,7 @@ async function dispatchTool(options: {
   call: ToolCall;
   channel: string;
   onBehalfOf?: { id: string; type: ActorType };
-  sessionTaint: Set<string>;
+  sessionProvenance: Set<string>;
   authorizedCap?: AuthorizedCapability;
   refreshView: () => Promise<{ byId: Map<string, AuthorizedCapability> }>;
   checkpoints?: CheckpointManager;
@@ -353,7 +353,7 @@ async function dispatchTool(options: {
     call,
     channel,
     onBehalfOf,
-    sessionTaint,
+    sessionProvenance,
     refreshView,
     checkpoints,
     signal,
@@ -387,7 +387,7 @@ async function dispatchTool(options: {
     channel,
     workspace: workspace.root,
     sessionId: session.id,
-    taint: [...sessionTaint],
+    provenance: [...sessionProvenance],
     onBehalfOf,
   };
 
@@ -477,24 +477,24 @@ async function dispatchTool(options: {
     checkpoints.bindReceipt(receipt.decision.requestId, receipt.id);
   }
 
-  // Propagate any taint tags from external MCP, restricted capabilities, or subagent return-path taint
-  const taintBefore = sessionTaint.size;
+  // Propagate any provenance tags from external MCP, restricted capabilities, or subagent return-path provenance
+  const provenanceBefore = sessionProvenance.size;
   const capObj = grantbound.getResource(call.name);
-  if (capObj?.taintTags) {
-    for (const tag of capObj.taintTags) sessionTaint.add(tag);
+  if (capObj?.provenanceTags) {
+    for (const tag of capObj.provenanceTags) sessionProvenance.add(tag);
   }
   if (
     call.name === 'harness.subagent.run'
     && result
     && typeof result === 'object'
-    && Array.isArray((result as { taint?: unknown }).taint)
+    && Array.isArray((result as { provenance?: unknown }).provenance)
   ) {
-    for (const tag of (result as { taint: unknown[] }).taint) {
-      if (typeof tag === 'string' && tag.trim()) sessionTaint.add(tag);
+    for (const tag of (result as { provenance: unknown[] }).provenance) {
+      if (typeof tag === 'string' && tag.trim()) sessionProvenance.add(tag);
     }
   }
-  if (sessionTaint.size > taintBefore && callbacks?.onTaintAdded) {
-    await callbacks.onTaintAdded([...sessionTaint]);
+  if (sessionProvenance.size > provenanceBefore && callbacks?.onProvenanceAdded) {
+    await callbacks.onProvenanceAdded([...sessionProvenance]);
   }
 
   let observation = formatObservation(receipt, result);

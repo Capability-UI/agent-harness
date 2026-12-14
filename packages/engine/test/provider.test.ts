@@ -154,14 +154,35 @@ test('resolveModelConfig prefers CLI overrides over env', () => {
   }
 });
 
-test('createModel returns undefined without a key', () => {
+test('createModel returns undefined without a key for remote URLs, but allows loopback local servers', () => {
   const prevKey = process.env.OPENAI_API_KEY;
   delete process.env.OPENAI_API_KEY;
   try {
     assert.equal(createModel(), undefined);
     assert.equal(createModel({ baseUrl: 'https://openrouter.ai/api/v1' }), undefined);
+    const localCfg = resolveModelConfig({ baseUrl: 'http://localhost:11434/v1', model: 'qwen2.5-coder' });
+    assert.equal(localCfg?.apiKey, 'local');
+    assert.equal(localCfg?.baseUrl, 'http://localhost:11434/v1');
+    assert.ok(createModel({ baseUrl: 'http://127.0.0.1:11434/v1', model: 'llama3' }));
   } finally {
     if (prevKey === undefined) delete process.env.OPENAI_API_KEY;
     else process.env.OPENAI_API_KEY = prevKey;
+  }
+});
+
+test('OpenAiCompatibleModel omits tools field when tools array is empty', async () => {
+  const model = createModel({ apiKey: 'k', baseUrl: 'https://example.test/v1', model: 'm' });
+  const originalFetch = globalThis.fetch;
+  let capturedBody: Record<string, unknown> = {};
+  globalThis.fetch = (async (_url, init) => {
+    capturedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+    return jsonResponse({ choices: [{ message: { content: 'hi' } }] });
+  }) as typeof fetch;
+  try {
+    const turn = await model!.complete([{ role: 'user', content: 'hello' }], []);
+    assert.equal(turn.text, 'hi');
+    assert.equal('tools' in capturedBody, false, 'empty tools array should be omitted from OpenAI payload');
+  } finally {
+    globalThis.fetch = originalFetch;
   }
 });
