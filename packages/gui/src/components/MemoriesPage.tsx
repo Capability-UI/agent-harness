@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from 'react';
-import type { InstructionsSnapshotDto, MemorySnapshotDto, SubagentDto } from '../types';
+import React, { useEffect, useRef, useState } from 'react';
+import type { InstructionsSnapshotDto, MemorySnapshotDto, SkillContentDto, SubagentDto } from '../types';
 import { BrainIcon, EditIcon, PlusIcon, TrashIcon } from './Icons';
 
 interface MemoriesPageProps {
@@ -8,6 +8,17 @@ interface MemoriesPageProps {
   subagents: SubagentDto[];
   onSaveMemory: (patch: { memory?: unknown; progress?: string; subject?: string }) => Promise<void>;
   onSaveInstructions: (patch: { agentsMd?: string; systemPrompt?: string }) => Promise<void>;
+  onGetSubagent?: (name: string) => Promise<SubagentDto>;
+  onSaveSubagent?: (payload: {
+    name: string;
+    promptText: string;
+    allow: string[];
+    displayName?: string;
+    model?: string;
+  }) => Promise<void>;
+  onDeleteSubagent?: (name: string) => Promise<void>;
+  onReadSkill?: (name: string) => Promise<SkillContentDto>;
+  onSaveSkill?: (name: string, content: string) => Promise<SkillContentDto>;
 }
 
 type MemoryTab = 'facts' | 'progress' | 'instructions' | 'skills';
@@ -25,6 +36,11 @@ export function MemoriesPage({
   subagents,
   onSaveMemory,
   onSaveInstructions,
+  onGetSubagent,
+  onSaveSubagent,
+  onDeleteSubagent,
+  onReadSkill,
+  onSaveSkill,
 }: MemoriesPageProps) {
   const [tab, setTab] = useState<MemoryTab>('facts');
   const [rawJsonMode, setRawJsonMode] = useState(false);
@@ -37,26 +53,60 @@ export function MemoriesPage({
   const [progressDraft, setProgressDraft] = useState('');
   const [agentsMdDraft, setAgentsMdDraft] = useState('');
   const [promptDraft, setPromptDraft] = useState('');
+  const [confirmClearAll, setConfirmClearAll] = useState(false);
+  const [confirmClearProgress, setConfirmClearProgress] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  // Dirty-tracking refs so background refreshes do not clobber unsaved edits
+  const rawJsonDirtyRef = useRef(false);
+  const progressDirtyRef = useRef(false);
+  const agentsMdDirtyRef = useRef(false);
+  const promptDirtyRef = useRef(false);
+
+  // Skills editor state
+  const [skillEditorOpen, setSkillEditorOpen] = useState(false);
+  const [skillName, setSkillName] = useState('');
+  const [skillIsNew, setSkillIsNew] = useState(false);
+  const [skillContent, setSkillContent] = useState('');
+  const [skillBusy, setSkillBusy] = useState(false);
+
+  // Subagents CRUD state
+  const [subagentFormOpen, setSubagentFormOpen] = useState(false);
+  const [subagentEditing, setSubagentEditing] = useState<string | null>(null);
+  const [saName, setSaName] = useState('');
+  const [saDisplayName, setSaDisplayName] = useState('');
+  const [saModel, setSaModel] = useState('');
+  const [saAllow, setSaAllow] = useState('workspace.read, workspace.glob, workspace.grep');
+  const [saPrompt, setSaPrompt] = useState('');
+  const [saBusy, setSaBusy] = useState(false);
+  const [confirmDeleteSubagent, setConfirmDeleteSubagent] = useState<string | null>(null);
 
   const memoryRecord = toRecord(memorySnapshot?.memory);
   const memoryEntries = Object.entries(memoryRecord).filter(([k]) => k !== '_deprecated');
 
   useEffect(() => {
-    setRawJsonDraft(JSON.stringify(memoryRecord, null, 2));
-    setProgressDraft(memorySnapshot?.progress ?? '');
+    if (!rawJsonDirtyRef.current) {
+      setRawJsonDraft(JSON.stringify(memoryRecord, null, 2));
+    }
+    if (!progressDirtyRef.current) {
+      setProgressDraft(memorySnapshot?.progress ?? '');
+    }
   }, [memorySnapshot]);
 
   useEffect(() => {
-    setAgentsMdDraft(instructions?.agentsMd ?? '');
-    setPromptDraft(instructions?.systemPrompt ?? '');
+    if (!agentsMdDirtyRef.current) {
+      setAgentsMdDraft(instructions?.agentsMd ?? '');
+    }
+    if (!promptDirtyRef.current) {
+      setPromptDraft(instructions?.systemPrompt ?? '');
+    }
   }, [instructions]);
 
   const flashStatus = (msg: string) => {
     setErrorMsg(null);
     setStatusMsg(msg);
-    setTimeout(() => setStatusMsg(null), 2600);
+    window.setTimeout(() => setStatusMsg(null), 2600);
   };
 
   const handleSaveEntry = async (e: React.FormEvent) => {
@@ -77,6 +127,7 @@ export function MemoriesPage({
     next[k] = parsedVal;
     try {
       await onSaveMemory({ memory: next });
+      rawJsonDirtyRef.current = false;
       setNewKey('');
       setNewVal('');
       setEditingKey(null);
@@ -91,6 +142,7 @@ export function MemoriesPage({
     delete next[key];
     try {
       await onSaveMemory({ memory: next });
+      rawJsonDirtyRef.current = false;
       flashStatus(`Deleted memory "${key}".`);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to delete memory.');
@@ -100,6 +152,8 @@ export function MemoriesPage({
   const handleClearAllMemories = async () => {
     try {
       await onSaveMemory({ memory: {} });
+      rawJsonDirtyRef.current = false;
+      setConfirmClearAll(false);
       flashStatus('Cleared workspace memory.');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to clear memory.');
@@ -117,6 +171,7 @@ export function MemoriesPage({
     }
     try {
       await onSaveMemory({ memory: parsed });
+      rawJsonDirtyRef.current = false;
       flashStatus('Saved raw memory JSON.');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to save memory JSON.');
@@ -126,18 +181,156 @@ export function MemoriesPage({
   const handleSaveProgress = async () => {
     try {
       await onSaveMemory({ progress: progressDraft });
+      progressDirtyRef.current = false;
       flashStatus('Saved session progress log.');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to save progress log.');
     }
   };
 
-  const handleSaveInstructions = async () => {
+  const handleClearProgress = async () => {
     try {
-      await onSaveInstructions({ agentsMd: agentsMdDraft, systemPrompt: promptDraft });
-      flashStatus('Saved workspace instructions.');
+      await onSaveMemory({ progress: '' });
+      setProgressDraft('');
+      progressDirtyRef.current = false;
+      setConfirmClearProgress(false);
+      flashStatus('Cleared progress log.');
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to save instructions.');
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to clear progress log.');
+    }
+  };
+
+  const handleSaveAgentsMd = async () => {
+    try {
+      await onSaveInstructions({ agentsMd: agentsMdDraft });
+      agentsMdDirtyRef.current = false;
+      flashStatus('Saved AGENTS.md.');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to save AGENTS.md.');
+    }
+  };
+
+  const handleSaveSystemPrompt = async () => {
+    try {
+      await onSaveInstructions({ systemPrompt: promptDraft });
+      promptDirtyRef.current = false;
+      flashStatus('Saved custom system prompt.');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to save custom system prompt.');
+    }
+  };
+
+  // Skills handlers
+  const handleOpenSkill = async (name: string) => {
+    if (!onReadSkill) return;
+    setErrorMsg(null);
+    setSkillBusy(true);
+    try {
+      const sk = await onReadSkill(name);
+      setSkillName(sk.name);
+      setSkillContent(sk.content);
+      setSkillIsNew(false);
+      setSkillEditorOpen(true);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : `Failed to load skill "${name}".`);
+    } finally {
+      setSkillBusy(false);
+    }
+  };
+
+  const handleNewSkill = () => {
+    setErrorMsg(null);
+    setSkillName('');
+    setSkillContent('---\nname: my-skill\ndescription: Short description of what this skill guides\n---\n\n# Instructions\n\nDescribe the workflow and constraints here.\n');
+    setSkillIsNew(true);
+    setSkillEditorOpen(true);
+  };
+
+  const handleSubmitSkill = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onSaveSkill || !skillName.trim()) return;
+    setErrorMsg(null);
+    setSkillBusy(true);
+    try {
+      await onSaveSkill(skillName.trim(), skillContent);
+      setSkillEditorOpen(false);
+      flashStatus(`Saved skill "${skillName.trim()}".`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to save skill.');
+    } finally {
+      setSkillBusy(false);
+    }
+  };
+
+  // Subagents handlers
+  const openNewSubagent = () => {
+    setErrorMsg(null);
+    setSubagentEditing(null);
+    setSaName('');
+    setSaDisplayName('');
+    setSaModel('');
+    setSaAllow('workspace.read, workspace.glob, workspace.grep');
+    setSaPrompt('You are a focused read-only code reviewer. Inspect the repository and return concise findings.');
+    setSubagentFormOpen(true);
+  };
+
+  const openEditSubagent = async (sa: SubagentDto) => {
+    setErrorMsg(null);
+    setSubagentEditing(sa.name);
+    setSaName(sa.name);
+    setSaDisplayName(sa.displayName ?? '');
+    setSaModel(sa.model ?? '');
+    setSaAllow(sa.allow.join(', '));
+    setSaPrompt(sa.promptText ?? '');
+    setSubagentFormOpen(true);
+    if (onGetSubagent) {
+      try {
+        const full = await onGetSubagent(sa.name);
+        setSaPrompt(full.promptText ?? '');
+        setSaDisplayName(full.displayName ?? '');
+        setSaModel(full.model ?? '');
+        setSaAllow(full.allow.join(', '));
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : `Failed to load subagent "${sa.name}".`);
+      }
+    }
+  };
+
+  const handleSubmitSubagent = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onSaveSubagent || !saName.trim() || !saPrompt.trim()) return;
+    setErrorMsg(null);
+    setSaBusy(true);
+    try {
+      await onSaveSubagent({
+        name: saName.trim(),
+        displayName: saDisplayName.trim() || undefined,
+        model: saModel.trim() || undefined,
+        allow: saAllow.split(',').map(s => s.trim()).filter(Boolean),
+        promptText: saPrompt,
+      });
+      setSubagentFormOpen(false);
+      setSubagentEditing(null);
+      flashStatus(`Saved subagent "${saName.trim()}".`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to save subagent.');
+    } finally {
+      setSaBusy(false);
+    }
+  };
+
+  const handleConfirmDeleteSubagent = async (name: string) => {
+    if (!onDeleteSubagent) return;
+    setErrorMsg(null);
+    setSaBusy(true);
+    try {
+      await onDeleteSubagent(name);
+      setConfirmDeleteSubagent(null);
+      flashStatus(`Deleted subagent "${name}".`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : `Failed to delete subagent "${name}".`);
+    } finally {
+      setSaBusy(false);
     }
   };
 
@@ -198,7 +391,10 @@ export function MemoriesPage({
                     className="mono-area"
                     rows={14}
                     value={rawJsonDraft}
-                    onChange={e => setRawJsonDraft(e.target.value)}
+                    onChange={e => {
+                      rawJsonDirtyRef.current = true;
+                      setRawJsonDraft(e.target.value);
+                    }}
                   />
                 </div>
               ) : (
@@ -251,9 +447,21 @@ export function MemoriesPage({
                   <div className="section-subhead">
                     <span>Stored Memories ({memoryEntries.length})</span>
                     {memoryEntries.length > 0 && (
-                      <button type="button" className="btn danger-outline" onClick={() => void handleClearAllMemories()}>
-                        Clear All
-                      </button>
+                      confirmClearAll ? (
+                        <div className="row-actions">
+                          <span className="muted-tiny">Clear all {memoryEntries.length} memories?</span>
+                          <button type="button" className="btn danger tiny" onClick={() => void handleClearAllMemories()}>
+                            Confirm Clear All
+                          </button>
+                          <button type="button" className="btn subtle tiny" onClick={() => setConfirmClearAll(false)}>
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <button type="button" className="btn danger-outline" onClick={() => setConfirmClearAll(true)}>
+                          Clear All
+                        </button>
+                      )
                     )}
                   </div>
 
@@ -328,16 +536,24 @@ export function MemoriesPage({
                   <div className="muted-tiny">Running journal of milestones across agent sessions in this project.</div>
                 </div>
                 <div className="row-actions">
-                  <button
-                    type="button"
-                    className="btn subtle"
-                    onClick={() => {
-                      setProgressDraft('');
-                      void onSaveMemory({ progress: '' }).then(() => flashStatus('Cleared progress log.'));
-                    }}
-                  >
-                    Clear
-                  </button>
+                  {confirmClearProgress ? (
+                    <>
+                      <button type="button" className="btn danger tiny" onClick={() => void handleClearProgress()}>
+                        Confirm Clear
+                      </button>
+                      <button type="button" className="btn subtle tiny" onClick={() => setConfirmClearProgress(false)}>
+                        Cancel
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn subtle"
+                      onClick={() => setConfirmClearProgress(true)}
+                    >
+                      Clear
+                    </button>
+                  )}
                   <button type="button" className="btn primary" onClick={() => void handleSaveProgress()}>
                     Save Progress
                   </button>
@@ -347,7 +563,10 @@ export function MemoriesPage({
                 className="mono-area"
                 rows={16}
                 value={progressDraft}
-                onChange={e => setProgressDraft(e.target.value)}
+                onChange={e => {
+                  progressDirtyRef.current = true;
+                  setProgressDraft(e.target.value);
+                }}
                 placeholder="# Progress notes across sessions..."
               />
             </div>
@@ -361,15 +580,18 @@ export function MemoriesPage({
                     <strong>AGENTS.md</strong>
                     <div className="muted-tiny">Repository-level engineering guidelines committed with your project.</div>
                   </div>
-                  <button type="button" className="btn primary" onClick={() => void handleSaveInstructions()}>
-                    Save Instructions
+                  <button type="button" className="btn primary" onClick={() => void handleSaveAgentsMd()}>
+                    Save AGENTS.md
                   </button>
                 </div>
                 <textarea
                   className="mono-area"
                   rows={10}
                   value={agentsMdDraft}
-                  onChange={e => setAgentsMdDraft(e.target.value)}
+                  onChange={e => {
+                    agentsMdDirtyRef.current = true;
+                    setAgentsMdDraft(e.target.value);
+                  }}
                   placeholder="# Project guidelines for coding agents..."
                 />
               </div>
@@ -380,7 +602,7 @@ export function MemoriesPage({
                     <strong>Custom System Prompt (<code>.harness/prompt.md</code>)</strong>
                     <div className="muted-tiny">Base persona and workflow instructions for the main coding agent.</div>
                   </div>
-                  <button type="button" className="btn primary" onClick={() => void handleSaveInstructions()}>
+                  <button type="button" className="btn primary" onClick={() => void handleSaveSystemPrompt()}>
                     Save Prompt
                   </button>
                 </div>
@@ -388,7 +610,10 @@ export function MemoriesPage({
                   className="mono-area"
                   rows={8}
                   value={promptDraft}
-                  onChange={e => setPromptDraft(e.target.value)}
+                  onChange={e => {
+                    promptDirtyRef.current = true;
+                    setPromptDraft(e.target.value);
+                  }}
                 />
               </div>
             </div>
@@ -398,17 +623,72 @@ export function MemoriesPage({
             <div className="stack-list">
               <div className="section-subhead">
                 <span>Indexed Skills ({instructions?.skills.length ?? 0})</span>
-                <span className="muted-tiny">Loaded from <code>skills/</code> and <code>.harness/skills/</code></span>
+                <div className="row-actions">
+                  <span className="muted-tiny">Loaded from <code>skills/</code> and <code>.harness/skills/</code></span>
+                  {onSaveSkill && (
+                    <button type="button" className="btn primary tiny" onClick={handleNewSkill}>
+                      <PlusIcon size={12} /> New Skill
+                    </button>
+                  )}
+                </div>
               </div>
+
+              {skillEditorOpen && (
+                <form className="panel-card form-stack" onSubmit={e => void handleSubmitSkill(e)}>
+                  <div className="panel-card-header">
+                    <strong>{skillIsNew ? 'Create Workspace Skill' : `Edit Skill: ${skillName}`}</strong>
+                    <button type="button" className="btn subtle" onClick={() => setSkillEditorOpen(false)}>Cancel</button>
+                  </div>
+                  <label className="field">
+                    <span>Skill name (folder under <code>.harness/skills/</code>)</span>
+                    <input
+                      value={skillName}
+                      onChange={e => setSkillName(e.target.value)}
+                      disabled={!skillIsNew}
+                      placeholder="e.g. code-review, deploy-checklist"
+                      required
+                    />
+                  </label>
+                  <label className="field">
+                    <span>SKILL.md contents</span>
+                    <textarea
+                      className="mono-area"
+                      rows={12}
+                      value={skillContent}
+                      onChange={e => setSkillContent(e.target.value)}
+                      required
+                    />
+                  </label>
+                  <div className="form-footer">
+                    <span className="muted-tiny">Saved to <code>.harness/skills/{skillName || '<name>'}/SKILL.md</code></span>
+                    <button type="submit" className="btn primary" disabled={skillBusy || !skillName.trim()}>
+                      {skillBusy ? 'Saving…' : 'Save Skill'}
+                    </button>
+                  </div>
+                </form>
+              )}
+
               {(instructions?.skills.length ?? 0) === 0 ? (
                 <div className="empty-card">
-                  No skills found in this project. Add <code>SKILL.md</code> files under <code>.harness/skills/</code> or <code>skills/</code>.
+                  No skills found in this project. Click <strong>New Skill</strong> above or add <code>SKILL.md</code> files under <code>.harness/skills/</code>.
                 </div>
               ) : (
                 <div className="card-grid">
                   {instructions!.skills.map(sk => (
                     <div key={sk.name} className="panel-card">
-                      <strong>{sk.name}</strong>
+                      <div className="panel-card-header">
+                        <strong>{sk.name}</strong>
+                        {onReadSkill && (
+                          <button
+                            type="button"
+                            className="btn subtle tiny"
+                            disabled={skillBusy}
+                            onClick={() => void handleOpenSkill(sk.name)}
+                          >
+                            <EditIcon size={12} /> Edit
+                          </button>
+                        )}
+                      </div>
                       <p className="card-desc">{sk.description || 'No description'}</p>
                       <div className="muted-tiny mono">{sk.path}</div>
                     </div>
@@ -418,11 +698,82 @@ export function MemoriesPage({
 
               <div className="section-subhead">
                 <span>Configured Subagents ({subagents.length})</span>
-                <span className="muted-tiny">Least-privilege agents in <code>.harness/agents/</code></span>
+                <div className="row-actions">
+                  <span className="muted-tiny">Least-privilege agents in <code>.harness/agents/</code></span>
+                  {onSaveSubagent && (
+                    <button type="button" className="btn primary tiny" onClick={openNewSubagent}>
+                      <PlusIcon size={12} /> New Subagent
+                    </button>
+                  )}
+                </div>
               </div>
+
+              {subagentFormOpen && (
+                <form className="panel-card form-stack" onSubmit={e => void handleSubmitSubagent(e)}>
+                  <div className="panel-card-header">
+                    <strong>{subagentEditing ? `Edit Subagent: ${subagentEditing}` : 'Create Subagent'}</strong>
+                    <button type="button" className="btn subtle" onClick={() => setSubagentFormOpen(false)}>Cancel</button>
+                  </div>
+                  <div className="form-row-2">
+                    <label className="field">
+                      <span>Subagent name</span>
+                      <input
+                        value={saName}
+                        onChange={e => setSaName(e.target.value)}
+                        disabled={Boolean(subagentEditing)}
+                        placeholder="e.g. reviewer, security-auditor"
+                        required
+                      />
+                    </label>
+                    <label className="field">
+                      <span>Display name <em className="muted">(optional)</em></span>
+                      <input
+                        value={saDisplayName}
+                        onChange={e => setSaDisplayName(e.target.value)}
+                        placeholder="e.g. Code Reviewer"
+                      />
+                    </label>
+                  </div>
+                  <div className="form-row-2">
+                    <label className="field">
+                      <span>Allowed capabilities <em className="muted">(comma-separated)</em></span>
+                      <input
+                        value={saAllow}
+                        onChange={e => setSaAllow(e.target.value)}
+                        placeholder="workspace.read, workspace.glob, workspace.grep"
+                      />
+                    </label>
+                    <label className="field">
+                      <span>Model override <em className="muted">(optional)</em></span>
+                      <input
+                        value={saModel}
+                        onChange={e => setSaModel(e.target.value)}
+                        placeholder="Leave blank to use default model"
+                      />
+                    </label>
+                  </div>
+                  <label className="field">
+                    <span>System prompt</span>
+                    <textarea
+                      className="mono-area"
+                      rows={6}
+                      value={saPrompt}
+                      onChange={e => setSaPrompt(e.target.value)}
+                      required
+                    />
+                  </label>
+                  <div className="form-footer">
+                    <span className="muted-tiny">Subagents run with least-privilege Grantbound delegation grants.</span>
+                    <button type="submit" className="btn primary" disabled={saBusy}>
+                      {saBusy ? 'Saving…' : subagentEditing ? 'Save Subagent' : 'Create Subagent'}
+                    </button>
+                  </div>
+                </form>
+              )}
+
               {subagents.length === 0 ? (
                 <div className="empty-card">
-                  No custom subagents configured yet. Create one via <code>grantbound subagent create</code>.
+                  No custom subagents configured yet. Click <strong>New Subagent</strong> above to create a scoped least-privilege specialist.
                 </div>
               ) : (
                 <div className="card-grid">
@@ -430,7 +781,44 @@ export function MemoriesPage({
                     <div key={sa.name} className="panel-card">
                       <div className="panel-card-header">
                         <strong>{sa.displayName ?? sa.name}</strong>
-                        <span className="badge mono">{sa.id}</span>
+                        <div className="row-actions">
+                          <span className="badge mono">{sa.id}</span>
+                          {onSaveSubagent && (
+                            <button type="button" className="btn subtle tiny" onClick={() => void openEditSubagent(sa)}>
+                              <EditIcon size={12} /> Edit
+                            </button>
+                          )}
+                          {onDeleteSubagent && (
+                            confirmDeleteSubagent === sa.name ? (
+                              <>
+                                <button
+                                  type="button"
+                                  className="btn danger tiny"
+                                  disabled={saBusy}
+                                  onClick={() => void handleConfirmDeleteSubagent(sa.name)}
+                                >
+                                  Delete
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn subtle tiny"
+                                  onClick={() => setConfirmDeleteSubagent(null)}
+                                >
+                                  Cancel
+                                </button>
+                              </>
+                            ) : (
+                              <button
+                                type="button"
+                                className="btn danger-outline tiny"
+                                title={`Delete subagent ${sa.name}`}
+                                onClick={() => setConfirmDeleteSubagent(sa.name)}
+                              >
+                                <TrashIcon size={12} />
+                              </button>
+                            )
+                          )}
+                        </div>
                       </div>
                       <div className="chip-row">
                         {sa.allow.map(a => <span key={a} className="badge mono">{a}</span>)}

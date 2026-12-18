@@ -11,6 +11,7 @@ import {
   type PolicyCategory,
   type PolicyDto,
   type ProviderKind,
+  type ReceiptChainVerificationDto,
   type ReceiptDto,
   type ResourceDto,
   type SecretMetaDto,
@@ -28,6 +29,7 @@ import {
   ActivityIcon,
   ChevronDownIcon,
   ChevronRightIcon,
+  EditIcon,
   KeyIcon,
   MicIcon,
   MoonIcon,
@@ -47,7 +49,7 @@ export interface SettingsUpdatePatch {
   cliPath?: string;
   apiKey?: string;
   approvalMode?: ApprovalMode;
-  osSandbox?: 'auto' | 'off';
+  osSandbox?: 'auto' | 'strict' | 'off';
   theme?: 'dark' | 'light';
   voice?: VoiceConfigDto;
 }
@@ -66,6 +68,8 @@ interface SettingsPageProps {
   delegations: DelegationDto[];
   resources: ResourceDto[];
   receipts: ReceiptDto[];
+  receiptsTotal?: number;
+  receiptsHasMore?: boolean;
   secrets: SecretMetaDto[];
   vars: VarDto[];
   onUpdateSettings: (patch: SettingsUpdatePatch) => Promise<void>;
@@ -74,15 +78,22 @@ interface SettingsPageProps {
   onUpdateAllowlistRule: Parameters<typeof AllowlistEditor>[0]['onUpdateRule'];
   onDeleteAllowlistRule: Parameters<typeof AllowlistEditor>[0]['onDeleteRule'];
   onSaveSecret: (payload: { name: string; value: string; scope: 'workspace' | 'global'; allow: string[] }) => Promise<void>;
+  onUpdateSecretTargets?: (name: string, allow: string[], scope: 'workspace' | 'global') => Promise<void>;
   onDeleteSecret: (name: string, scope: 'workspace' | 'global') => Promise<void>;
   onSaveVar: (payload: { name: string; value: string; scope: 'workspace' | 'global' }) => Promise<void>;
   onDeleteVar: (name: string, scope: 'workspace' | 'global') => Promise<void>;
   onReverseReceipt: (id: string) => Promise<void>;
+  onLoadMoreReceipts?: () => Promise<void>;
+  onVerifyReceipts?: () => Promise<ReceiptChainVerificationDto>;
   onAddPolicy: (policy: PolicyDto, persist: boolean) => Promise<void>;
   onRemovePolicy: (id: string) => Promise<void>;
   onRestorePolicy: (id: string) => Promise<void>;
   onRestoreDefaultPolicies: () => Promise<number>;
   onRevokeDelegation: (id: string) => Promise<void>;
+}
+
+function isGgmlWhisperBinary(binaryPath: string): boolean {
+  return /(^|[\\/])(whisper-cli|whisper|main)(\.exe)?$/i.test(binaryPath.trim());
 }
 
 interface ModelPreset {
@@ -213,6 +224,8 @@ export function SettingsPage({
   delegations,
   resources,
   receipts,
+  receiptsTotal,
+  receiptsHasMore = false,
   secrets,
   vars,
   onUpdateSettings,
@@ -221,10 +234,13 @@ export function SettingsPage({
   onUpdateAllowlistRule,
   onDeleteAllowlistRule,
   onSaveSecret,
+  onUpdateSecretTargets,
   onDeleteSecret,
   onSaveVar,
   onDeleteVar,
   onReverseReceipt,
+  onLoadMoreReceipts,
+  onVerifyReceipts,
   onAddPolicy,
   onRemovePolicy,
   onRestorePolicy,
@@ -238,7 +254,7 @@ export function SettingsPage({
   const [cliPath, setCliPath] = useState('');
   const [apiKey, setApiKey] = useState('');
   const [defaultMode, setDefaultMode] = useState<ApprovalMode>('ask');
-  const [osSandbox, setOsSandbox] = useState<'auto' | 'off'>('off');
+  const [osSandbox, setOsSandbox] = useState<'auto' | 'strict' | 'off'>('off');
   const [savedToast, setSavedToast] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [modelTesting, setModelTesting] = useState(false);
@@ -262,9 +278,15 @@ export function SettingsPage({
   const [voiceLanguage, setVoiceLanguage] = useState('auto');
   const [voiceApiKeySecret, setVoiceApiKeySecret] = useState('');
   const [voiceAutoSend, setVoiceAutoSend] = useState(false);
+  const [voiceAllowRemote, setVoiceAllowRemote] = useState(false);
   const [voiceTestState, setVoiceTestState] = useState<'idle' | 'recording' | 'transcribing'>('idle');
   const [voiceTestResult, setVoiceTestResult] = useState<string | null>(null);
   const testRecorderRef = useRef<ActiveRecording | null>(null);
+
+  // Dirty-tracking refs so background refreshes / theme toggles do not overwrite unsaved form inputs
+  const generalDirtyRef = useRef(false);
+  const voiceDirtyRef = useRef(false);
+  const lastWorkspaceRef = useRef<string | undefined>(undefined);
 
   // 1-Click Local Voice Model catalog & download progress
   const [voiceModels, setVoiceModels] = useState<VoiceModelStatusDto[]>([]);
@@ -280,12 +302,20 @@ export function SettingsPage({
   const [secValue, setSecValue] = useState('');
   const [secScope, setSecScope] = useState<'workspace' | 'global'>('workspace');
   const [secAllow, setSecAllow] = useState('workspace.bash');
+  const [editingSecretKey, setEditingSecretKey] = useState<string | null>(null);
+  const [editingSecretAllow, setEditingSecretAllow] = useState('');
+  const [confirmDeleteSecretKey, setConfirmDeleteSecretKey] = useState<string | null>(null);
+  const [confirmDeleteVarKey, setConfirmDeleteVarKey] = useState<string | null>(null);
   const [varName, setVarName] = useState('');
   const [varValue, setVarValue] = useState('');
   const [varScope, setVarScope] = useState<'workspace' | 'global'>('workspace');
 
-  // Receipt filter
+  // Receipt filter, chain verify, pagination & undo lock
   const [receiptQuery, setReceiptQuery] = useState('');
+  const [chainVerifyResult, setChainVerifyResult] = useState<ReceiptChainVerificationDto | null>(null);
+  const [verifyingChain, setVerifyingChain] = useState(false);
+  const [loadingMoreReceipts, setLoadingMoreReceipts] = useState(false);
+  const [undoingReceiptId, setUndoingReceiptId] = useState<string | null>(null);
 
   // Policies catalog filter & custom policy form state
   const [policyQuery, setPolicyQuery] = useState('');
@@ -303,15 +333,22 @@ export function SettingsPage({
 
   useEffect(() => {
     if (!settings) return;
-    setProvider(settings.config.provider ?? 'anthropic');
-    setModel(settings.config.model ?? '');
-    setBaseUrl(settings.config.baseUrl ?? '');
-    setCliPath(settings.config.cliPath ?? '');
-    setDefaultMode(settings.defaultMode ?? settings.config.approvalMode ?? 'ask');
-    setOsSandbox(settings.config.osSandbox ?? 'off');
+    if (lastWorkspaceRef.current !== settings.workspace) {
+      lastWorkspaceRef.current = settings.workspace;
+      generalDirtyRef.current = false;
+      voiceDirtyRef.current = false;
+    }
+    if (!generalDirtyRef.current) {
+      setProvider(settings.config.provider ?? 'anthropic');
+      setModel(settings.config.model ?? '');
+      setBaseUrl(settings.config.baseUrl ?? '');
+      setCliPath(settings.config.cliPath ?? '');
+      setDefaultMode(settings.defaultMode ?? settings.config.approvalMode ?? 'ask');
+      setOsSandbox(settings.config.osSandbox ?? 'off');
+    }
 
     const v = settings.config.voice;
-    if (v) {
+    if (v && !voiceDirtyRef.current) {
       setVoiceEngine(v.engine ?? 'local-http');
       setVoicePreset(v.preset ?? '');
       if (v.endpoint !== undefined) setVoiceEndpoint(v.endpoint);
@@ -322,6 +359,7 @@ export function SettingsPage({
       setVoiceLanguage(v.language ?? 'auto');
       setVoiceApiKeySecret(v.apiKeySecret ?? '');
       setVoiceAutoSend(Boolean(v.autoSend));
+      setVoiceAllowRemote(Boolean(v.allowRemoteEndpoint));
     }
   }, [settings]);
 
@@ -453,6 +491,7 @@ export function SettingsPage({
         approvalMode: defaultMode,
         osSandbox,
       });
+      generalDirtyRef.current = false;
       setApiKey('');
       flash('Model & general settings saved.');
     } catch (err) {
@@ -514,6 +553,7 @@ export function SettingsPage({
   };
 
   const applyVoicePreset = (p: VoicePreset) => {
+    voiceDirtyRef.current = true;
     setVoicePreset(p.id);
     setVoiceEngine(p.config.engine ?? 'local-http');
     if (p.config.endpoint !== undefined) setVoiceEndpoint(p.config.endpoint);
@@ -534,6 +574,7 @@ export function SettingsPage({
     language: voiceLanguage.trim() || 'auto',
     apiKeySecret: voiceApiKeySecret.trim() || undefined,
     autoSend: voiceAutoSend,
+    allowRemoteEndpoint: voiceAllowRemote,
   });
 
   const handleSaveVoice = async (e: React.FormEvent) => {
@@ -541,6 +582,7 @@ export function SettingsPage({
     setFormError(null);
     try {
       await onUpdateSettings({ voice: currentVoicePayload() });
+      voiceDirtyRef.current = false;
       flash('Voice & transcription settings saved.');
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'Failed to save voice settings');
@@ -827,6 +869,7 @@ export function SettingsPage({
                     <select
                       value={provider}
                       onChange={e => {
+                        generalDirtyRef.current = true;
                         const next = e.target.value as ProviderKind;
                         setProvider(next);
                         if (model && MODEL_PRESETS[provider].some(p => p.id === model) && !MODEL_PRESETS[next].some(p => p.id === model)) {
@@ -848,7 +891,10 @@ export function SettingsPage({
                     <span>Model ID <em className="muted">{isCliProvider ? '(optional — blank uses CLI default)' : ''}</em></span>
                     <input
                       value={model}
-                      onChange={e => setModel(e.target.value)}
+                      onChange={e => {
+                        generalDirtyRef.current = true;
+                        setModel(e.target.value);
+                      }}
                       placeholder={
                         provider === 'anthropic'
                           ? 'claude-opus-5-5'
@@ -870,7 +916,10 @@ export function SettingsPage({
                       type="button"
                       title={p.hint}
                       className={`chip-btn ${model === p.id ? 'active' : ''}`}
-                      onClick={() => setModel(p.id)}
+                      onClick={() => {
+                        generalDirtyRef.current = true;
+                        setModel(p.id);
+                      }}
                     >
                       {p.id}
                     </button>
@@ -902,7 +951,10 @@ export function SettingsPage({
                       <span>Custom CLI Binary Path <em className="muted">(optional — defaults to `{provider === 'claude-cli' ? 'claude' : 'codex'}` on PATH)</em></span>
                       <input
                         value={cliPath}
-                        onChange={e => setCliPath(e.target.value)}
+                        onChange={e => {
+                          generalDirtyRef.current = true;
+                          setCliPath(e.target.value);
+                        }}
                         placeholder={provider === 'claude-cli' ? '/usr/local/bin/claude' : '/usr/local/bin/codex'}
                       />
                     </label>
@@ -914,7 +966,10 @@ export function SettingsPage({
                       <input
                         type="password"
                         value={apiKey}
-                        onChange={e => setApiKey(e.target.value)}
+                        onChange={e => {
+                          generalDirtyRef.current = true;
+                          setApiKey(e.target.value);
+                        }}
                         placeholder={settings?.activeModelConfigured ? '•••••••• (already configured — enter to replace)' : 'sk-...'}
                       />
                     </label>
@@ -922,7 +977,10 @@ export function SettingsPage({
                       <span>Custom Base URL <em className="muted">(optional, e.g. Ollama / OpenRouter)</em></span>
                       <input
                         value={baseUrl}
-                        onChange={e => setBaseUrl(e.target.value)}
+                        onChange={e => {
+                          generalDirtyRef.current = true;
+                          setBaseUrl(e.target.value);
+                        }}
                         placeholder="https://api.openai.com/v1 or http://localhost:11434/v1"
                       />
                     </label>
@@ -932,7 +990,13 @@ export function SettingsPage({
                 <div className="form-row-2">
                   <label className="field">
                     <span>Default approval mode for new chats</span>
-                    <select value={defaultMode} onChange={e => setDefaultMode(e.target.value as ApprovalMode)}>
+                    <select
+                      value={defaultMode}
+                      onChange={e => {
+                        generalDirtyRef.current = true;
+                        setDefaultMode(e.target.value as ApprovalMode);
+                      }}
+                    >
                       {APPROVAL_MODES.map(m => (
                         <option key={m.id} value={m.id}>{m.label} — {m.tagline}</option>
                       ))}
@@ -940,9 +1004,16 @@ export function SettingsPage({
                   </label>
                   <label className="field">
                     <span>OS Process Sandbox</span>
-                    <select value={osSandbox} onChange={e => setOsSandbox(e.target.value as 'auto' | 'off')}>
+                    <select
+                      value={osSandbox}
+                      onChange={e => {
+                        generalDirtyRef.current = true;
+                        setOsSandbox(e.target.value as 'auto' | 'strict' | 'off');
+                      }}
+                    >
                       <option value="off">Off (env scrubbing &amp; workspace jail only)</option>
                       <option value="auto">Auto ({settings?.doctor.osSandbox ?? 'detect'})</option>
+                      <option value="strict">Strict (fail closed if OS sandbox unavailable)</option>
                     </select>
                   </label>
                 </div>
@@ -1009,14 +1080,24 @@ export function SettingsPage({
                         <button
                           type="button"
                           className={`btn ${provider === cli.id ? 'primary' : 'subtle'}`}
-                          onClick={() => {
-                            if (model && MODEL_PRESETS[provider].some(p => p.id === model) && !MODEL_PRESETS[cli.id].some(p => p.id === model)) {
-                              setModel('');
-                            }
+                          onClick={async () => {
+                            const nextModel =
+                              model && MODEL_PRESETS[provider].some(p => p.id === model) && !MODEL_PRESETS[cli.id].some(p => p.id === model)
+                                ? ''
+                                : model;
                             setProvider(cli.id);
+                            setModel(nextModel);
+                            setFormError(null);
+                            try {
+                              await onUpdateSettings({ provider: cli.id, model: nextModel, baseUrl: '' });
+                              generalDirtyRef.current = false;
+                              flash(`Switched provider to ${cli.label}.`);
+                            } catch (err) {
+                              setFormError(err instanceof Error ? err.message : `Failed to switch to ${cli.label}`);
+                            }
                           }}
                         >
-                          {provider === cli.id ? 'Selected' : 'Use CLI'}
+                          {provider === cli.id ? 'Active' : 'Use CLI'}
                         </button>
                       </div>
                     ))}
@@ -1034,9 +1115,13 @@ export function SettingsPage({
                     <button
                       type="button"
                       className={theme === 'dark' ? 'active' : ''}
-                      onClick={() => {
+                      onClick={async () => {
                         onChangeTheme('dark');
-                        void onUpdateSettings({ theme: 'dark' });
+                        try {
+                          await onUpdateSettings({ theme: 'dark' });
+                        } catch (err) {
+                          setFormError(err instanceof Error ? err.message : 'Failed to save theme preference');
+                        }
                       }}
                     >
                       <MoonIcon size={13} /> Dark
@@ -1044,9 +1129,13 @@ export function SettingsPage({
                     <button
                       type="button"
                       className={theme === 'light' ? 'active' : ''}
-                      onClick={() => {
+                      onClick={async () => {
                         onChangeTheme('light');
-                        void onUpdateSettings({ theme: 'light' });
+                        try {
+                          await onUpdateSettings({ theme: 'light' });
+                        } catch (err) {
+                          setFormError(err instanceof Error ? err.message : 'Failed to save theme preference');
+                        }
                       }}
                     >
                       <SunIcon size={13} /> Light
@@ -1253,7 +1342,13 @@ export function SettingsPage({
                 <div className="form-row-2">
                   <label className="field">
                     <span>Transcription Engine</span>
-                    <select value={voiceEngine} onChange={e => setVoiceEngine(e.target.value as VoiceEngineKind)}>
+                    <select
+                      value={voiceEngine}
+                      onChange={e => {
+                        voiceDirtyRef.current = true;
+                        setVoiceEngine(e.target.value as VoiceEngineKind);
+                      }}
+                    >
                       <option value="local-http">Local HTTP Server (Parakeet / Cohere / Whisper / Speaches)</option>
                       <option value="local-cli">Local CLI Binary (parakeet-mlx / whisper-cli / mlx_whisper)</option>
                       <option value="custom-cmd">Custom Local Command (any model script)</option>
@@ -1264,7 +1359,10 @@ export function SettingsPage({
                     <span>Language</span>
                     <input
                       value={voiceLanguage}
-                      onChange={e => setVoiceLanguage(e.target.value)}
+                      onChange={e => {
+                        voiceDirtyRef.current = true;
+                        setVoiceLanguage(e.target.value);
+                      }}
                       placeholder="auto, en, es, fr, de, ja..."
                     />
                   </label>
@@ -1274,10 +1372,13 @@ export function SettingsPage({
                   <>
                     <div className="form-row-2">
                       <label className="field">
-                        <span>Local Endpoint URL</span>
+                        <span>Endpoint URL</span>
                         <input
                           value={voiceEndpoint}
-                          onChange={e => setVoiceEndpoint(e.target.value)}
+                          onChange={e => {
+                            voiceDirtyRef.current = true;
+                            setVoiceEndpoint(e.target.value);
+                          }}
                           placeholder="http://127.0.0.1:8000/v1/audio/transcriptions"
                           required
                         />
@@ -1286,7 +1387,10 @@ export function SettingsPage({
                         <span>Model Name</span>
                         <input
                           value={voiceModel}
-                          onChange={e => setVoiceModel(e.target.value)}
+                          onChange={e => {
+                            voiceDirtyRef.current = true;
+                            setVoiceModel(e.target.value);
+                          }}
                           placeholder="nvidia/parakeet-tdt-0.6b-v2, whisper-1, cohere-transcribe"
                         />
                       </label>
@@ -1295,9 +1399,23 @@ export function SettingsPage({
                       <span>Optional Auth Secret Name <em className="muted">(from Secrets Vault, allow target <code>voice:transcribe</code>)</em></span>
                       <input
                         value={voiceApiKeySecret}
-                        onChange={e => setVoiceApiKeySecret(e.target.value)}
+                        onChange={e => {
+                          voiceDirtyRef.current = true;
+                          setVoiceApiKeySecret(e.target.value);
+                        }}
                         placeholder="Leave blank for unauthenticated local servers"
                       />
+                    </label>
+                    <label className="checkbox-row">
+                      <input
+                        type="checkbox"
+                        checked={voiceAllowRemote}
+                        onChange={e => {
+                          voiceDirtyRef.current = true;
+                          setVoiceAllowRemote(e.target.checked);
+                        }}
+                      />
+                      <span>Allow non-loopback HTTPS remote endpoint (required for remote STT servers)</span>
                     </label>
                   </>
                 )}
@@ -1308,7 +1426,10 @@ export function SettingsPage({
                       <span>CLI Binary</span>
                       <input
                         value={voiceBinary}
-                        onChange={e => setVoiceBinary(e.target.value)}
+                        onChange={e => {
+                          voiceDirtyRef.current = true;
+                          setVoiceBinary(e.target.value);
+                        }}
                         placeholder="parakeet-mlx, whisper-cli, mlx_whisper, or whisper"
                         required
                       />
@@ -1316,14 +1437,17 @@ export function SettingsPage({
                     <label className="field">
                       <span>Model ID or ggml Model Path <em className="muted">(optional)</em></span>
                       <input
-                        value={voiceBinary.includes('whisper-cli') ? voiceModelPath : voiceModel}
-                        onChange={e =>
-                          voiceBinary.includes('whisper-cli')
-                            ? setVoiceModelPath(e.target.value)
-                            : setVoiceModel(e.target.value)
-                        }
+                        value={isGgmlWhisperBinary(voiceBinary) ? voiceModelPath : voiceModel}
+                        onChange={e => {
+                          voiceDirtyRef.current = true;
+                          if (isGgmlWhisperBinary(voiceBinary)) {
+                            setVoiceModelPath(e.target.value);
+                          } else {
+                            setVoiceModel(e.target.value);
+                          }
+                        }}
                         placeholder={
-                          voiceBinary.includes('whisper-cli')
+                          isGgmlWhisperBinary(voiceBinary)
                             ? '/path/to/ggml-base.en.bin'
                             : 'mlx-community/parakeet-tdt-0.6b-v2'
                         }
@@ -1337,7 +1461,10 @@ export function SettingsPage({
                     <span>Command Template <em className="muted">(use <code>{'{file}'}</code> for recorded WAV path; executed without shell)</em></span>
                     <input
                       value={voiceCommand}
-                      onChange={e => setVoiceCommand(e.target.value)}
+                      onChange={e => {
+                        voiceDirtyRef.current = true;
+                        setVoiceCommand(e.target.value);
+                      }}
                       placeholder="python3 /path/to/transcribe.py {file}"
                       required
                     />
@@ -1349,7 +1476,10 @@ export function SettingsPage({
                     <input
                       type="checkbox"
                       checked={voiceAutoSend}
-                      onChange={e => setVoiceAutoSend(e.target.checked)}
+                      onChange={e => {
+                        voiceDirtyRef.current = true;
+                        setVoiceAutoSend(e.target.checked);
+                      }}
                     />
                     <span>Automatically send chat message after transcription</span>
                   </label>
@@ -1377,13 +1507,27 @@ export function SettingsPage({
                         {bin.available && (
                           <button
                             type="button"
-                            className="btn subtle"
-                            onClick={() => {
+                            className={`btn ${voiceEngine === 'local-cli' && voiceBinary === bin.binary ? 'primary' : 'subtle'}`}
+                            onClick={async () => {
+                              setFormError(null);
                               setVoiceEngine('local-cli');
                               setVoiceBinary(bin.binary);
+                              try {
+                                await onUpdateSettings({
+                                  voice: {
+                                    ...currentVoicePayload(),
+                                    engine: 'local-cli',
+                                    binaryPath: bin.binary,
+                                  },
+                                });
+                                voiceDirtyRef.current = false;
+                                flash(`Switched dictation to ${bin.label}.`);
+                              } catch (err) {
+                                setFormError(err instanceof Error ? err.message : `Failed to activate ${bin.label}`);
+                              }
                             }}
                           >
-                            Use
+                            {voiceEngine === 'local-cli' && voiceBinary === bin.binary ? 'Active' : 'Use'}
                           </button>
                         )}
                       </div>
@@ -1526,27 +1670,110 @@ export function SettingsPage({
                 </form>
               </div>
 
-              {secrets.map(s => (
-                <div key={`${s.scope}:${s.name}`} className="rule-card">
-                  <div className="rule-card-body">
-                    <div className="rule-card-title mono">{s.name}</div>
-                    <div className="rule-card-meta">
-                      <span className="badge">{s.scope}</span>
-                      <span className="badge allow mono">{s.hint}</span>
-                      <span className="muted-tiny">
-                        Targets: {s.allow.length > 0 ? s.allow.join(', ') : 'provider-only'}
-                      </span>
+              {secrets.map(s => {
+                const secKey = `${s.scope}:${s.name}`;
+                const isEditingTargets = editingSecretKey === secKey;
+                return (
+                  <div key={secKey} className="rule-card">
+                    <div className="rule-card-body">
+                      <div className="rule-card-title mono">{s.name}</div>
+                      <div className="rule-card-meta">
+                        <span className="badge">{s.scope}</span>
+                        <span className="badge allow mono">{s.hint}</span>
+                        {!isEditingTargets && (
+                          <span className="muted-tiny">
+                            Targets: {s.allow.length > 0 ? s.allow.join(', ') : 'provider-only'}
+                          </span>
+                        )}
+                      </div>
+                      {isEditingTargets && (
+                        <div className="row-actions" style={{ marginTop: '6px' }}>
+                          <input
+                            value={editingSecretAllow}
+                            onChange={e => setEditingSecretAllow(e.target.value)}
+                            placeholder="workspace.bash, mcp:github (blank = provider-only)"
+                            style={{ flex: 1 }}
+                          />
+                          <button
+                            type="button"
+                            className="btn primary tiny"
+                            onClick={async () => {
+                              if (!onUpdateSecretTargets) return;
+                              setFormError(null);
+                              try {
+                                const allow = editingSecretAllow.split(',').map(x => x.trim()).filter(Boolean);
+                                await onUpdateSecretTargets(s.name, allow, s.scope);
+                                setEditingSecretKey(null);
+                                flash(`Updated targets for "${s.name}".`);
+                              } catch (err) {
+                                setFormError(err instanceof Error ? err.message : 'Failed to update secret targets');
+                              }
+                            }}
+                          >
+                            Save
+                          </button>
+                          <button
+                            type="button"
+                            className="btn subtle tiny"
+                            onClick={() => setEditingSecretKey(null)}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                    <div className="row-actions">
+                      {onUpdateSecretTargets && !isEditingTargets && (
+                        <button
+                          type="button"
+                          className="btn subtle"
+                          onClick={() => {
+                            setEditingSecretKey(secKey);
+                            setEditingSecretAllow(s.allow.join(', '));
+                          }}
+                        >
+                          <EditIcon size={13} /> Targets
+                        </button>
+                      )}
+                      {confirmDeleteSecretKey === secKey ? (
+                        <>
+                          <button
+                            type="button"
+                            className="btn danger tiny"
+                            onClick={async () => {
+                              setFormError(null);
+                              try {
+                                await onDeleteSecret(s.name, s.scope);
+                                setConfirmDeleteSecretKey(null);
+                                flash(`Deleted secret "${s.name}".`);
+                              } catch (err) {
+                                setFormError(err instanceof Error ? err.message : `Failed to delete secret "${s.name}"`);
+                              }
+                            }}
+                          >
+                            Confirm
+                          </button>
+                          <button
+                            type="button"
+                            className="btn subtle tiny"
+                            onClick={() => setConfirmDeleteSecretKey(null)}
+                          >
+                            Cancel
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn danger-outline"
+                          onClick={() => setConfirmDeleteSecretKey(secKey)}
+                        >
+                          <TrashIcon size={13} /> Delete
+                        </button>
+                      )}
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    className="btn danger-outline"
-                    onClick={() => void onDeleteSecret(s.name, s.scope)}
-                  >
-                    <TrashIcon size={13} /> Delete
-                  </button>
-                </div>
-              ))}
+                );
+              })}
 
               <div className="panel-card form-stack">
                 <div className="panel-card-header">
@@ -1579,24 +1806,57 @@ export function SettingsPage({
                 </form>
               </div>
 
-              {vars.map(v => (
-                <div key={`${v.scope}:${v.name}`} className="rule-card">
-                  <div className="rule-card-body">
-                    <div className="rule-card-title mono">{v.name}</div>
-                    <div className="rule-card-meta">
-                      <span className="badge">{v.scope}</span>
-                      <span className="mono">{v.value}</span>
+              {vars.map(v => {
+                const varKey = `${v.scope}:${v.name}`;
+                return (
+                  <div key={varKey} className="rule-card">
+                    <div className="rule-card-body">
+                      <div className="rule-card-title mono">{v.name}</div>
+                      <div className="rule-card-meta">
+                        <span className="badge">{v.scope}</span>
+                        <span className="mono">{v.value}</span>
+                      </div>
+                    </div>
+                    <div className="row-actions">
+                      {confirmDeleteVarKey === varKey ? (
+                        <>
+                          <button
+                            type="button"
+                            className="btn danger tiny"
+                            onClick={async () => {
+                              setFormError(null);
+                              try {
+                                await onDeleteVar(v.name, v.scope);
+                                setConfirmDeleteVarKey(null);
+                                flash(`Deleted variable "${v.name}".`);
+                              } catch (err) {
+                                setFormError(err instanceof Error ? err.message : `Failed to delete variable "${v.name}"`);
+                              }
+                            }}
+                          >
+                            Confirm
+                          </button>
+                          <button
+                            type="button"
+                            className="btn subtle tiny"
+                            onClick={() => setConfirmDeleteVarKey(null)}
+                          >
+                            Cancel
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn danger-outline"
+                          onClick={() => setConfirmDeleteVarKey(varKey)}
+                        >
+                          <TrashIcon size={13} /> Delete
+                        </button>
+                      )}
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    className="btn danger-outline"
-                    onClick={() => void onDeleteVar(v.name, v.scope)}
-                  >
-                    <TrashIcon size={13} /> Delete
-                  </button>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
 
@@ -1609,36 +1869,115 @@ export function SettingsPage({
                   onChange={e => setReceiptQuery(e.target.value)}
                   placeholder="Filter receipts by capability, status, or reason…"
                 />
-                <span className="muted-tiny">{filteredReceipts.length} receipt(s)</span>
+                <span className="muted-tiny">
+                  {filteredReceipts.length}
+                  {receiptsTotal && receiptsTotal > receipts.length ? ` of ${receiptsTotal}` : ''} receipt(s)
+                </span>
+                <div className="row-actions">
+                  {onVerifyReceipts && (
+                    <button
+                      type="button"
+                      className="btn subtle"
+                      disabled={verifyingChain}
+                      onClick={async () => {
+                        setFormError(null);
+                        setVerifyingChain(true);
+                        try {
+                          const res = await onVerifyReceipts();
+                          setChainVerifyResult(res);
+                        } catch (err) {
+                          setFormError(err instanceof Error ? err.message : 'Failed to verify receipt chain');
+                        } finally {
+                          setVerifyingChain(false);
+                        }
+                      }}
+                    >
+                      <ShieldIcon size={13} /> {verifyingChain ? 'Verifying…' : 'Verify Chain'}
+                    </button>
+                  )}
+                  <a className="btn subtle" href="/api/receipts/export?format=json" download="grantbound-receipts.json">
+                    Export JSON
+                  </a>
+                  <a className="btn subtle" href="/api/receipts/export?format=csv" download="grantbound-receipts.csv">
+                    Export CSV
+                  </a>
+                </div>
               </div>
+
+              {chainVerifyResult && (
+                <div className={chainVerifyResult.valid ? 'callout-info' : 'alert-error'} role="status">
+                  <ShieldIcon size={15} />
+                  <div>
+                    <strong>
+                      {chainVerifyResult.valid
+                        ? `Receipt hash chain verified (${chainVerifyResult.count} receipt${chainVerifyResult.count === 1 ? '' : 's'})`
+                        : `Receipt hash chain integrity failed${chainVerifyResult.brokenAt !== undefined ? ` at index ${chainVerifyResult.brokenAt}` : ''}`}
+                    </strong>
+                    {chainVerifyResult.reason && <p>{chainVerifyResult.reason}</p>}
+                  </div>
+                </div>
+              )}
 
               {filteredReceipts.length === 0 ? (
                 <div className="empty-card">No Grantbound execution receipts recorded yet.</div>
               ) : (
-                filteredReceipts.map(rec => (
-                  <div key={rec.id} className="rule-card">
-                    <div className="rule-card-body">
-                      <div className="rule-card-title">
-                        {formatCapabilityLabel(rec.capability)}{' '}
-                        <span className="muted-tiny mono">({rec.capability})</span>
+                <>
+                  {filteredReceipts.map(rec => (
+                    <div key={rec.id} className="rule-card">
+                      <div className="rule-card-body">
+                        <div className="rule-card-title">
+                          {formatCapabilityLabel(rec.capability)}{' '}
+                          <span className="muted-tiny mono">({rec.capability})</span>
+                        </div>
+                        <div className="rule-card-meta">
+                          <span className={`badge ${rec.status === 'succeeded' ? 'allow' : 'danger'}`}>{rec.status}</span>
+                          <span className="badge mono">{rec.decision.reasonCode}</span>
+                          <span className="muted-tiny">
+                            actor={rec.actor.id}
+                            {rec.approvedBy ? ` · approvedBy=${rec.approvedBy}` : ''}
+                            {' · '}{formatRelativeTime(rec.createdAt)}
+                          </span>
+                        </div>
                       </div>
-                      <div className="rule-card-meta">
-                        <span className={`badge ${rec.status === 'succeeded' ? 'allow' : 'danger'}`}>{rec.status}</span>
-                        <span className="badge mono">{rec.decision.reasonCode}</span>
-                        <span className="muted-tiny">
-                          actor={rec.actor.id}
-                          {rec.approvedBy ? ` · approvedBy=${rec.approvedBy}` : ''}
-                          {' · '}{formatRelativeTime(rec.createdAt)}
-                        </span>
-                      </div>
+                      {rec.reversibleBy && rec.status === 'succeeded' && (
+                        <button
+                          type="button"
+                          className="btn subtle"
+                          disabled={Boolean(undoingReceiptId)}
+                          onClick={async () => {
+                            setUndoingReceiptId(rec.id);
+                            try {
+                              await onReverseReceipt(rec.id);
+                            } finally {
+                              setUndoingReceiptId(null);
+                            }
+                          }}
+                        >
+                          <UndoIcon size={13} /> {undoingReceiptId === rec.id ? 'Undoing…' : 'Undo'}
+                        </button>
+                      )}
                     </div>
-                    {rec.reversibleBy && rec.status === 'succeeded' && (
-                      <button type="button" className="btn subtle" onClick={() => void onReverseReceipt(rec.id)}>
-                        <UndoIcon size={13} /> Undo
+                  ))}
+                  {receiptsHasMore && onLoadMoreReceipts && (
+                    <div style={{ display: 'flex', justifyContent: 'center', padding: '8px 0' }}>
+                      <button
+                        type="button"
+                        className="btn subtle"
+                        disabled={loadingMoreReceipts}
+                        onClick={async () => {
+                          setLoadingMoreReceipts(true);
+                          try {
+                            await onLoadMoreReceipts();
+                          } finally {
+                            setLoadingMoreReceipts(false);
+                          }
+                        }}
+                      >
+                        {loadingMoreReceipts ? 'Loading older receipts…' : `Load older receipts (${receipts.length} of ${receiptsTotal ?? '?'})`}
                       </button>
-                    )}
-                  </div>
-                ))
+                    </div>
+                  )}
+                </>
               )}
             </div>
           )}
@@ -1655,7 +1994,19 @@ export function SettingsPage({
                         <div className="rule-card-title mono">{g.from.id} → {g.to.id}</div>
                         <div className="muted-tiny">{g.capability} · ops: {g.operations.join(', ')}</div>
                       </div>
-                      <button type="button" className="btn danger-outline" onClick={() => void onRevokeDelegation(g.id)}>
+                      <button
+                        type="button"
+                        className="btn danger-outline"
+                        onClick={async () => {
+                          setFormError(null);
+                          try {
+                            await onRevokeDelegation(g.id);
+                            flash(`Revoked delegation ${g.id}.`);
+                          } catch (err) {
+                            setFormError(err instanceof Error ? err.message : 'Failed to revoke delegation');
+                          }
+                        }}
+                      >
                         Revoke
                       </button>
                     </div>
@@ -1751,9 +2102,10 @@ export function SettingsPage({
                         />
                       </label>
                       <label className="field">
-                        <span>Priority <em className="muted">(higher wins; external-input guardrail is 50)</em></span>
+                        <span>Priority <em className="muted">(max 40; Priority-50 guardrails are locked)</em></span>
                         <input
                           type="number"
+                          max={40}
                           value={newPolPriority}
                           onChange={e => setNewPolPriority(e.target.value)}
                           required
@@ -1851,6 +2203,11 @@ export function SettingsPage({
                         ? `type:${p.principal.type}`
                         : 'any';
                   const isBusy = busyPolicyId === entry.id || busyPolicyId === '__restore_defaults__';
+                  const isProtected = Boolean(
+                    entry.protected
+                    || entry.id.startsWith('external-input-guard-')
+                    || entry.id.endsWith('-owner-all'),
+                  );
                   return (
                     <div
                       key={entry.id}
@@ -1867,6 +2224,7 @@ export function SettingsPage({
                           <span className={`badge mono ${p.effect === 'deny' ? 'danger' : ''}`}>
                             {p.effect} · P{p.priority}
                           </span>
+                          {isProtected && <span className="badge warn">System locked</span>}
                         </div>
                         <div className="muted-tiny">{entry.description}</div>
                         <div className="rule-card-meta">
@@ -1881,20 +2239,31 @@ export function SettingsPage({
                           )}
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        className={`btn ${entry.active ? 'subtle' : 'primary'}`}
-                        disabled={isBusy}
-                        onClick={() => void handleTogglePolicy(entry)}
-                      >
-                        {entry.active ? (
-                          'Remove'
-                        ) : (
-                          <>
-                            <PlusIcon size={13} /> Add
-                          </>
-                        )}
-                      </button>
+                      {isProtected ? (
+                        <button
+                          type="button"
+                          className="btn subtle"
+                          disabled
+                          title="System guardrails and owner policies are immutable and cannot be removed"
+                        >
+                          <ShieldIcon size={13} /> Protected
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className={`btn ${entry.active ? 'subtle' : 'primary'}`}
+                          disabled={isBusy}
+                          onClick={() => void handleTogglePolicy(entry)}
+                        >
+                          {entry.active ? (
+                            'Remove'
+                          ) : (
+                            <>
+                              <PlusIcon size={13} /> Add
+                            </>
+                          )}
+                        </button>
+                      )}
                     </div>
                   );
                 })

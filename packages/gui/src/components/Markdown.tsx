@@ -1,57 +1,141 @@
 import React, { useState } from 'react';
 import { CopyIcon } from './Icons';
 
-function renderInline(text: string): React.ReactNode[] {
+/**
+ * Find the matching closing parenthesis for a Markdown link URL, supporting
+ * one level of balanced parentheses such as Wikipedia URLs.
+ */
+function findMatchingParen(text: string, openIdx: number): number {
+  let depth = 0;
+  for (let i = openIdx; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '(') depth++;
+    else if (ch === ')') {
+      depth--;
+      if (depth === 0) return i;
+    } else if (ch === ' ' || ch === '\n') {
+      return -1;
+    }
+  }
+  return -1;
+}
+
+export function renderInline(text: string): React.ReactNode[] {
   const nodes: React.ReactNode[] = [];
-  const regex = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|\[([^\]]+)\]\((https?:\/\/[^)]+)\))/g;
-  let lastIndex = 0;
-  let match: RegExpExecArray | null;
+  const tokenRegex = /(`[^`]+`|\*\*[^*]+\*\*|~~[^~]+~~|\*[^*]+\*|\[([^\]]+)\]\()/g;
+  let cursor = 0;
   let key = 0;
-  while ((match = regex.exec(text)) !== null) {
-    if (match.index > lastIndex) {
-      nodes.push(text.slice(lastIndex, match.index));
+
+  while (cursor < text.length) {
+    tokenRegex.lastIndex = cursor;
+    const match = tokenRegex.exec(text);
+    if (!match) {
+      nodes.push(text.slice(cursor));
+      break;
+    }
+    if (match.index > cursor) {
+      nodes.push(text.slice(cursor, match.index));
     }
     const token = match[0];
     if (token.startsWith('`')) {
       nodes.push(<code key={key++} className="inline-code">{token.slice(1, -1)}</code>);
+      cursor = match.index + token.length;
     } else if (token.startsWith('**')) {
       nodes.push(<strong key={key++}>{token.slice(2, -2)}</strong>);
+      cursor = match.index + token.length;
+    } else if (token.startsWith('~~')) {
+      nodes.push(<del key={key++}>{token.slice(2, -2)}</del>);
+      cursor = match.index + token.length;
     } else if (token.startsWith('*')) {
       nodes.push(<em key={key++}>{token.slice(1, -1)}</em>);
-    } else if (match[2] && match[3]) {
-      nodes.push(
-        <a key={key++} href={match[3]} target="_blank" rel="noreferrer" className="md-link">
-          {match[2]}
-        </a>,
-      );
+      cursor = match.index + token.length;
+    } else if (match[2] !== undefined) {
+      const openParenIdx = match.index + token.length - 1;
+      const closeParenIdx = findMatchingParen(text, openParenIdx);
+      const url = closeParenIdx > openParenIdx ? text.slice(openParenIdx + 1, closeParenIdx) : '';
+      if (url && /^https?:\/\//i.test(url)) {
+        nodes.push(
+          <a key={key++} href={url} target="_blank" rel="noreferrer" className="md-link">
+            {match[2]}
+          </a>,
+        );
+        cursor = closeParenIdx + 1;
+      } else {
+        nodes.push(token);
+        cursor = match.index + token.length;
+      }
+    } else {
+      nodes.push(token);
+      cursor = match.index + token.length;
     }
-    lastIndex = match.index + token.length;
   }
-  if (lastIndex < text.length) {
-    nodes.push(text.slice(lastIndex));
-  }
+
   return nodes;
 }
 
 function CodeBlock({ lang, code }: { lang: string; code: string }) {
-  const [copied, setCopied] = useState(false);
+  const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
   const handleCopy = () => {
-    void navigator.clipboard?.writeText(code).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    });
+    const finish = (ok: boolean) => {
+      setCopyState(ok ? 'copied' : 'failed');
+      window.setTimeout(() => setCopyState('idle'), 1500);
+    };
+    if (navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(code).then(
+        () => finish(true),
+        () => finish(false),
+      );
+      return;
+    }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = code;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      finish(ok);
+    } catch {
+      finish(false);
+    }
   };
   return (
     <div className="code-block">
       <div className="code-block-header">
         <span>{lang || 'code'}</span>
         <button type="button" className="icon-text-btn" onClick={handleCopy}>
-          <CopyIcon size={12} /> {copied ? 'Copied' : 'Copy'}
+          <CopyIcon size={12} /> {copyState === 'copied' ? 'Copied' : copyState === 'failed' ? 'Copy failed' : 'Copy'}
         </button>
       </div>
       <pre className="code"><code>{code}</code></pre>
     </div>
   );
+}
+
+function parseTableRow(line: string): string[] {
+  const trimmed = line.trim().replace(/^\|/, '').replace(/\|$/, '');
+  return trimmed.split('|').map(cell => cell.trim());
+}
+
+function isTableSeparator(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed.includes('-')) return false;
+  const cells = parseTableRow(trimmed);
+  return cells.length > 0 && cells.every(c => /^:?-{2,}:?$/.test(c));
+}
+
+function isBlockStarter(line: string, nextLine?: string): boolean {
+  if (!line.trim()) return true;
+  if (line.trimStart().startsWith('```')) return true;
+  if (/^#{1,6}\s+/.test(line)) return true;
+  if (/^\s*([-*_])\1\1+\s*$/.test(line)) return true;
+  if (/^\s*>\s?/.test(line)) return true;
+  if (/^\s*[-*+]\s+/.test(line)) return true;
+  if (/^\s*\d+\.\s+/.test(line)) return true;
+  if (line.includes('|') && nextLine !== undefined && isTableSeparator(nextLine)) return true;
+  return false;
 }
 
 export const MarkdownContent = React.memo(function MarkdownContent({ text }: { text: string }) {
@@ -62,6 +146,7 @@ export const MarkdownContent = React.memo(function MarkdownContent({ text }: { t
 
   while (i < lines.length) {
     const line = lines[i]!;
+
     // Fenced code block
     if (line.trimStart().startsWith('```')) {
       const lang = line.trimStart().slice(3).trim();
@@ -82,23 +167,87 @@ export const MarkdownContent = React.memo(function MarkdownContent({ text }: { t
       continue;
     }
 
-    // Headings
-    const hMatch = line.match(/^(#{1,3})\s+(.+)$/);
+    // Horizontal rule
+    if (/^\s*([-*_])\1\1+\s*$/.test(line)) {
+      blocks.push(<hr key={key++} className="md-hr" />);
+      i++;
+      continue;
+    }
+
+    // Headings (h1-h6)
+    const hMatch = line.match(/^(#{1,6})\s+(.+)$/);
     if (hMatch) {
       const level = hMatch[1]!.length;
       const content = renderInline(hMatch[2]!);
       if (level === 1) blocks.push(<h3 key={key++} className="md-h1">{content}</h3>);
       else if (level === 2) blocks.push(<h4 key={key++} className="md-h2">{content}</h4>);
-      else blocks.push(<h5 key={key++} className="md-h3">{content}</h5>);
+      else if (level === 3) blocks.push(<h5 key={key++} className="md-h3">{content}</h5>);
+      else blocks.push(<h6 key={key++} className="md-h4">{content}</h6>);
       i++;
       continue;
     }
 
-    // Bullet list
-    if (/^\s*[-*]\s+/.test(line)) {
+    // GFM Table
+    if (line.includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1]!)) {
+      const headers = parseTableRow(line);
+      i += 2;
+      const rows: string[][] = [];
+      while (i < lines.length && lines[i]!.trim() && lines[i]!.includes('|')) {
+        rows.push(parseTableRow(lines[i]!));
+        i++;
+      }
+      blocks.push(
+        <div key={key++} className="table-scroll md-table-wrap">
+          <table className="data-table md-table">
+            <thead>
+              <tr>
+                {headers.map((h, hIdx) => (
+                  <th key={hIdx}>{renderInline(h)}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row, rIdx) => (
+                <tr key={rIdx}>
+                  {headers.map((_, cIdx) => (
+                    <td key={cIdx}>{renderInline(row[cIdx] ?? '')}</td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>,
+      );
+      continue;
+    }
+
+    // Blockquote
+    if (/^\s*>\s?/.test(line)) {
+      const quoteLines: string[] = [];
+      while (i < lines.length && /^\s*>\s?/.test(lines[i]!)) {
+        quoteLines.push(lines[i]!.replace(/^\s*>\s?/, ''));
+        i++;
+      }
+      blocks.push(
+        <blockquote key={key++} className="md-blockquote">
+          <MarkdownContent text={quoteLines.join('\n')} />
+        </blockquote>,
+      );
+      continue;
+    }
+
+    // Bullet list (preserves indentation depth for nested items)
+    if (/^\s*[-*+]\s+/.test(line)) {
       const items: React.ReactNode[] = [];
-      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i]!)) {
-        items.push(<li key={items.length}>{renderInline(lines[i]!.replace(/^\s*[-*]\s+/, ''))}</li>);
+      while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i]!)) {
+        const rawLine = lines[i]!;
+        const indentMatch = rawLine.match(/^(\s*)/);
+        const depth = Math.min(3, Math.floor((indentMatch?.[1]?.length ?? 0) / 2));
+        items.push(
+          <li key={items.length} style={depth > 0 ? { marginLeft: `${depth * 18}px` } : undefined}>
+            {renderInline(rawLine.replace(/^\s*[-*+]\s+/, ''))}
+          </li>,
+        );
         i++;
       }
       blocks.push(<ul key={key++} className="md-list">{items}</ul>);
@@ -109,7 +258,14 @@ export const MarkdownContent = React.memo(function MarkdownContent({ text }: { t
     if (/^\s*\d+\.\s+/.test(line)) {
       const items: React.ReactNode[] = [];
       while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i]!)) {
-        items.push(<li key={items.length}>{renderInline(lines[i]!.replace(/^\s*\d+\.\s+/, ''))}</li>);
+        const rawLine = lines[i]!;
+        const indentMatch = rawLine.match(/^(\s*)/);
+        const depth = Math.min(3, Math.floor((indentMatch?.[1]?.length ?? 0) / 2));
+        items.push(
+          <li key={items.length} style={depth > 0 ? { marginLeft: `${depth * 18}px` } : undefined}>
+            {renderInline(rawLine.replace(/^\s*\d+\.\s+/, ''))}
+          </li>,
+        );
         i++;
       }
       blocks.push(<ol key={key++} className="md-list">{items}</ol>);
@@ -118,14 +274,11 @@ export const MarkdownContent = React.memo(function MarkdownContent({ text }: { t
 
     // Paragraph (collect contiguous plain lines)
     const paraLines: string[] = [];
-    while (
-      i < lines.length
-      && lines[i]!.trim()
-      && !lines[i]!.trimStart().startsWith('```')
-      && !/^#{1,3}\s+/.test(lines[i]!)
-      && !/^\s*[-*]\s+/.test(lines[i]!)
-      && !/^\s*\d+\.\s+/.test(lines[i]!)
-    ) {
+    while (i < lines.length && !isBlockStarter(lines[i]!, lines[i + 1])) {
+      paraLines.push(lines[i]!);
+      i++;
+    }
+    if (paraLines.length === 0) {
       paraLines.push(lines[i]!);
       i++;
     }

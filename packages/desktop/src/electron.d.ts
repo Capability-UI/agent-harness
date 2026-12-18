@@ -1,13 +1,31 @@
 // Minimal ambient Electron type declarations so packages/desktop compiles & type-checks
 // without requiring the ~100MB Electron binary in headless/CI environments.
 declare module 'electron' {
+  export interface NavigationEvent {
+    preventDefault(): void;
+  }
   export interface App {
+    name: string;
     isPackaged: boolean;
     dock?: { setIcon(image: string): void };
     whenReady(): Promise<void>;
     quit(): void;
+    exit(exitCode?: number): void;
+    on(event: 'before-quit', listener: (event: NavigationEvent) => void): this;
     on(event: string, listener: (...args: unknown[]) => void): this;
   }
+  export interface MenuItemConstructorOptions {
+    label?: string;
+    role?: string;
+    type?: 'normal' | 'separator' | 'submenu' | 'checkbox' | 'radio';
+    accelerator?: string;
+    click?: () => void;
+    submenu?: MenuItemConstructorOptions[];
+  }
+  export const Menu: {
+    buildFromTemplate(template: MenuItemConstructorOptions[]): unknown;
+    setApplicationMenu(menu: unknown): void;
+  };
   export interface BrowserWindowOptions {
     width?: number;
     height?: number;
@@ -23,9 +41,6 @@ declare module 'electron' {
       sandbox?: boolean;
     };
   }
-  export interface NavigationEvent {
-    preventDefault(): void;
-  }
   export interface WebContents {
     getURL(): string;
     on(event: 'will-navigate', listener: (event: NavigationEvent, url: string) => void): this;
@@ -37,6 +52,9 @@ declare module 'electron' {
     readonly webContents: WebContents;
     loadURL(url: string): Promise<void>;
     isFocused(): boolean;
+    isMinimized(): boolean;
+    restore(): void;
+    show(): void;
     focus(): void;
     on(event: string, listener: (...args: unknown[]) => void): this;
     static getAllWindows(): BrowserWindow[];

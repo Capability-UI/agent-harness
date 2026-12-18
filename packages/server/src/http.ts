@@ -521,7 +521,7 @@ export async function startHarnessServer(
           200,
           {
             ok: true,
-            ...(isAuthed ? { workspace: controller.workspace.root } : {}),
+            ...(isAuthed ? { workspace: controller.workspace.root, runningSessionIds: controller.listRunningSessions() } : {}),
             mode: controller.getMode(),
             policyVersion: controller.grantbound.policy.version(),
             authRequired: Boolean(authToken),
@@ -535,6 +535,31 @@ export async function startHarnessServer(
       // Optional Bearer / HttpOnly cookie authentication on all non-health API and MCP endpoints
       if (authToken && !requestAuthorized(req, authToken)) {
         sendJson(req, res, 401, { error: 'unauthorized' }, allowedOrigins);
+        return;
+      }
+
+      // Read-only workspace file browser (excludes .harness, .git, node_modules, symlinks)
+      if (method === 'GET' && path === '/api/workspace/files') {
+        const dir = urlObj.searchParams.get('dir') ?? '';
+        try {
+          const listing = await controller.listWorkspaceFiles(dir);
+          sendJson(req, res, 200, listing, allowedOrigins);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Unable to list workspace files';
+          sendJson(req, res, msg === 'WORKSPACE_INTERNAL_PATH_DENIED' ? 403 : 400, { error: msg }, allowedOrigins);
+        }
+        return;
+      }
+      if (method === 'GET' && path === '/api/workspace/file') {
+        const filePath = urlObj.searchParams.get('path') ?? '';
+        try {
+          const file = await controller.readWorkspaceFile(filePath);
+          sendJson(req, res, 200, file, allowedOrigins);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Unable to read file';
+          const status = msg === 'WORKSPACE_INTERNAL_PATH_DENIED' ? 403 : msg === 'BINARY_FILE_NOT_SUPPORTED' ? 415 : 400;
+          sendJson(req, res, status, { error: msg }, allowedOrigins);
+        }
         return;
       }
 
@@ -700,6 +725,7 @@ export async function startHarnessServer(
             workspace: controller.workspace.root,
             mode: controller.getMode(filterSessionId),
             policyVersion: controller.grantbound.policy.version(),
+            runningSessionIds: controller.listRunningSessions(),
           })}\n\n`,
         );
         const client: SseClient = { res, filterSessionId };
@@ -1088,7 +1114,7 @@ export async function startHarnessServer(
             cliPath: typeof body.cliPath === 'string' ? body.cliPath : undefined,
             apiKey: typeof body.apiKey === 'string' ? body.apiKey : undefined,
             approvalMode: typeof body.approvalMode === 'string' ? (body.approvalMode as ApprovalMode) : undefined,
-            osSandbox: body.osSandbox === 'auto' || body.osSandbox === 'off' ? body.osSandbox : undefined,
+            osSandbox: body.osSandbox === 'auto' || body.osSandbox === 'strict' || body.osSandbox === 'off' ? body.osSandbox : undefined,
             theme: body.theme === 'dark' || body.theme === 'light' ? body.theme : undefined,
             voice,
           });
@@ -1203,6 +1229,50 @@ export async function startHarnessServer(
       }
 
       // Receipts & Reversal (Undo)
+      if (method === 'GET' && path === '/api/receipts/verify') {
+        const result = controller.verifyReceipts();
+        sendJson(req, res, 200, { ...result, count: controller.listReceipts().length }, allowedOrigins);
+        return;
+      }
+      if (method === 'GET' && path === '/api/receipts/export') {
+        const format = (urlObj.searchParams.get('format') ?? 'json').toLowerCase();
+        const all = controller.listReceipts();
+        if (format === 'csv') {
+          const safeCsvCell = (raw: unknown): string => {
+            const s = String(raw ?? '');
+            const neutralized = /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
+            return `"${neutralized.replace(/"/g, '""')}"`;
+          };
+          const header = ['id', 'createdAt', 'capability', 'operation', 'status', 'actor', 'approvedBy', 'reasonCode', 'eventHash', 'reversibleBy', 'reversedAt'].join(',');
+          const rows = all.map(r => [
+            safeCsvCell(r.id),
+            safeCsvCell(r.createdAt),
+            safeCsvCell(r.capability),
+            safeCsvCell(r.operation ?? ''),
+            safeCsvCell(r.status),
+            safeCsvCell(r.actor?.id ?? ''),
+            safeCsvCell(r.approvedBy ?? ''),
+            safeCsvCell(r.decision?.reasonCode ?? ''),
+            safeCsvCell(r.eventHash ?? ''),
+            safeCsvCell(r.reversibleBy ?? ''),
+            safeCsvCell(r.reversedAt ?? ''),
+          ].join(','));
+          setCors(req, res, allowedOrigins);
+          res.writeHead(200, {
+            'content-type': 'text/csv; charset=utf-8',
+            'content-disposition': 'attachment; filename="grantbound-receipts.csv"',
+          });
+          res.end([header, ...rows].join('\n'));
+          return;
+        }
+        setCors(req, res, allowedOrigins);
+        res.writeHead(200, {
+          'content-type': 'application/json; charset=utf-8',
+          'content-disposition': 'attachment; filename="grantbound-receipts.json"',
+        });
+        res.end(JSON.stringify({ exportedAt: new Date().toISOString(), count: all.length, receipts: all }, null, 2));
+        return;
+      }
       if (method === 'GET' && path === '/api/receipts') {
         const all = controller.listReceipts();
         const rawLimit = urlObj.searchParams.get('limit');
@@ -1232,7 +1302,7 @@ export async function startHarnessServer(
         return;
       }
 
-      // Resources, Delegations, Subagents, Views, Actions
+      // Resources, Delegations, Subagents, Skills, Views, Actions
       if (method === 'GET' && path === '/api/resources') {
         sendJson(req, res, 200, { resources: controller.listResources() }, allowedOrigins);
         return;
@@ -1251,8 +1321,103 @@ export async function startHarnessServer(
         sendJson(req, res, 200, { subagents: await controller.listSubagents() }, allowedOrigins);
         return;
       }
+      if (method === 'POST' && path === '/api/subagents') {
+        const body = await readJsonBody(req);
+        const name = typeof body.name === 'string' ? body.name.trim() : '';
+        const promptText = typeof body.promptText === 'string' ? body.promptText : '';
+        if (!name || !promptText.trim()) {
+          sendJson(req, res, 400, { error: 'name and promptText are required' }, allowedOrigins);
+          return;
+        }
+        const allow = Array.isArray(body.allow)
+          ? body.allow.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map(x => x.trim())
+          : undefined;
+        try {
+          const subagent = await controller.createOrUpdateSubagent({
+            name,
+            promptText,
+            allow,
+            displayName: typeof body.displayName === 'string' && body.displayName.trim() ? body.displayName.trim() : undefined,
+            model: typeof body.model === 'string' && body.model.trim() ? body.model.trim() : undefined,
+          });
+          sendJson(req, res, 201, { subagent }, allowedOrigins);
+        } catch (err) {
+          sendJson(req, res, 400, { error: err instanceof Error ? err.message : 'invalid subagent' }, allowedOrigins);
+        }
+        return;
+      }
+      const subagentItemMatch = path.match(/^\/api\/subagents\/([^/]+)$/);
+      if (subagentItemMatch) {
+        const name = safeDecodeParam(subagentItemMatch[1]!);
+        if (method === 'GET') {
+          try {
+            const subagent = await controller.getSubagent(name);
+            sendJson(req, res, 200, { subagent }, allowedOrigins);
+          } catch (err) {
+            sendJson(req, res, 404, { error: err instanceof Error ? err.message : 'subagent not found' }, allowedOrigins);
+          }
+          return;
+        }
+        if (method === 'DELETE') {
+          try {
+            const deleted = await controller.deleteSubagent(name);
+            sendJson(req, res, deleted ? 200 : 404, { deleted }, allowedOrigins);
+          } catch (err) {
+            sendJson(req, res, 400, { error: err instanceof Error ? err.message : 'invalid subagent name' }, allowedOrigins);
+          }
+          return;
+        }
+      }
+      const skillItemMatch = path.match(/^\/api\/skills\/([^/]+)$/);
+      if (skillItemMatch) {
+        const name = safeDecodeParam(skillItemMatch[1]!);
+        if (method === 'GET') {
+          try {
+            const skill = await controller.readSkill(name);
+            sendJson(req, res, 200, skill, allowedOrigins);
+          } catch (err) {
+            sendJson(req, res, 404, { error: err instanceof Error ? err.message : 'skill not found' }, allowedOrigins);
+          }
+          return;
+        }
+        if (method === 'PUT') {
+          const body = await readJsonBody(req);
+          if (typeof body.content !== 'string') {
+            sendJson(req, res, 400, { error: 'content string is required' }, allowedOrigins);
+            return;
+          }
+          try {
+            const skill = await controller.saveSkill(name, body.content);
+            sendJson(req, res, 200, skill, allowedOrigins);
+          } catch (err) {
+            sendJson(req, res, 400, { error: err instanceof Error ? err.message : 'invalid skill' }, allowedOrigins);
+          }
+          return;
+        }
+      }
       if (method === 'GET' && path === '/api/views') {
         sendJson(req, res, 200, { views: controller.listViews() }, allowedOrigins);
+        return;
+      }
+      const viewDelMatch = path.match(/^\/api\/views\/([^/]+)$/);
+      if (method === 'DELETE' && viewDelMatch) {
+        const dismissed = controller.dismissView(safeDecodeParam(viewDelMatch[1]!));
+        sendJson(req, res, dismissed ? 200 : 404, { dismissed }, allowedOrigins);
+        return;
+      }
+      if (method === 'POST' && path === '/api/actions/prepare') {
+        const body = await readJsonBody(req);
+        const capability = typeof body.capability === 'string' ? body.capability.trim() : '';
+        if (!capability) {
+          sendJson(req, res, 400, { error: 'capability is required' }, allowedOrigins);
+          return;
+        }
+        try {
+          const prepared = await controller.prepareAction({ capability, input: body.input ?? {} });
+          sendJson(req, res, 200, prepared, allowedOrigins);
+        } catch (err) {
+          sendJson(req, res, 400, { error: err instanceof Error ? err.message : 'failed to prepare action' }, allowedOrigins);
+        }
         return;
       }
       if (method === 'POST' && path === '/api/actions') {
@@ -1303,16 +1468,33 @@ export async function startHarnessServer(
         }
         return;
       }
-      const secretDelMatch = path.match(/^\/api\/secrets\/([^/]+)$/);
-      if (method === 'DELETE' && secretDelMatch) {
-        const scope: SecretScope = urlObj.searchParams.get('scope') === 'global' ? 'global' : 'workspace';
-        try {
-          const deleted = await controller.deleteSecret(safeDecodeParam(secretDelMatch[1]!), scope);
-          sendJson(req, res, deleted ? 200 : 404, { deleted }, allowedOrigins);
-        } catch (err) {
-          sendJson(req, res, 400, { error: err instanceof Error ? err.message : 'invalid secret name' }, allowedOrigins);
+      const secretItemMatch = path.match(/^\/api\/secrets\/([^/]+)$/);
+      if (secretItemMatch) {
+        const secretName = safeDecodeParam(secretItemMatch[1]!);
+        if (method === 'PATCH') {
+          const body = await readJsonBody(req);
+          const scope: SecretScope = body.scope === 'global' ? 'global' : 'workspace';
+          const allow = Array.isArray(body.allow)
+            ? body.allow.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map(x => x.trim())
+            : [];
+          try {
+            const secret = await controller.updateSecretTargets(secretName, allow, scope);
+            sendJson(req, res, secret ? 200 : 404, secret ? { secret } : { error: 'secret not found' }, allowedOrigins);
+          } catch (err) {
+            sendJson(req, res, 400, { error: err instanceof Error ? err.message : 'invalid secret target update' }, allowedOrigins);
+          }
+          return;
         }
-        return;
+        if (method === 'DELETE') {
+          const scope: SecretScope = urlObj.searchParams.get('scope') === 'global' ? 'global' : 'workspace';
+          try {
+            const deleted = await controller.deleteSecret(secretName, scope);
+            sendJson(req, res, deleted ? 200 : 404, { deleted }, allowedOrigins);
+          } catch (err) {
+            sendJson(req, res, 400, { error: err instanceof Error ? err.message : 'invalid secret name' }, allowedOrigins);
+          }
+          return;
+        }
       }
 
       if (method === 'GET' && path === '/api/vars') {

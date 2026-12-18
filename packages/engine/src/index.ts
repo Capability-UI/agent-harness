@@ -29,6 +29,7 @@ export { runNamedSubagent, type RunNamedSubagentResult } from './run-subagent.js
 export { researchEvalOutcome, apiKeyPresent } from './eval-score.js';
 export {
   createSubagent,
+  deleteSubagent,
   loadSubagent,
   listSubagents,
   subagentSubject,

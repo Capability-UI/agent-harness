@@ -25,6 +25,8 @@ import {
 
 interface SidebarProps {
   collapsed: boolean;
+  mobileOpen?: boolean;
+  onCloseMobile?: () => void;
   onToggleCollapse: () => void;
   workspacePath: string;
   recentWorkspaces: string[];
@@ -33,6 +35,7 @@ interface SidebarProps {
   activeNav: NavSection;
   connectorsCount: number;
   pendingApprovalCount: number;
+  pendingApprovalsBySession?: Record<string, number>;
   installEvent: BeforeInstallPromptEvent | null;
   onTriggerInstall: () => void;
   onNewChat: () => void;
@@ -48,6 +51,8 @@ interface SidebarProps {
 
 export const Sidebar = React.memo(function Sidebar({
   collapsed,
+  mobileOpen = false,
+  onCloseMobile,
   onToggleCollapse,
   workspacePath,
   recentWorkspaces,
@@ -56,6 +61,7 @@ export const Sidebar = React.memo(function Sidebar({
   activeNav,
   connectorsCount,
   pendingApprovalCount,
+  pendingApprovalsBySession = {},
   installEvent,
   onTriggerInstall,
   onNewChat,
@@ -72,6 +78,8 @@ export const Sidebar = React.memo(function Sidebar({
   const [projectsOpen, setProjectsOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editValue, setEditValue] = useState('');
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
   const switcherRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -126,17 +134,37 @@ export const Sidebar = React.memo(function Sidebar({
     await onRenameSession(sessionId, trimmed);
   };
 
-  if (collapsed) {
+  const confirmDelete = async (sessionId: string) => {
+    setDeletingId(sessionId);
+    try {
+      await onDeleteSession(sessionId);
+    } finally {
+      setDeletingId(null);
+      setConfirmDeleteId(null);
+    }
+  };
+
+  if (collapsed && !mobileOpen) {
     return (
       <aside className="sidebar sidebar-collapsed" aria-label="Primary navigation">
-        <button className="icon-btn" title="Expand sidebar" onClick={onToggleCollapse}>
+        <button type="button" className="icon-btn" title="Expand sidebar" onClick={onToggleCollapse}>
           <SidebarIcon size={17} />
         </button>
-        <button className="icon-btn accent-icon" title="New chat" onClick={onNewChat}>
+        <button type="button" className="icon-btn accent-icon" title="New chat" onClick={onNewChat}>
           <PlusIcon size={17} />
+        </button>
+        <button
+          type="button"
+          className={`icon-btn icon-btn-badged ${activeNav === 'chat' ? 'active' : ''}`}
+          title={pendingApprovalCount > 0 ? `Chat (${pendingApprovalCount} pending approval${pendingApprovalCount === 1 ? '' : 's'})` : 'Chat'}
+          onClick={() => onSelectNav('chat')}
+        >
+          <MessageIcon size={17} />
+          {pendingApprovalCount > 0 && <span className="rail-badge warn">{pendingApprovalCount}</span>}
         </button>
         <div className="sidebar-spacer" />
         <button
+          type="button"
           className={`icon-btn ${activeNav === 'connectors' ? 'active' : ''}`}
           title="Connectors"
           onClick={() => onSelectNav('connectors')}
@@ -144,6 +172,7 @@ export const Sidebar = React.memo(function Sidebar({
           <PlugIcon size={17} />
         </button>
         <button
+          type="button"
           className={`icon-btn ${activeNav === 'memories' ? 'active' : ''}`}
           title="Memories"
           onClick={() => onSelectNav('memories')}
@@ -151,6 +180,7 @@ export const Sidebar = React.memo(function Sidebar({
           <BrainIcon size={17} />
         </button>
         <button
+          type="button"
           className={`icon-btn ${activeNav === 'settings' ? 'active' : ''}`}
           title="Settings"
           onClick={() => onSelectNav('settings')}
@@ -162,15 +192,21 @@ export const Sidebar = React.memo(function Sidebar({
   }
 
   return (
-    <aside className="sidebar" aria-label="Projects and chats">
+    <aside className={`sidebar ${mobileOpen ? 'mobile-open' : ''}`} aria-label="Projects and chats">
       <div className="sidebar-top">
         <div className="sidebar-brand">
           <GrantboundLogo size={24} />
           <span className="sidebar-brand-title">Grantbound Studio</span>
         </div>
-        <button className="icon-btn" title="Collapse sidebar" onClick={onToggleCollapse}>
-          <SidebarIcon size={16} />
-        </button>
+        {mobileOpen && onCloseMobile ? (
+          <button type="button" className="icon-btn" title="Close menu" aria-label="Close navigation menu" onClick={onCloseMobile}>
+            ×
+          </button>
+        ) : (
+          <button type="button" className="icon-btn" title="Collapse sidebar" onClick={onToggleCollapse}>
+            <SidebarIcon size={16} />
+          </button>
+        )}
       </div>
 
       {/* Project / Workspace Switcher */}
@@ -291,14 +327,17 @@ export const Sidebar = React.memo(function Sidebar({
                 const mode: ApprovalMode = s.approvalMode ?? 'ask';
                 const modeInfo = MODE_BY_ID[mode] ?? MODE_BY_ID.ask;
                 const isEditing = editingId === s.runId;
+                const isConfirmingDelete = confirmDeleteId === s.runId;
+                const isDeleting = deletingId === s.runId;
                 const displayTitle = s.title || s.preview || 'New chat';
+                const pendingForThread = pendingApprovalsBySession[s.runId] ?? 0;
 
                 return (
                   <div
                     key={s.runId}
                     className={`thread-row ${isActive ? 'active' : ''}`}
                     onClick={() => {
-                      if (!isEditing) onSelectSession(s.runId);
+                      if (!isEditing && !isConfirmingDelete) onSelectSession(s.runId);
                     }}
                   >
                     <MessageIcon size={14} className="thread-icon" />
@@ -316,6 +355,26 @@ export const Sidebar = React.memo(function Sidebar({
                             if (e.key === 'Escape') setEditingId(null);
                           }}
                         />
+                      ) : isConfirmingDelete ? (
+                        <div className="inline-confirm-row" onClick={e => e.stopPropagation()}>
+                          <span className="inline-confirm-label">Delete chat?</span>
+                          <button
+                            type="button"
+                            className="btn danger tiny"
+                            disabled={isDeleting}
+                            onClick={() => void confirmDelete(s.runId)}
+                          >
+                            {isDeleting ? '…' : 'Delete'}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn subtle tiny"
+                            disabled={isDeleting}
+                            onClick={() => setConfirmDeleteId(null)}
+                          >
+                            Cancel
+                          </button>
+                        </div>
                       ) : (
                         <>
                           <div className="thread-title" title={displayTitle}>{displayTitle}</div>
@@ -329,7 +388,16 @@ export const Sidebar = React.memo(function Sidebar({
                       )}
                     </div>
 
-                    {!isEditing && (
+                    {pendingForThread > 0 && !isEditing && !isConfirmingDelete && (
+                      <span
+                        className="nav-badge warn"
+                        title={`${pendingForThread} pending approval${pendingForThread === 1 ? '' : 's'} in this chat`}
+                      >
+                        {pendingForThread}
+                      </span>
+                    )}
+
+                    {!isEditing && !isConfirmingDelete && (
                       <div className="thread-hover-actions" onClick={e => e.stopPropagation()}>
                         <button
                           type="button"
@@ -354,7 +422,7 @@ export const Sidebar = React.memo(function Sidebar({
                           type="button"
                           className="mini-icon-btn danger"
                           title="Delete chat"
-                          onClick={() => void onDeleteSession(s.runId)}
+                          onClick={() => setConfirmDeleteId(s.runId)}
                         >
                           <TrashIcon size={12} />
                         </button>
@@ -370,6 +438,17 @@ export const Sidebar = React.memo(function Sidebar({
 
       {/* Bottom Navigation Rail */}
       <nav className="sidebar-nav" aria-label="Workspace sections">
+        {activeNav !== 'chat' && (
+          <button
+            type="button"
+            className="nav-item"
+            onClick={() => onSelectNav('chat')}
+          >
+            <MessageIcon size={16} />
+            <span>Back to Chat</span>
+            {pendingApprovalCount > 0 && <span className="nav-badge warn">{pendingApprovalCount}</span>}
+          </button>
+        )}
         <button
           type="button"
           className={`nav-item ${activeNav === 'connectors' ? 'active' : ''}`}
@@ -394,7 +473,6 @@ export const Sidebar = React.memo(function Sidebar({
         >
           <SettingsIcon size={16} />
           <span>Settings</span>
-          {pendingApprovalCount > 0 && <span className="nav-badge warn">{pendingApprovalCount}</span>}
         </button>
       </nav>
     </aside>

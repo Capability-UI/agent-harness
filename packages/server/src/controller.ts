@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { basename } from 'node:path';
+import { readdir, readFile, stat } from 'node:fs/promises';
+import { basename, join, relative } from 'node:path';
 import {
   conditions,
+  verifyReceiptChain,
   type AuthorizedView,
   type DeclarativeCondition,
   type Grantbound,
@@ -22,6 +24,8 @@ import {
   createDefaultHooks,
   createHarnessCup,
   createModel,
+  createSubagent,
+  deleteSubagent,
   deleteVoiceModel,
   detectVoicePrerequisites,
   ensureHarnessLayout,
@@ -30,6 +34,7 @@ import {
   listSubagents,
   listVoiceModels,
   loadHarnessState,
+  loadSubagent,
   loadUserConfig,
   mountSingleMcpServer,
   openGrantboundStore,
@@ -70,6 +75,7 @@ import {
   type SessionMeta,
   type SessionSummary,
   type SkillIndexEntry,
+  type SubagentSpec,
   type TranscribeResult,
   type UserConfig,
   type VoiceConfig,
@@ -89,6 +95,7 @@ export type HarnessStreamEvent =
   | { type: 'approval_required'; sessionId: string; approval: ApprovalRequest }
   | { type: 'approval_resolved'; sessionId: string; requestId: string; approved: boolean }
   | { type: 'view_emitted'; view: AgentGeneratedView }
+  | { type: 'view_dismissed'; viewId: string }
   | { type: 'view_invalidated'; event: ViewInvalidationEvent }
   | { type: 'run_finished'; sessionId: string; result: LoopResult }
   | { type: 'workspace_changed'; workspace: string; workspaceName: string; mode: ApprovalMode }
@@ -101,6 +108,7 @@ export interface PolicyCatalogEntry {
   policy: Policy;
   active: boolean;
   builtIn: boolean;
+  protected: boolean;
   category: PolicyCategory;
   label: string;
   description: string;
@@ -559,6 +567,7 @@ export class HarnessSessionController {
         policy: pol,
         active: Boolean(activePol),
         builtIn: this.builtInPolicies.has(id),
+        protected: isSystemProtectedPolicyId(pol.id) || Boolean(pol.system),
         category: meta.category,
         label: meta.label,
         description: meta.description,
@@ -734,10 +743,14 @@ export class HarnessSessionController {
     return this.removePolicy(ruleId);
   }
 
-  // ---- Receipts, Resources, Delegations, Subagents, Views ----
+  // ---- Receipts, Resources, Delegations, Subagents, Skills, Workspace Files & Views ----
 
   listReceipts(): Receipt[] {
     return this.store.receiptSink.all();
+  }
+
+  verifyReceipts() {
+    return verifyReceiptChain(this.listReceipts());
   }
 
   async reverseReceipt(receiptId: string): Promise<Receipt> {
@@ -771,8 +784,114 @@ export class HarnessSessionController {
     return listSubagents(this.workspace);
   }
 
+  async getSubagent(name: string): Promise<SubagentSpec & { promptText: string }> {
+    const loaded = await loadSubagent(this.workspace, name);
+    return { ...loaded.spec, promptText: loaded.prompt };
+  }
+
+  async createOrUpdateSubagent(opts: {
+    name: string;
+    promptText: string;
+    allow?: string[];
+    displayName?: string;
+    model?: string;
+  }): Promise<SubagentSpec> {
+    return createSubagent(this.workspace, opts);
+  }
+
+  async deleteSubagent(name: string): Promise<boolean> {
+    return deleteSubagent(this.workspace, name);
+  }
+
+  async readSkill(name: string): Promise<{ name: string; path: string; content: string }> {
+    const cleanName = name.trim();
+    if (!/^[a-zA-Z0-9._-]{1,80}$/.test(cleanName)) {
+      throw new Error('INVALID_SKILL_NAME');
+    }
+    const state = await loadHarnessState(this.workspace);
+    const existing = state.skills.find(s => s.name === cleanName);
+    const relPath = existing ? existing.path : join('.harness', 'skills', cleanName, 'SKILL.md');
+    const absPath = await this.workspace.resolveExisting(relPath);
+    const content = await readFile(absPath, 'utf8');
+    return { name: cleanName, path: relPath, content };
+  }
+
+  async saveSkill(name: string, content: string): Promise<{ name: string; path: string; content: string }> {
+    const cleanName = name.trim();
+    if (!/^[a-zA-Z0-9._-]{1,80}$/.test(cleanName)) {
+      throw new Error('INVALID_SKILL_NAME: use alphanumeric, dash, underscore, or dot characters only');
+    }
+    const state = await loadHarnessState(this.workspace);
+    const existing = state.skills.find(s => s.name === cleanName);
+    const relPath = existing ? existing.path : join('.harness', 'skills', cleanName, 'SKILL.md');
+    await this.workspace.writeText(relPath, content);
+    return { name: cleanName, path: relPath, content };
+  }
+
+  async listWorkspaceFiles(dir = ''): Promise<{
+    dir: string;
+    entries: Array<{ name: string; path: string; kind: 'dir' | 'file'; sizeBytes?: number }>;
+  }> {
+    const cleanDir = dir.trim().replace(/^\/+/, '');
+    if (cleanDir && (cleanDir === '.harness' || cleanDir.startsWith('.harness/') || cleanDir === '.git' || cleanDir.startsWith('.git/'))) {
+      throw new Error('WORKSPACE_INTERNAL_PATH_DENIED');
+    }
+    const targetAbs = cleanDir ? await this.workspace.resolveExisting(cleanDir) : this.workspace.root;
+    const dirents = await readdir(targetAbs, { withFileTypes: true });
+    const entries: Array<{ name: string; path: string; kind: 'dir' | 'file'; sizeBytes?: number }> = [];
+    for (const d of dirents) {
+      if (d.name === '.harness' || d.name === '.git' || d.name === 'node_modules') continue;
+      if (d.isSymbolicLink()) continue;
+      const abs = join(targetAbs, d.name);
+      const rel = relative(this.workspace.root, abs).replace(/\\/g, '/');
+      if (d.isDirectory()) {
+        entries.push({ name: d.name, path: rel, kind: 'dir' });
+      } else if (d.isFile()) {
+        const st = await stat(abs).catch(() => undefined);
+        entries.push({ name: d.name, path: rel, kind: 'file', sizeBytes: st?.size });
+      }
+    }
+    entries.sort((a, b) => {
+      if (a.kind !== b.kind) return a.kind === 'dir' ? -1 : 1;
+      return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
+    });
+    return { dir: cleanDir, entries };
+  }
+
+  async readWorkspaceFile(relPath: string): Promise<{ path: string; content: string; sizeBytes: number; truncated: boolean }> {
+    const clean = relPath.trim().replace(/^\/+/, '');
+    if (!clean || clean === '.harness' || clean.startsWith('.harness/') || clean === '.git' || clean.startsWith('.git/')) {
+      throw new Error('WORKSPACE_INTERNAL_PATH_DENIED');
+    }
+    const abs = await this.workspace.resolveExisting(clean);
+    const st = await stat(abs);
+    if (!st.isFile()) {
+      throw new Error('NOT_A_FILE');
+    }
+    const maxBytes = 256 * 1024;
+    const raw = await readFile(abs);
+    const slice = raw.length > maxBytes ? raw.subarray(0, maxBytes) : raw;
+    if (slice.includes(0)) {
+      throw new Error('BINARY_FILE_NOT_SUPPORTED');
+    }
+    return {
+      path: relative(this.workspace.root, abs).replace(/\\/g, '/'),
+      content: slice.toString('utf8'),
+      sizeBytes: st.size,
+      truncated: raw.length > maxBytes,
+    };
+  }
+
   listViews(): AgentGeneratedView[] {
     return [...this.views];
+  }
+
+  dismissView(viewId: string): boolean {
+    const idx = this.views.findIndex(v => v.id === viewId);
+    if (idx < 0) return false;
+    this.views.splice(idx, 1);
+    this.emit({ type: 'view_dismissed', viewId });
+    return true;
   }
 
   // ---- Connectors (MCP Servers in .harness/mcp.json) ----
@@ -1060,7 +1179,7 @@ export class HarnessSessionController {
     cliPath?: string;
     apiKey?: string;
     approvalMode?: ApprovalMode;
-    osSandbox?: 'auto' | 'off';
+    osSandbox?: 'auto' | 'strict' | 'off';
     theme?: 'dark' | 'light';
     voice?: VoiceConfig;
   }): Promise<StudioSettingsDto> {
@@ -1083,7 +1202,7 @@ export class HarnessSessionController {
       configPatch.approvalMode = patch.approvalMode;
       this.setMode(patch.approvalMode);
     }
-    if (patch.osSandbox === 'auto' || patch.osSandbox === 'off') {
+    if (patch.osSandbox === 'auto' || patch.osSandbox === 'strict' || patch.osSandbox === 'off') {
       configPatch.osSandbox = patch.osSandbox;
       this.runtime.osSandbox = patch.osSandbox;
     }
@@ -1366,6 +1485,19 @@ export class HarnessSessionController {
     return meta;
   }
 
+  async updateSecretTargets(
+    name: string,
+    allow: string[],
+    scope?: SecretScope,
+  ): Promise<SecretMetadata | null> {
+    const sm = this.getSecrets();
+    const meta = await sm.updateSecretTargets(name, allow, scope);
+    if (meta) {
+      sm.registerSecretResources(this.grantbound);
+    }
+    return meta;
+  }
+
   async deleteSecret(name: string, scope?: SecretScope): Promise<boolean> {
     return this.getSecrets().deleteSecret(name, scope);
   }
@@ -1472,6 +1604,24 @@ export class HarnessSessionController {
     return { sessionId: newId, copiedEvents };
   }
 
+  /** Prepare a capability execution from a Grantbound UI view so protected capabilities get a real HMAC inputHash. */
+  async prepareAction(options: { capability: string; input: unknown }) {
+    const prepared = await this.grantbound.prepare({
+      subject: this.human,
+      capability: options.capability,
+      input: options.input,
+      purpose: 'ui_action',
+      context: { channel: 'gui', workspace: this.workspace.root },
+    });
+    return {
+      capability: options.capability,
+      inputHash: prepared.inputHash,
+      requiresConfirmation: prepared.requiresConfirmation || PROTECTED_UI_ACTION_CAPABILITIES.has(options.capability),
+      preview: prepared.preview,
+      obligations: prepared.obligations,
+    };
+  }
+
   /** Execute a capability directly from a Grantbound UI view using its actionToken (as the human owner). */
   async executeAction(options: { capability: string; input: unknown; actionToken?: string; confirmation?: { inputHash: string } }) {
     if (PROTECTED_UI_ACTION_CAPABILITIES.has(options.capability) && !options.confirmation) {
@@ -1553,6 +1703,10 @@ export class HarnessSessionController {
 
   isSessionRunning(sessionId: string): boolean {
     return this.activeControllers.has(sessionId);
+  }
+
+  listRunningSessions(): string[] {
+    return [...this.activeControllers.keys()];
   }
 
   startMessage(options: {

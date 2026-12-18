@@ -10,9 +10,9 @@ export { inkAuthorizedViewRenderer } from './renderer.js';
 export async function runHarnessTui(options: {
   workspaceDir: string;
   approvalMode?: ApprovalMode;
-  osSandbox?: 'auto' | 'off';
+  osSandbox?: 'auto' | 'strict' | 'off';
 }): Promise<void> {
-  const userCfg = await loadUserConfig().catch(() => ({} as { osSandbox?: 'auto' | 'off' }));
+  const userCfg = await loadUserConfig().catch(() => ({} as { osSandbox?: 'auto' | 'strict' | 'off' }));
   const controller = await HarnessSessionController.create({
     workspaceDir: options.workspaceDir,
     approvalMode: options.approvalMode ?? 'ask',

@@ -63,6 +63,8 @@ export function AllowlistEditor({
   const [pathPrefix, setPathPrefix] = useState('');
   const [scope, setScope] = useState<'workspace' | 'session'>('workspace');
   const [saving, setSaving] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const isBash = capabilityId === 'workspace.bash';
@@ -112,6 +114,19 @@ export function AllowlistEditor({
       setError(err instanceof Error ? err.message : 'Failed to save rule');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleConfirmDelete = async (id: string) => {
+    setError(null);
+    setDeletingId(id);
+    try {
+      await onDeleteRule(id);
+      setConfirmDeleteId(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete rule');
+    } finally {
+      setDeletingId(null);
     }
   };
 
@@ -264,14 +279,35 @@ export function AllowlistEditor({
                 <button type="button" className="btn subtle" onClick={() => startEdit(rule)} title="Edit rule">
                   <EditIcon size={13} /> Edit
                 </button>
-                <button
-                  type="button"
-                  className="btn danger-outline"
-                  onClick={() => void onDeleteRule(rule.id)}
-                  title="Delete rule"
-                >
-                  <TrashIcon size={13} /> Delete
-                </button>
+                {confirmDeleteId === rule.id ? (
+                  <>
+                    <button
+                      type="button"
+                      className="btn danger tiny"
+                      disabled={deletingId === rule.id}
+                      onClick={() => void handleConfirmDelete(rule.id)}
+                    >
+                      {deletingId === rule.id ? 'Deleting…' : 'Confirm'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn subtle tiny"
+                      disabled={deletingId === rule.id}
+                      onClick={() => setConfirmDeleteId(null)}
+                    >
+                      Cancel
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn danger-outline"
+                    onClick={() => setConfirmDeleteId(rule.id)}
+                    title="Delete rule"
+                  >
+                    <TrashIcon size={13} /> Delete
+                  </button>
+                )}
               </div>
             </div>
           ))}

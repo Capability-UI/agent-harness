@@ -89,6 +89,7 @@ export function ConnectorsPage({
   const [defaultConfirmation, setDefaultConfirmation] = useState<'none' | 'explicit' | 'human_review'>('explicit');
   const [enabled, setEnabled] = useState(true);
   const [busy, setBusy] = useState<string | null>(null);
+  const [confirmDeleteName, setConfirmDeleteName] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const openNew = (tpl?: ConnectorTemplate) => {
@@ -378,20 +379,45 @@ export function ConnectorsPage({
                       <button type="button" className="btn subtle" onClick={() => openEdit(conn)}>
                         <EditIcon size={12} /> Edit
                       </button>
-                      <button
-                        type="button"
-                        className="btn danger-outline"
-                        onClick={async () => {
-                          setError(null);
-                          try {
-                            await onDeleteConnector(conn.name);
-                          } catch (err) {
-                            setError(err instanceof Error ? err.message : `Failed to delete connector "${conn.name}"`);
-                          }
-                        }}
-                      >
-                        <TrashIcon size={12} />
-                      </button>
+                      {confirmDeleteName === conn.name ? (
+                        <>
+                          <button
+                            type="button"
+                            className="btn danger tiny"
+                            disabled={busy === `del-${conn.name}`}
+                            onClick={async () => {
+                              setError(null);
+                              setBusy(`del-${conn.name}`);
+                              try {
+                                await onDeleteConnector(conn.name);
+                                setConfirmDeleteName(null);
+                              } catch (err) {
+                                setError(err instanceof Error ? err.message : `Failed to delete connector "${conn.name}"`);
+                              } finally {
+                                setBusy(null);
+                              }
+                            }}
+                          >
+                            {busy === `del-${conn.name}` ? 'Deleting…' : 'Confirm'}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn subtle tiny"
+                            onClick={() => setConfirmDeleteName(null)}
+                          >
+                            Cancel
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn danger-outline"
+                          title={`Delete connector ${conn.name}`}
+                          onClick={() => setConfirmDeleteName(conn.name)}
+                        >
+                          <TrashIcon size={12} />
+                        </button>
+                      )}
                     </div>
                   </div>
 

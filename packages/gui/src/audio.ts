@@ -74,6 +74,9 @@ export async function startWavRecording(): Promise<ActiveRecording> {
 
   const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
   const ctx = new AudioCtx();
+  if (ctx.state === 'suspended') {
+    await ctx.resume();
+  }
   const source = ctx.createMediaStreamSource(stream);
   const analyser = ctx.createAnalyser();
   analyser.fftSize = 256;
@@ -123,6 +126,9 @@ export async function startWavRecording(): Promise<ActiveRecording> {
       const sampleRate = ctx.sampleRate || 44100;
       cleanup();
       const totalLen = chunks.reduce((acc, c) => acc + c.length, 0);
+      if (totalLen === 0) {
+        throw new Error('No audio was captured. Check microphone permissions and try speaking again.');
+      }
       const merged = new Float32Array(totalLen);
       let pos = 0;
       for (const c of chunks) {

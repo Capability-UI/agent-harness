@@ -1,4 +1,4 @@
-import { readFile, readdir } from 'node:fs/promises';
+import { readFile, readdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { subject, type Subject } from '@grantbound/core';
 import { AGENTS_DIR, HARNESS_DIR, PROMPT_FILE } from './constants.js';
@@ -140,4 +140,17 @@ export async function listSubagents(workspace: Workspace): Promise<SubagentSpec[
     }
   }
   return specs;
+}
+
+export async function deleteSubagent(workspace: Workspace, name: string): Promise<boolean> {
+  assertValidName(name);
+  const relDir = join(HARNESS_DIR, AGENTS_DIR, name);
+  let targetDir: string;
+  try {
+    targetDir = await workspace.resolveExisting(relDir);
+  } catch {
+    return false;
+  }
+  await rm(targetDir, { recursive: true, force: true });
+  return true;
 }

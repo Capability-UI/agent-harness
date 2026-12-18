@@ -4,7 +4,7 @@ import { existsSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { app, BrowserWindow, dialog, ipcMain, Notification, session, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, Notification, session, shell, type MenuItemConstructorOptions } from 'electron';
 import { loadUserConfig, type ApprovalMode } from '@grantbound/harness-engine';
 import {
   HarnessSessionController,
@@ -124,7 +124,12 @@ function attachApprovalNotifications(controller: HarnessSessionController): void
         title: 'Grantbound Approval Required',
         body: `${event.approval.capability.id} (${event.approval.preview.risk} risk)`,
       });
-      note.on('click', () => mainWindow?.focus());
+      note.on('click', () => {
+        if (!mainWindow) return;
+        if (mainWindow.isMinimized()) mainWindow.restore();
+        mainWindow.show();
+        mainWindow.focus();
+      });
       note.show();
     }
   });
@@ -280,8 +285,93 @@ function resolveInitialWorkspace(): string {
   return cwd;
 }
 
+function setupApplicationMenu(): void {
+  const isMac = process.platform === 'darwin';
+  const openFolderAction = async () => {
+    if (!mainWindow) return;
+    const result = await dialog.showOpenDialog(mainWindow, {
+      title: 'Select Workspace Directory',
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    if (result.canceled || !result.filePaths[0]) return;
+    const target = result.filePaths[0];
+    if (activeServer) {
+      const ctrl = await activeServer.switchWorkspace(target);
+      currentWorkspace = ctrl.workspace.root;
+    } else {
+      const launchUrl = await ensureWorkspaceBackend(target);
+      await mainWindow.loadURL(launchUrl);
+    }
+  };
+
+  const template: MenuItemConstructorOptions[] = [
+    ...(isMac
+      ? [{
+          label: app.name,
+          submenu: [
+            { role: 'about' as const },
+            { type: 'separator' as const },
+            { role: 'hide' as const },
+            { role: 'hideOthers' as const },
+            { role: 'unhide' as const },
+            { type: 'separator' as const },
+            { role: 'quit' as const },
+          ],
+        }]
+      : []),
+    {
+      label: 'File',
+      submenu: [
+        {
+          label: 'Open Folder…',
+          accelerator: 'CmdOrCtrl+O',
+          click: () => { void openFolderAction(); },
+        },
+        { type: 'separator' },
+        isMac ? { role: 'close' } : { role: 'quit' },
+      ],
+    },
+    {
+      label: 'Edit',
+      submenu: [
+        { role: 'undo' },
+        { role: 'redo' },
+        { type: 'separator' },
+        { role: 'cut' },
+        { role: 'copy' },
+        { role: 'paste' },
+        { role: 'selectAll' },
+      ],
+    },
+    {
+      label: 'View',
+      submenu: [
+        { role: 'reload' },
+        { role: 'forceReload' },
+        { role: 'toggleDevTools' },
+        { type: 'separator' },
+        { role: 'resetZoom' },
+        { role: 'zoomIn' },
+        { role: 'zoomOut' },
+        { type: 'separator' },
+        { role: 'togglefullscreen' },
+      ],
+    },
+    {
+      label: 'Window',
+      submenu: [
+        { role: 'minimize' },
+        ...(isMac ? [{ role: 'zoom' as const }] : []),
+        { role: 'close' },
+      ],
+    },
+  ];
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
 app.whenReady().then(async () => {
   hydrateShellPath();
+  setupApplicationMenu();
   session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
     const url = webContents.getURL();
     callback(isTrustedStudioUrl(url) && permission === 'media');
@@ -301,13 +391,27 @@ app.on('window-all-closed', () => {
   }
 });
 
-app.on('before-quit', () => {
+let isQuitting = false;
+app.on('before-quit', event => {
+  if (isQuitting) return;
   unsubNotifications?.();
   unsubNotifications = undefined;
   if (activeServer) {
-    const ctrl = activeServer.getController();
-    void activeServer.close().catch(() => {});
-    ctrl.close();
+    event.preventDefault();
+    isQuitting = true;
+    const srv = activeServer;
     activeServer = undefined;
+    const ctrl = srv.getController();
+    void srv
+      .close()
+      .catch(() => {})
+      .finally(() => {
+        try {
+          ctrl.close();
+        } catch {
+          // ignore close errors during shutdown
+        }
+        app.exit(0);
+      });
   }
 });

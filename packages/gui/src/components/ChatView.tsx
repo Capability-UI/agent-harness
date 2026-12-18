@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   apiFetch,
   formatCapabilityLabel,
@@ -21,8 +21,11 @@ import {
   type ApprovalMode,
   type FeedItem,
   type PendingApproval,
+  type PreparedActionDto,
   type ReceiptDto,
   type VoiceConfigDto,
+  type WorkspaceFileContentDto,
+  type WorkspaceFileEntryDto,
 } from '../types';
 import {
   ActivityIcon,
@@ -30,6 +33,7 @@ import {
   CheckListIcon,
   ChevronDownIcon,
   ChevronRightIcon,
+  FolderIcon,
   GrantboundLogo,
   InfoIcon,
   MicIcon,
@@ -74,7 +78,17 @@ interface ChatViewProps {
     },
   ) => Promise<void>;
   onReverseReceipt: (receiptId: string) => Promise<void>;
-  onRunViewAction: (capability: string, input: Record<string, unknown>, actionToken?: string) => Promise<void>;
+  onPrepareViewAction?: (capability: string, input: Record<string, unknown>) => Promise<PreparedActionDto>;
+  onRunViewAction: (
+    capability: string,
+    input: Record<string, unknown>,
+    actionToken?: string,
+    confirmation?: { inputHash: string },
+  ) => Promise<void>;
+  onDismissView?: (viewId: string) => Promise<void>;
+  onListWorkspaceFiles?: (dir?: string) => Promise<{ dir: string; entries: WorkspaceFileEntryDto[] }>;
+  onReadWorkspaceFile?: (relPath: string) => Promise<WorkspaceFileContentDto>;
+  onOpenMobileSidebar?: () => void;
   onOpenAllowlistSettings: () => void;
   onOpenModelSettings: () => void;
   onOpenVoiceSettings: () => void;
@@ -94,6 +108,13 @@ function ModeIcon({ mode, size = 14 }: { mode: ApprovalMode; size?: number }) {
   return <SparklesIcon size={size} />;
 }
 
+function suggestPathPrefix(rawPath: string): string {
+  const clean = rawPath.trim().replace(/^\/+/, '');
+  if (!clean) return '';
+  const idx = clean.lastIndexOf('/');
+  return idx > 0 ? clean.slice(0, idx + 1) : clean;
+}
+
 function ApprovalPromptCard({
   item,
   onResolve,
@@ -107,14 +128,32 @@ function ApprovalPromptCard({
   const rawCommand = typeof inputObj.command === 'string' ? inputObj.command : '';
   const rawPath = typeof inputObj.path === 'string' ? inputObj.path : '';
   const isBash = capId === 'workspace.bash';
+  const supportsPathPrefix = capId === 'workspace.write' || capId === 'workspace.edit' || capId === 'workspace.exec';
   const isEdit = capId === 'workspace.edit' && typeof inputObj.oldString === 'string' && typeof inputObj.newString === 'string';
   const isWrite = capId === 'workspace.write' && typeof inputObj.content === 'string';
 
   const [cmdPrefix, setCmdPrefix] = useState(() => (isBash ? suggestCommandPrefix(rawCommand) : ''));
+  const [pathPrefix, setPathPrefix] = useState(() => (supportsPathPrefix ? suggestPathPrefix(rawPath) : ''));
   const [showFullWrite, setShowFullWrite] = useState(false);
+  const [resolving, setResolving] = useState(false);
   const writeContent = isWrite ? String(inputObj.content) : '';
   const writeBytes = isWrite ? new TextEncoder().encode(writeContent).length : 0;
   const writeTruncated = isWrite && !showFullWrite && writeContent.length > 1200;
+
+  const submitDecision = async (body: {
+    approved: boolean;
+    alwaysAllow?: 'session' | 'workspace';
+    commandPrefix?: string;
+    pathPrefix?: string;
+  }) => {
+    if (resolving) return;
+    setResolving(true);
+    try {
+      await onResolve(approval.requestId, body);
+    } finally {
+      setResolving(false);
+    }
+  };
 
   return (
     <div className="approval-card">
@@ -165,11 +204,24 @@ function ApprovalPromptCard({
 
       {isBash && (
         <label className="approval-prefix-row">
-          <span>Prefix for &ldquo;Always allow&rdquo;:</span>
+          <span>Command prefix for &ldquo;Always allow&rdquo;:</span>
           <input
             value={cmdPrefix}
             onChange={e => setCmdPrefix(e.target.value)}
             placeholder="Command prefix (blank = any command)"
+            disabled={resolving}
+          />
+        </label>
+      )}
+
+      {supportsPathPrefix && (
+        <label className="approval-prefix-row">
+          <span>Path prefix for &ldquo;Always allow&rdquo;:</span>
+          <input
+            value={pathPrefix}
+            onChange={e => setPathPrefix(e.target.value)}
+            placeholder="Path prefix e.g. src/ (blank = any path)"
+            disabled={resolving}
           />
         </label>
       )}
@@ -178,19 +230,22 @@ function ApprovalPromptCard({
         <button
           type="button"
           className="btn primary"
-          onClick={() => void onResolve(approval.requestId, { approved: true })}
+          disabled={resolving}
+          onClick={() => void submitDecision({ approved: true })}
         >
-          Approve once
+          {resolving ? 'Submitting…' : 'Approve once'}
         </button>
         <button
           type="button"
           className="btn secondary"
+          disabled={resolving}
           title="Allows matching actions for the rest of this chat only"
           onClick={() =>
-            void onResolve(approval.requestId, {
+            void submitDecision({
               approved: true,
               alwaysAllow: 'session',
               ...(isBash && cmdPrefix.trim() ? { commandPrefix: cmdPrefix.trim() } : {}),
+              ...(supportsPathPrefix && pathPrefix.trim() ? { pathPrefix: pathPrefix.trim() } : {}),
             })
           }
         >
@@ -199,21 +254,28 @@ function ApprovalPromptCard({
         <button
           type="button"
           className="btn subtle"
+          disabled={resolving}
           title="Saves an editable Allowlist rule for this workspace"
           onClick={() =>
-            void onResolve(approval.requestId, {
+            void submitDecision({
               approved: true,
               alwaysAllow: 'workspace',
               ...(isBash && cmdPrefix.trim() ? { commandPrefix: cmdPrefix.trim() } : {}),
+              ...(supportsPathPrefix && pathPrefix.trim() ? { pathPrefix: pathPrefix.trim() } : {}),
             })
           }
         >
-          {isBash && cmdPrefix.trim() ? `Always allow "${cmdPrefix.trim()}*"` : 'Add to workspace Allowlist'}
+          {isBash && cmdPrefix.trim()
+            ? `Always allow "${cmdPrefix.trim()}*"`
+            : supportsPathPrefix && pathPrefix.trim()
+              ? `Always allow "${pathPrefix.trim()}*"`
+              : 'Add to workspace Allowlist'}
         </button>
         <button
           type="button"
           className="btn danger-outline"
-          onClick={() => void onResolve(approval.requestId, { approved: false })}
+          disabled={resolving}
+          onClick={() => void submitDecision({ approved: false })}
         >
           Deny
         </button>
@@ -224,9 +286,11 @@ function ApprovalPromptCard({
 
 const ToolActivityRow = React.memo(function ToolActivityRow({
   item,
+  undoing,
   onUndo,
 }: {
   item: FeedItem;
+  undoing: boolean;
   onUndo: (receiptId: string) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
@@ -248,10 +312,11 @@ const ToolActivityRow = React.memo(function ToolActivityRow({
         <button
           type="button"
           className="mini-undo-btn"
+          disabled={undoing}
           title="Undo this file change via Grantbound checkpoint"
           onClick={() => onUndo(item.receiptId!)}
         >
-          <UndoIcon size={12} /> Undo
+          <UndoIcon size={12} /> {undoing ? 'Undoing…' : 'Undo'}
         </button>
       )}
 
@@ -309,7 +374,12 @@ export function ChatView({
   onRenameChat,
   onResolveApproval,
   onReverseReceipt,
+  onPrepareViewAction,
   onRunViewAction,
+  onDismissView,
+  onListWorkspaceFiles,
+  onReadWorkspaceFile,
+  onOpenMobileSidebar,
   onOpenAllowlistSettings,
   onOpenModelSettings,
   onOpenVoiceSettings,
@@ -317,10 +387,19 @@ export function ChatView({
   const [prompt, setPrompt] = useState('');
   const [modeMenuOpen, setModeMenuOpen] = useState(false);
   const [modeInfoOpen, setModeInfoOpen] = useState(false);
-  const [activityOpen, setActivityOpen] = useState(false);
+  const [rightDrawer, setRightDrawer] = useState<'none' | 'activity' | 'files'>('none');
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(sessionTitle);
   const [reasoningOpen, setReasoningOpen] = useState(false);
+  const [undoingReceiptId, setUndoingReceiptId] = useState<string | null>(null);
+  const [showJumpToLatest, setShowJumpToLatest] = useState(false);
+
+  // Workspace Files Drawer state
+  const [filesDir, setFilesDir] = useState('');
+  const [fileEntries, setFileEntries] = useState<WorkspaceFileEntryDto[]>([]);
+  const [filesLoading, setFilesLoading] = useState(false);
+  const [filesError, setFilesError] = useState<string | null>(null);
+  const [selectedFile, setSelectedFile] = useState<WorkspaceFileContentDto | null>(null);
 
   // Voice dictation state
   const [voiceState, setVoiceState] = useState<'idle' | 'recording' | 'transcribing'>('idle');
@@ -333,6 +412,7 @@ export function ChatView({
   const voiceBasePromptRef = useRef('');
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const stickToBottomRef = useRef(true);
   const modeRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
@@ -340,11 +420,86 @@ export function ChatView({
     setTitleDraft(sessionTitle);
   }, [sessionTitle]);
 
+  // Reset file browser when workspace changes
   useEffect(() => {
+    setFilesDir('');
+    setSelectedFile(null);
+    setFileEntries([]);
+    setFilesError(null);
+  }, [workspaceName]);
+
+  const loadFilesDir = useCallback(async (dir: string) => {
+    if (!onListWorkspaceFiles) return;
+    setFilesLoading(true);
+    setFilesError(null);
+    try {
+      const res = await onListWorkspaceFiles(dir);
+      setFilesDir(res.dir);
+      setFileEntries(res.entries);
+    } catch (err) {
+      setFilesError(err instanceof Error ? err.message : 'Unable to list workspace files');
+    } finally {
+      setFilesLoading(false);
+    }
+  }, [onListWorkspaceFiles]);
+
+  useEffect(() => {
+    if (rightDrawer === 'files' && onListWorkspaceFiles) {
+      void loadFilesDir(filesDir);
+    }
+  }, [rightDrawer, filesDir, loadFilesDir, onListWorkspaceFiles]);
+
+  const handleOpenFile = async (relPath: string) => {
+    if (!onReadWorkspaceFile) return;
+    setFilesError(null);
+    try {
+      const file = await onReadWorkspaceFile(relPath);
+      setSelectedFile(file);
+    } catch (err) {
+      setFilesError(err instanceof Error ? err.message : 'Unable to read file');
+    }
+  };
+
+  // Smart auto-scroll: stick to bottom only when user is already near bottom
+  const handleScroll = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const isNearBottom = distanceFromBottom <= 80;
+    stickToBottomRef.current = isNearBottom;
+    if (isNearBottom) {
+      setShowJumpToLatest(false);
+    }
+  };
+
+  const scrollToBottom = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+    stickToBottomRef.current = true;
+    setShowJumpToLatest(false);
+  };
+
+  useEffect(() => {
+    if (stickToBottomRef.current && scrollRef.current) {
+      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+      setShowJumpToLatest(false);
+    } else if (scrollRef.current && (feed.length > 0 || streamingText)) {
+      const distanceFromBottom = scrollRef.current.scrollHeight - scrollRef.current.scrollTop - scrollRef.current.clientHeight;
+      if (distanceFromBottom > 80) {
+        setShowJumpToLatest(true);
+      }
+    }
+  }, [feed.length, streamingText, approvals.length]);
+
+  // Snap to bottom when switching sessions
+  useEffect(() => {
+    stickToBottomRef.current = true;
+    setShowJumpToLatest(false);
     if (scrollRef.current) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
-  }, [feed.length, streamingText, approvals.length]);
+  }, [sessionId]);
 
   useEffect(() => {
     const onDocClick = (e: MouseEvent) => {
@@ -400,8 +555,19 @@ export function ChatView({
     }
   };
 
+  const voiceConfigured = Boolean(
+    voiceConfig?.engine === 'browser'
+    || voiceConfig?.endpoint?.trim()
+    || voiceConfig?.binaryPath?.trim()
+    || voiceConfig?.commandTemplate?.trim(),
+  );
+
   const startDictation = async () => {
     setVoiceError(null);
+    if (!voiceConfigured) {
+      setVoiceError('Voice dictation is not configured yet. Download a local speech model or select Browser Speech in Voice Settings.');
+      return;
+    }
     voiceBasePromptRef.current = prompt;
     voiceTranscriptRef.current = '';
     const engine = voiceConfig?.engine ?? 'local-http';
@@ -497,6 +663,48 @@ export function ChatView({
     setVoiceState('idle');
   };
 
+  // Global Alt+M and Escape shortcuts so voice/cancel work even when textarea is not focused
+  const shortcutStateRef = useRef({ voiceState, isRunning, startDictation, stopAndTranscribe, cancelDictation, onCancelRun });
+  shortcutStateRef.current = { voiceState, isRunning, startDictation, stopAndTranscribe, cancelDictation, onCancelRun };
+
+  useEffect(() => {
+    const onGlobalKeyDown = (e: KeyboardEvent) => {
+      const s = shortcutStateRef.current;
+      if (e.altKey && e.key.toLowerCase() === 'm') {
+        e.preventDefault();
+        if (s.voiceState === 'idle') void s.startDictation();
+        else if (s.voiceState === 'recording') void s.stopAndTranscribe();
+        return;
+      }
+      if (e.key === 'Escape') {
+        if (s.voiceState === 'recording') {
+          e.preventDefault();
+          s.cancelDictation();
+          return;
+        }
+        // Only cancel run if not typing inside an inline rename/modal input
+        const activeTag = (document.activeElement as HTMLElement | null)?.tagName?.toLowerCase();
+        const isComposer = document.activeElement === textareaRef.current;
+        if (s.isRunning && (isComposer || (activeTag !== 'input' && activeTag !== 'textarea' && activeTag !== 'select'))) {
+          e.preventDefault();
+          void s.onCancelRun();
+        }
+      }
+    };
+    window.addEventListener('keydown', onGlobalKeyDown);
+    return () => window.removeEventListener('keydown', onGlobalKeyDown);
+  }, []);
+
+  const handleUndoReceipt = async (receiptId: string) => {
+    if (undoingReceiptId) return;
+    setUndoingReceiptId(receiptId);
+    try {
+      await onReverseReceipt(receiptId);
+    } finally {
+      setUndoingReceiptId(null);
+    }
+  };
+
   const [submitting, setSubmitting] = useState(false);
 
   const sendSafe = async (text: string, restoreOnFailure = false) => {
@@ -518,6 +726,7 @@ export function ChatView({
     if (!trimmed || submitting || isRunning) return;
     setPrompt('');
     if (textareaRef.current) textareaRef.current.style.height = 'auto';
+    stickToBottomRef.current = true;
     await sendSafe(trimmed, true);
   };
 
@@ -539,6 +748,16 @@ export function ChatView({
       {/* Minimal Clean Top Header */}
       <header className="chat-header">
         <div className="chat-header-left">
+          {onOpenMobileSidebar && (
+            <button
+              type="button"
+              className="btn subtle mobile-menu-btn"
+              onClick={onOpenMobileSidebar}
+              aria-label="Open navigation menu"
+            >
+              ☰
+            </button>
+          )}
           {editingTitle && sessionId ? (
             <input
               className="chat-title-input"
@@ -591,10 +810,22 @@ export function ChatView({
             <span>{modelConfigured ? modelLabel : 'Configure Model'}</span>
           </button>
 
+          {onListWorkspaceFiles && (
+            <button
+              type="button"
+              className={`header-pill ${rightDrawer === 'files' ? 'active' : ''}`}
+              onClick={() => setRightDrawer(d => (d === 'files' ? 'none' : 'files'))}
+              title="Browse workspace files (read-only)"
+            >
+              <FolderIcon size={14} />
+              <span>Files</span>
+            </button>
+          )}
+
           <button
             type="button"
-            className={`header-pill ${activityOpen ? 'active' : ''}`}
-            onClick={() => setActivityOpen(v => !v)}
+            className={`header-pill ${rightDrawer === 'activity' ? 'active' : ''}`}
+            onClick={() => setRightDrawer(d => (d === 'activity' ? 'none' : 'activity'))}
             title="Toggle recent tool activity & undo history"
           >
             <ActivityIcon size={14} />
@@ -607,7 +838,7 @@ export function ChatView({
       <div className="chat-body-wrap">
         <div className="chat-main-col">
           {/* Conversation Stream */}
-          <div className="chat-scroll" ref={scrollRef}>
+          <div className="chat-scroll" ref={scrollRef} onScroll={handleScroll}>
             <div className="chat-column">
               {!modelConfigured && (
                 <div className="setup-banner">
@@ -660,7 +891,8 @@ export function ChatView({
                         <ToolActivityRow
                           key={item.id}
                           item={item}
-                          onUndo={id => void onReverseReceipt(id)}
+                          undoing={Boolean(item.receiptId && undoingReceiptId === item.receiptId)}
+                          onUndo={id => void handleUndoReceipt(id)}
                         />
                       );
                     }
@@ -695,7 +927,9 @@ export function ChatView({
                       key={v.id}
                       view={v}
                       authorizedView={humanView}
-                      onRunAction={(c, i, t) => void onRunViewAction(c, i, t)}
+                      onPrepareAction={onPrepareViewAction}
+                      onRunAction={(c, i, t, conf) => onRunViewAction(c, i, t, conf)}
+                      onDismiss={onDismissView ? id => void onDismissView(id) : undefined}
                     />
                   ))}
 
@@ -739,6 +973,14 @@ export function ChatView({
               )}
             </div>
           </div>
+
+          {showJumpToLatest && (
+            <div className="jump-latest-wrap">
+              <button type="button" className="jump-latest-btn" onClick={scrollToBottom}>
+                Jump to latest ↓
+              </button>
+            </div>
+          )}
 
           {/* Floating Composer with Per-Chat Mode Picker + Voice Dictation */}
           <div className="composer-wrap">
@@ -801,14 +1043,6 @@ export function ChatView({
                   if (e.key === 'Enter' && !e.shiftKey) {
                     e.preventDefault();
                     void submit();
-                  } else if (e.key === 'Escape' && voiceState === 'recording') {
-                    cancelDictation();
-                  } else if (e.key === 'Escape' && isRunning) {
-                    void onCancelRun();
-                  } else if (e.altKey && e.key.toLowerCase() === 'm') {
-                    e.preventDefault();
-                    if (voiceState === 'idle') void startDictation();
-                    else if (voiceState === 'recording') void stopAndTranscribe();
                   }
                 }}
                 placeholder={`Ask Grantbound to inspect, edit, or test ${workspaceName}…`}
@@ -957,7 +1191,9 @@ export function ChatView({
                     title={
                       voiceState === 'recording'
                         ? 'Stop & transcribe (Alt+M)'
-                        : `Dictate with microphone (${voiceEngineLabel}) · Alt+M`
+                        : voiceConfigured
+                          ? `Dictate with microphone (${voiceEngineLabel}) · Alt+M`
+                          : 'Configure voice dictation in Settings'
                     }
                     aria-label={voiceState === 'recording' ? 'Stop and transcribe voice input' : 'Start voice dictation'}
                     onClick={() => {
@@ -980,7 +1216,7 @@ export function ChatView({
                     <button
                       type="button"
                       className="send-btn"
-                      disabled={!prompt.trim()}
+                      disabled={!prompt.trim() || submitting}
                       onClick={() => void submit()}
                       title="Send message"
                     >
@@ -993,12 +1229,12 @@ export function ChatView({
           </div>
         </div>
 
-        {/* Optional Slide-Over Activity / Undo Drawer (closed by default!) */}
-        {activityOpen && (
+        {/* Optional Slide-Over Activity / Undo Drawer */}
+        {rightDrawer === 'activity' && (
           <aside className="activity-drawer" aria-label="Recent activity and undo">
             <div className="drawer-header">
               <strong>Activity &amp; Undo</strong>
-              <button type="button" className="btn subtle" onClick={() => setActivityOpen(false)}>Close</button>
+              <button type="button" className="btn subtle" onClick={() => setRightDrawer('none')}>Close</button>
             </div>
             <div className="drawer-scroll">
               {receipts.length === 0 ? (
@@ -1006,28 +1242,117 @@ export function ChatView({
                   No tool executions recorded yet. Every action leaves a signed Grantbound receipt here, and file edits can be undone with one click.
                 </div>
               ) : (
-                receipts.slice(0, 40).map(rec => (
-                  <div key={rec.id} className="activity-item">
-                    <div className="activity-item-head">
-                      <strong>{formatCapabilityLabel(rec.capability)}</strong>
-                      <span className={`badge ${rec.status === 'succeeded' ? 'allow' : 'danger'}`}>{rec.status}</span>
+                receipts.slice(0, 40).map(rec => {
+                  const busy = undoingReceiptId === rec.id;
+                  return (
+                    <div key={rec.id} className="activity-item">
+                      <div className="activity-item-head">
+                        <strong>{formatCapabilityLabel(rec.capability)}</strong>
+                        <span className={`badge ${rec.status === 'succeeded' ? 'allow' : 'danger'}`}>{rec.status}</span>
+                      </div>
+                      <div className="activity-item-meta">
+                        <span>{rec.decision.reasonCode}</span>
+                        <span>·</span>
+                        <span>{formatRelativeTime(rec.createdAt)}</span>
+                      </div>
+                      {rec.reversibleBy && rec.status === 'succeeded' && (
+                        <button
+                          type="button"
+                          className="btn subtle full-w"
+                          disabled={Boolean(undoingReceiptId)}
+                          onClick={() => void handleUndoReceipt(rec.id)}
+                        >
+                          <UndoIcon size={12} /> {busy ? 'Undoing…' : 'Undo change'}
+                        </button>
+                      )}
                     </div>
-                    <div className="activity-item-meta">
-                      <span>{rec.decision.reasonCode}</span>
-                      <span>·</span>
-                      <span>{formatRelativeTime(rec.createdAt)}</span>
-                    </div>
-                    {rec.reversibleBy && rec.status === 'succeeded' && (
-                      <button
-                        type="button"
-                        className="btn subtle full-w"
-                        onClick={() => void onReverseReceipt(rec.id)}
-                      >
-                        <UndoIcon size={12} /> Undo change
-                      </button>
-                    )}
+                  );
+                })
+              )}
+            </div>
+          </aside>
+        )}
+
+        {/* Read-Only Workspace Files Drawer */}
+        {rightDrawer === 'files' && (
+          <aside className="activity-drawer files-drawer" aria-label="Workspace files">
+            <div className="drawer-header">
+              <strong>Files · {workspaceName}</strong>
+              <button type="button" className="btn subtle" onClick={() => setRightDrawer('none')}>Close</button>
+            </div>
+            <div className="files-breadcrumb">
+              <button
+                type="button"
+                className="link-btn"
+                onClick={() => {
+                  setSelectedFile(null);
+                  setFilesDir('');
+                }}
+              >
+                root
+              </button>
+              {filesDir && filesDir.split('/').map((part, idx, arr) => {
+                const subPath = arr.slice(0, idx + 1).join('/');
+                return (
+                  <React.Fragment key={subPath}>
+                    <span>/</span>
+                    <button
+                      type="button"
+                      className="link-btn"
+                      onClick={() => {
+                        setSelectedFile(null);
+                        setFilesDir(subPath);
+                      }}
+                    >
+                      {part}
+                    </button>
+                  </React.Fragment>
+                );
+              })}
+            </div>
+            <div className="drawer-scroll">
+              {filesError && <p className="inline-error">{filesError}</p>}
+              {selectedFile ? (
+                <div className="file-preview-pane">
+                  <div className="file-preview-bar">
+                    <button type="button" className="btn subtle tiny" onClick={() => setSelectedFile(null)}>
+                      ← Back
+                    </button>
+                    <code className="mono" title={selectedFile.path}>{selectedFile.path}</code>
+                    <span className="muted-tiny">{selectedFile.sizeBytes} B</span>
                   </div>
-                ))
+                  {selectedFile.truncated && (
+                    <p className="hint-text">Showing first 256 KB of {selectedFile.sizeBytes} bytes.</p>
+                  )}
+                  <pre className="code file-preview-code"><code>{selectedFile.content}</code></pre>
+                </div>
+              ) : filesLoading ? (
+                <div className="sidebar-empty">Loading files…</div>
+              ) : fileEntries.length === 0 ? (
+                <div className="sidebar-empty">Directory is empty.</div>
+              ) : (
+                <div className="file-list">
+                  {fileEntries.map(entry => (
+                    <button
+                      key={entry.path}
+                      type="button"
+                      className="file-list-row"
+                      onClick={() => {
+                        if (entry.kind === 'dir') {
+                          setFilesDir(entry.path);
+                        } else {
+                          void handleOpenFile(entry.path);
+                        }
+                      }}
+                    >
+                      <span className="file-list-kind">{entry.kind === 'dir' ? '📁' : '📄'}</span>
+                      <span className="file-list-name">{entry.name}</span>
+                      {entry.kind === 'file' && entry.sizeBytes !== undefined && (
+                        <span className="muted-tiny">{entry.sizeBytes < 1024 ? `${entry.sizeBytes} B` : `${(entry.sizeBytes / 1024).toFixed(1)} KB`}</span>
+                      )}
+                    </button>
+                  ))}
+                </div>
               )}
             </div>
           </aside>

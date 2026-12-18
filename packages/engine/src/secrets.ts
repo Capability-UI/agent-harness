@@ -280,6 +280,37 @@ export class SecretManager {
     };
   }
 
+  async updateSecretTargets(
+    name: string,
+    allow: string[],
+    scope: SecretScope = this.workspaceRoot ? 'workspace' : 'global',
+  ): Promise<SecretMetadata | null> {
+    const validName = assertSafeVarName(name);
+    const path = secretVaultPath(scope, this.workspaceRoot, this.env);
+    const vault = readVaultSync(path, { strict: true });
+    const existing = vault.secrets[validName];
+    if (!existing) return null;
+    const cleanAllow = allow.map(s => s.trim()).filter(Boolean);
+    const updatedAt = new Date().toISOString();
+    vault.secrets[validName] = {
+      ...existing,
+      allow: cleanAllow,
+      updatedAt,
+    };
+    await writeVault(path, vault);
+    this.invalidateRedactionCache();
+    if (this.registeredCup) {
+      this.registerSecretResources(this.registeredCup);
+    }
+    return {
+      name: validName,
+      scope,
+      allow: cleanAllow,
+      updatedAt,
+      hint: 'encrypted (AES-256-GCM)',
+    };
+  }
+
   async deleteSecret(name: string, scope: SecretScope = this.workspaceRoot ? 'workspace' : 'global'): Promise<boolean> {
     const validName = assertValidVarName(name);
     const path = secretVaultPath(scope, this.workspaceRoot, this.env);

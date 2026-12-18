@@ -16,7 +16,7 @@ export interface UserConfig {
   model?: string;
   cliPath?: string;
   approvalMode?: ApprovalMode;
-  osSandbox?: 'auto' | 'off';
+  osSandbox?: 'auto' | 'strict' | 'off';
   defaultPort?: number;
   recentWorkspaces?: string[];
   theme?: 'dark' | 'light';

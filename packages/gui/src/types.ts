@@ -15,6 +15,7 @@ export interface VoiceConfigDto {
   language?: string;
   apiKeySecret?: string;
   autoSend?: boolean;
+  allowRemoteEndpoint?: boolean;
 }
 
 export interface DetectedCliProviderDto {
@@ -151,6 +152,7 @@ export interface HealthDto {
   policyVersion: string;
   authRequired?: boolean;
   authenticated?: boolean;
+  runningSessionIds?: string[];
 }
 
 export interface BrowseEntryDto {
@@ -270,7 +272,7 @@ export interface StudioSettingsDto {
     model?: string;
     cliPath?: string;
     approvalMode?: ApprovalMode;
-    osSandbox?: 'auto' | 'off';
+    osSandbox?: 'auto' | 'strict' | 'off';
     theme?: 'dark' | 'light';
     voice?: VoiceConfigDto;
   };
@@ -330,6 +332,7 @@ export interface PolicyCatalogEntryDto {
   policy: PolicyDto;
   active: boolean;
   builtIn: boolean;
+  protected?: boolean;
   category: PolicyCategory;
   label: string;
   description: string;
@@ -346,6 +349,47 @@ export interface ReceiptDto {
   reversibleBy?: string;
   createdAt: string;
   decision: { reasonCode: string };
+}
+
+export interface ReceiptChainVerificationDto {
+  valid: boolean;
+  checked?: number;
+  count: number;
+  brokenAt?: number;
+  reason?: string;
+}
+
+export interface PreparedActionDto {
+  capability: string;
+  inputHash: string;
+  requiresConfirmation: boolean;
+  preview: {
+    capability: string;
+    input: unknown;
+    sideEffects: string[];
+    risk: string;
+  };
+  obligations?: Array<{ type: string; mode?: string }>;
+}
+
+export interface WorkspaceFileEntryDto {
+  name: string;
+  path: string;
+  kind: 'dir' | 'file';
+  sizeBytes?: number;
+}
+
+export interface WorkspaceFileContentDto {
+  path: string;
+  content: string;
+  sizeBytes: number;
+  truncated: boolean;
+}
+
+export interface SkillContentDto {
+  name: string;
+  path: string;
+  content: string;
 }
 
 export interface DelegationDto {
@@ -371,6 +415,7 @@ export interface SubagentDto {
   displayName?: string;
   allow: string[];
   model?: string;
+  promptText?: string;
 }
 
 export interface FeedItem {
