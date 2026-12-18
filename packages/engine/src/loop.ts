@@ -17,6 +17,12 @@ import type { SecretManager } from './secrets.js';
 import { nowIso, SessionLog, type SessionEvent } from './session.js';
 import type { Workspace } from './workspace.js';
 
+export interface DeferredApprovalCall {
+  call: ToolCall;
+  requestId: string;
+  inputHash: string;
+}
+
 export interface LoopResult {
   text: string;
   turns: number;
@@ -24,10 +30,12 @@ export interface LoopResult {
   sessionId: string;
   usage?: { inputTokens: number; outputTokens: number; cachedTokens: number };
   provenance?: string[];
+  deferredApprovals?: DeferredApprovalCall[];
 }
 
 export interface ApprovalRequest {
   requestId: string;
+  toolCallId?: string;
   capability: AuthorizedCapability;
   input: unknown;
   inputHash: string;
@@ -37,12 +45,15 @@ export interface ApprovalRequest {
 
 export type ApprovalResponse =
   | { approved: true; confirmation: Confirmation }
-  | { approved: false; reason?: string };
+  | { approved: false; reason?: string; deferred?: boolean; observation?: string };
 
 export interface LoopCallbacks {
+  onTurnStart?: (turn: number) => void;
+  onTurnEnd?: (turn: number, text: string, toolCallCount: number) => void;
   onTextDelta?: (text: string) => void;
   onReasoningDelta?: (text: string) => void;
   onToolStart?: (call: ToolCall) => void;
+  onPolicyChecked?: (call: ToolCall, info: { effect: 'allow' | 'deny'; requiresApproval: boolean; reasonCode?: string }) => void;
   onToolProgress?: (callId: string, chunk: ProgressChunk) => void;
   onToolEnd?: (call: ToolCall, receipt: Receipt, observation: string) => void;
   onApprovalRequired?: (req: ApprovalRequest) => Promise<ApprovalResponse>;
@@ -120,7 +131,13 @@ function needsConfirmation(cap: AuthorizedCapability | undefined): boolean {
   if (!cap) return false;
   if (cap.confirmation !== 'none') return true;
   return cap.obligations.some(
-    o => o.type === 'require_confirmation' || o.type === 'preview_changes' || o.type === 'human_review',
+    o => (o.type === 'require_confirmation' && o.mode !== 'none') || o.type === 'preview_changes' || o.type === 'human_review',
+  );
+}
+
+function decisionNeedsConfirmation(obligations: AuthorizedCapability['obligations']): boolean {
+  return obligations.some(
+    o => (o.type === 'require_confirmation' && o.mode !== 'none') || o.type === 'preview_changes' || o.type === 'human_review',
   );
 }
 
@@ -135,6 +152,7 @@ export async function runAgentLoop(options: {
   session: SessionLog;
   secrets?: SecretManager;
   channel?: string;
+  purpose?: string;
   onBehalfOf?: { id: string; type: ActorType };
   checkpoints?: CheckpointManager;
   signal?: AbortSignal;
@@ -144,7 +162,19 @@ export async function runAgentLoop(options: {
   initialProvenance?: string[];
   maxConsecutiveFailures?: number;
   tokenBudget?: number;
-}): Promise<LoopResult> {
+  /** Optional threshold above which tools are deferred behind a built-in search_tools selector (e.g. 40). */
+  toolDeferralThreshold?: number;
+  /** Optional explicit initial active tool names when tool deferral is active. */
+  initialActiveTools?: string[];
+  /** Optional additional Grantbound context (static or live getter) merged into project/authorize/prepare/execute. */
+  extraContext?: Record<string, unknown> | (() => Record<string, unknown>);
+  /** Optional filter over projected AuthorizedCapability entries (e.g. channel capability ceilings). */
+  filterCapabilities?: (cap: AuthorizedCapability) => boolean;
+  /** Optional predicate forcing confirmation even when capability/policy confirmation is 'none'. */
+  forceConfirmation?: (call: ToolCall, cap: AuthorizedCapability) => boolean;
+  /** Optional max tool calls executed per assistant turn. */
+  maxToolCallsPerTurn?: number;
+}): Promise<LoopResult & { messages?: ChatMessage[] }> {
   const {
     grantbound,
     coder,
@@ -156,6 +186,7 @@ export async function runAgentLoop(options: {
     session,
     secrets,
     channel = 'cli',
+    purpose = 'coding',
     onBehalfOf,
     checkpoints,
     signal,
@@ -163,11 +194,31 @@ export async function runAgentLoop(options: {
     hooks,
     maxConsecutiveFailures = 5,
     tokenBudget,
+    toolDeferralThreshold,
+    extraContext,
+    filterCapabilities,
+    forceConfirmation,
+    maxToolCallsPerTurn,
   } = options;
+
+  const resolveContext = (): Record<string, unknown> => {
+    const extra = typeof extraContext === 'function' ? extraContext() : (extraContext ?? {});
+    return {
+      ...extra,
+      purpose,
+      channel,
+      workspace: workspace.root,
+      sessionId: session.id,
+      provenance: [...sessionProvenance],
+      onBehalfOf,
+    };
+  };
 
   const sessionProvenance = new Set<string>(options.initialProvenance ?? []);
   const provenanceKey = () => [...sessionProvenance].sort().join(',');
   const usage = { inputTokens: 0, outputTokens: 0, cachedTokens: 0 };
+  const unlockedDeferredTools = new Set<string>(options.initialActiveTools ?? []);
+  const deferredApprovals: DeferredApprovalCall[] = [];
 
   // Register approval callback so in-process subagents spawned during this session inherit human approval prompts
   let registeredApprovalCallback = false;
@@ -185,37 +236,67 @@ export async function runAgentLoop(options: {
     // Re-project AuthorizedView on demand so actionTokens and obligations always reflect live policies & provenance
     const projectView = async () => {
       const pKey = provenanceKey();
+      const ctx = resolveContext();
       const view = await grantbound.project({
         subject: coder,
         goal,
-        context: {
-          purpose: 'coding',
-          channel,
-          workspace: workspace.root,
-          sessionId: session.id,
-          provenance: [...sessionProvenance],
-          onBehalfOf,
-        },
+        context: ctx,
       });
+      const visibleCaps = filterCapabilities ? view.capabilities.filter(filterCapabilities) : view.capabilities;
       const byId = new Map<string, AuthorizedCapability>();
-      for (const cap of view.capabilities) byId.set(cap.id, cap);
-      return { view, byId, tools: view.capabilities.map(toToolSpec), provenanceKey: pKey };
+      const availableTokens = new Map<string, string>();
+      for (const cap of visibleCaps) {
+        byId.set(cap.id, cap);
+        if (cap.actionToken) availableTokens.set(cap.id, cap.actionToken);
+      }
+      const allTools = visibleCaps.map(toToolSpec);
+      let tools = allTools;
+      if (toolDeferralThreshold && allTools.length > toolDeferralThreshold) {
+        const searchTool: ToolSpec = {
+          name: 'search_tools',
+          description: `Search ${allTools.length} authorized capabilities by keyword to load their schemas into this turn.`,
+          inputSchema: {
+            type: 'object',
+            required: ['query'],
+            properties: {
+              query: { type: 'string', description: 'Keyword or capability prefix to search.' },
+              limit: { type: 'number', description: 'Max tools to load (default 15, max 30).' },
+            },
+          },
+        };
+        const activeList = allTools.filter((t, idx) => idx < Math.min(12, toolDeferralThreshold) || unlockedDeferredTools.has(t.name));
+        tools = [searchTool, ...activeList];
+      }
+      return { view, byId, availableTokens, allTools, tools, provenanceKey: pKey, contextGuard: Boolean(ctx.externalInputGuardrail) };
     };
 
     let projectedView = await projectView();
     const ensureFreshView = async () => {
-      if (projectedView.view.policyVersion !== grantbound.policy.version() || projectedView.provenanceKey !== provenanceKey()) {
+      const ctxGuard = Boolean(resolveContext().externalInputGuardrail);
+      if (
+        projectedView.view.policyVersion !== grantbound.policy.version()
+        || projectedView.provenanceKey !== provenanceKey()
+        || projectedView.contextGuard !== ctxGuard
+      ) {
         projectedView = await projectView();
       }
       return projectedView;
     };
+    const claimActionToken = (capId: string): string | undefined => {
+      const tok = projectedView.availableTokens.get(capId);
+      if (tok) projectedView.availableTokens.delete(capId);
+      return tok;
+    };
+
     const messages: ChatMessage[] = options.initialMessages
-      ? [...options.initialMessages, { role: 'user', content: goal }]
+      ? [...options.initialMessages, ...(goal ? [{ role: 'user' as const, content: goal }] : [])]
       : [
           { role: 'system', content: buildSystemPrompt(state, workspace.root, goal) },
           { role: 'user', content: goal },
         ];
-    await session.append({ kind: 'user', at: nowIso(), text: goal });
+    if (goal) {
+      await session.append({ kind: 'user', at: nowIso(), text: goal });
+    }
 
     let lastText = '';
     let consecutiveFailures = 0;
@@ -224,17 +305,30 @@ export async function runAgentLoop(options: {
     for (let turn = 1; turn <= maxTurns; turn++) {
       if (signal?.aborted) {
         await session.append({ kind: 'stop', at: nowIso(), reason: 'aborted' });
-        return { text: lastText, turns: turn - 1, stopReason: 'aborted', sessionId: session.id, usage, provenance: [...sessionProvenance] };
+        return { text: lastText, turns: turn - 1, stopReason: 'aborted', sessionId: session.id, usage, provenance: [...sessionProvenance], messages };
       }
       if (tokenBudget && usage.inputTokens + usage.outputTokens >= tokenBudget) {
         await session.append({ kind: 'stop', at: nowIso(), reason: 'budget_exceeded' });
-        return { text: lastText, turns: turn - 1, stopReason: 'budget_exceeded', sessionId: session.id, usage, provenance: [...sessionProvenance] };
+        return { text: lastText, turns: turn - 1, stopReason: 'budget_exceeded', sessionId: session.id, usage, provenance: [...sessionProvenance], messages };
       }
 
       // Re-project if policy version or session provenance changed
       await ensureFreshView();
 
+      callbacks?.onTurnStart?.(turn);
+
       const compacted = await compactMessages(messages);
+      if (compacted.compacted) {
+        messages.splice(0, messages.length, ...compacted.messages);
+        const summaryMsg = compacted.messages[2]?.content ?? '';
+        await session.append({
+          kind: 'compaction',
+          at: nowIso(),
+          droppedCount: compacted.droppedCount,
+          estimatedTokens: compacted.estimatedTokens,
+          summary: summaryMsg.slice(0, 1000),
+        });
+      }
       const masked = compacted.messages;
       const assistant = model.stream
         ? await model.stream(masked, projectedView.tools, {
@@ -242,7 +336,7 @@ export async function runAgentLoop(options: {
             onTextDelta: callbacks?.onTextDelta,
             onReasoningDelta: callbacks?.onReasoningDelta,
           })
-        : await model.complete(masked, projectedView.tools);
+        : await model.complete(masked, projectedView.tools, signal);
 
       if (assistant.usage) {
         usage.inputTokens += assistant.usage.inputTokens;
@@ -250,15 +344,28 @@ export async function runAgentLoop(options: {
         usage.cachedTokens += assistant.usage.cachedTokens ?? 0;
       }
 
+      const turnToolCalls =
+        maxToolCallsPerTurn && assistant.toolCalls.length > maxToolCallsPerTurn
+          ? assistant.toolCalls.slice(0, maxToolCallsPerTurn)
+          : assistant.toolCalls;
+
+      callbacks?.onTurnEnd?.(turn, assistant.text, turnToolCalls.length);
+
       lastText = assistant.text;
       messages.push({
         role: 'assistant',
         content: assistant.text,
-        toolCalls: assistant.toolCalls.length ? assistant.toolCalls : undefined,
+        toolCalls: turnToolCalls.length ? turnToolCalls : undefined,
       });
-      await session.append({ kind: 'assistant', at: nowIso(), text: assistant.text });
+      await session.append({
+        kind: 'assistant',
+        at: nowIso(),
+        text: assistant.text,
+        ...(turnToolCalls.length ? { toolCalls: turnToolCalls } : {}),
+        ...(assistant.usage ? { usage: assistant.usage } : {}),
+      });
 
-      if (assistant.toolCalls.length === 0) {
+      if (turnToolCalls.length === 0) {
         if (hooks?.onStop) {
           const decision = await hooks.onStop({ turns: turn, text: lastText, workspace });
           if (decision && !decision.allowStop && turn < maxTurns) {
@@ -270,36 +377,68 @@ export async function runAgentLoop(options: {
         }
         const stop: SessionEvent = { kind: 'stop', at: nowIso(), reason: 'model_halt' };
         await session.append(stop);
-        return { text: lastText, turns: turn, stopReason: 'model_halt', sessionId: session.id, usage, provenance: [...sessionProvenance] };
+        return { text: lastText, turns: turn, stopReason: 'model_halt', sessionId: session.id, usage, provenance: [...sessionProvenance], messages };
       }
 
-      const isParallelSafeReadOnly = (call: ToolCall): boolean => {
+      const isParallelSafeReadOnly = async (call: ToolCall): Promise<boolean> => {
+        if (call.name === 'search_tools') return false;
         const cap = projectedView.byId.get(call.name);
         if (!cap || needsConfirmation(cap)) return false;
+        if (forceConfirmation && forceConfirmation(call, cap)) return false;
         if (cap.sideEffects && cap.sideEffects.length > 0) return false;
         if (call.name === 'harness.subagent.run') return false;
         const res = grantbound.getResource(call.name);
         if (res?.provenanceTags && res.provenanceTags.length > 0) return false;
+        if (res?.metadata && (res.metadata as Record<string, unknown>).trust === 'untrusted') return false;
+        // Also evaluate input-conditioned obligations so a read tool with input-conditioned confirmation is never batched
+        const parsed = parseArgs(call.arguments);
+        if (parsed && typeof parsed === 'object' && '_invalid_json' in parsed) return false;
+        const inputDec = await grantbound.authorize({
+          subject: coder,
+          operation: cap.operation,
+          resource: res ?? { id: call.name },
+          proposedInput: parsed,
+          purpose,
+          context: resolveContext(),
+        });
+        if (inputDec.effect !== 'allow' || decisionNeedsConfirmation(inputDec.obligations)) return false;
         return true;
       };
 
-      for (let i = 0; i < assistant.toolCalls.length; ) {
+      for (let i = 0; i < turnToolCalls.length; ) {
         if (signal?.aborted) break;
         await ensureFreshView();
 
+        // Handle built-in search_tools meta-tool when tool deferral is active
+        const firstCall = turnToolCalls[i]!;
+        if (firstCall.name === 'search_tools' && toolDeferralThreshold) {
+          i += 1;
+          const parsed = parseArgs(firstCall.arguments) as { query?: string; limit?: number };
+          const q = String(parsed?.query ?? '').toLowerCase().trim();
+          const lim = typeof parsed?.limit === 'number' && Number.isFinite(parsed.limit) ? Math.min(Math.max(1, Math.floor(parsed.limit)), 30) : 15;
+          const matched = projectedView.allTools
+            .filter(t => !q || t.name.toLowerCase().includes(q) || t.description.toLowerCase().includes(q))
+            .slice(0, lim);
+          for (const m of matched) unlockedDeferredTools.add(m.name);
+          projectedView = await projectView();
+          const obs = JSON.stringify({ loaded: matched.map(m => ({ name: m.name, description: m.description })) }, null, 2);
+          messages.push({ role: 'tool', content: obs, toolCallId: firstCall.id });
+          continue;
+        }
+
         // Group contiguous read-only tool calls (2+) to run concurrently for lower latency
-        const batch: ToolCall[] = [assistant.toolCalls[i]!];
-        if (isParallelSafeReadOnly(batch[0]!)) {
-          while (i + batch.length < assistant.toolCalls.length && isParallelSafeReadOnly(assistant.toolCalls[i + batch.length]!)) {
-            batch.push(assistant.toolCalls[i + batch.length]!);
+        const batch: ToolCall[] = [firstCall];
+        if (await isParallelSafeReadOnly(firstCall)) {
+          while (i + batch.length < turnToolCalls.length && (await isParallelSafeReadOnly(turnToolCalls[i + batch.length]!))) {
+            batch.push(turnToolCalls[i + batch.length]!);
           }
         }
         i += batch.length;
 
-        let batchResults: Array<{ call: ToolCall; failed: boolean }>;
+        let batchResults: Array<{ call: ToolCall; failed: boolean; deferred?: DeferredApprovalCall }>;
         if (batch.length > 1) {
           const perCallMessages: ChatMessage[][] = batch.map(() => []);
-          const failures = await Promise.all(
+          const outcomes = await Promise.all(
             batch.map((call, idx) =>
               dispatchTool({
                 grantbound,
@@ -310,9 +449,13 @@ export async function runAgentLoop(options: {
                 messages: perCallMessages[idx]!,
                 call,
                 channel,
+                purpose,
                 onBehalfOf,
+                resolveContext,
+                forceConfirmation,
                 sessionProvenance,
                 authorizedCap: projectedView.byId.get(call.name),
+                actionToken: claimActionToken(call.name),
                 refreshView: ensureFreshView,
                 checkpoints,
                 signal,
@@ -322,10 +465,10 @@ export async function runAgentLoop(options: {
             ),
           );
           for (const msgs of perCallMessages) messages.push(...msgs);
-          batchResults = batch.map((call, idx) => ({ call, failed: failures[idx]! }));
+          batchResults = batch.map((call, idx) => ({ call, failed: outcomes[idx]!.failed, deferred: outcomes[idx]!.deferred }));
         } else {
           const call = batch[0]!;
-          const failed = await dispatchTool({
+          const outcome = await dispatchTool({
             grantbound,
             coder,
             workspace,
@@ -334,19 +477,27 @@ export async function runAgentLoop(options: {
             messages,
             call,
             channel,
+            purpose,
             onBehalfOf,
+            resolveContext,
+            forceConfirmation,
             sessionProvenance,
             authorizedCap: projectedView.byId.get(call.name),
+            actionToken: claimActionToken(call.name),
             refreshView: ensureFreshView,
             checkpoints,
             signal,
             callbacks,
             hooks,
           });
-          batchResults = [{ call, failed }];
+          batchResults = [{ call, failed: outcome.failed, deferred: outcome.deferred }];
         }
 
-        for (const { call, failed } of batchResults) {
+        for (const { call, failed, deferred } of batchResults) {
+          if (deferred) {
+            deferredApprovals.push(deferred);
+            continue;
+          }
           if (failed) {
             const sig = `${call.name}:${call.arguments}`;
             consecutiveFailures = sig === lastFailureSignature ? consecutiveFailures + 1 : 1;
@@ -360,6 +511,7 @@ export async function runAgentLoop(options: {
                 sessionId: session.id,
                 usage,
                 provenance: [...sessionProvenance],
+                messages,
               };
             }
           } else {
@@ -368,10 +520,24 @@ export async function runAgentLoop(options: {
           }
         }
       }
+
+      if (deferredApprovals.length > 0) {
+        await session.append({ kind: 'stop', at: nowIso(), reason: 'awaiting_approval' });
+        return {
+          text: lastText,
+          turns: turn,
+          stopReason: 'awaiting_approval',
+          sessionId: session.id,
+          usage,
+          provenance: [...sessionProvenance],
+          messages,
+          deferredApprovals,
+        };
+      }
     }
 
     await session.append({ kind: 'stop', at: nowIso(), reason: 'max_turns' });
-    return { text: lastText, turns: maxTurns, stopReason: 'max_turns', sessionId: session.id, usage, provenance: [...sessionProvenance] };
+    return { text: lastText, turns: maxTurns, stopReason: 'max_turns', sessionId: session.id, usage, provenance: [...sessionProvenance], messages };
   } finally {
     if (registeredApprovalCallback) {
       activeApprovalCallbacks.get(grantbound)?.delete(session.id);
@@ -388,25 +554,30 @@ async function dispatchTool(options: {
   messages: ChatMessage[];
   call: ToolCall;
   channel: string;
+  purpose: string;
   onBehalfOf?: { id: string; type: ActorType };
+  resolveContext: () => Record<string, unknown>;
+  forceConfirmation?: (call: ToolCall, cap: AuthorizedCapability) => boolean;
   sessionProvenance: Set<string>;
   authorizedCap?: AuthorizedCapability;
-  refreshView: () => Promise<{ byId: Map<string, AuthorizedCapability> }>;
+  actionToken?: string;
+  refreshView: () => Promise<{ byId: Map<string, AuthorizedCapability>; availableTokens: Map<string, string> }>;
   checkpoints?: CheckpointManager;
   signal?: AbortSignal;
   callbacks?: LoopCallbacks;
   hooks?: LifecycleHooks;
-}): Promise<boolean> {
+}): Promise<{ failed: boolean; deferred?: DeferredApprovalCall }> {
   const {
     grantbound,
     coder,
-    workspace,
     session,
     secrets,
     messages,
     call,
-    channel,
+    purpose,
     onBehalfOf,
+    resolveContext,
+    forceConfirmation,
     sessionProvenance,
     refreshView,
     checkpoints,
@@ -415,6 +586,7 @@ async function dispatchTool(options: {
     hooks,
   } = options;
   let authorizedCap = options.authorizedCap;
+  let actionToken = options.actionToken;
 
   callbacks?.onToolStart?.(call);
 
@@ -422,8 +594,8 @@ async function dispatchTool(options: {
   if (input && typeof input === 'object' && '_invalid_json' in input) {
     const observation = 'Malformed tool arguments. Resend valid JSON.';
     messages.push({ role: 'tool', content: observation, toolCallId: call.id });
-    await session.append({ kind: 'denied', at: nowIso(), name: call.name, reason: 'malformed_json' });
-    return true;
+    await session.append({ kind: 'denied', at: nowIso(), name: call.name, reason: 'malformed_json', toolCallId: call.id });
+    return { failed: true };
   }
 
   if (hooks?.preTool) {
@@ -431,43 +603,69 @@ async function dispatchTool(options: {
     if (pre && !pre.allow) {
       const observation = `Blocked by pre-tool hook: ${pre.reason ?? 'policy'}`;
       messages.push({ role: 'tool', content: observation, toolCallId: call.id });
-      await session.append({ kind: 'denied', at: nowIso(), name: call.name, reason: pre.reason ?? 'hook_blocked' });
-      return true;
+      await session.append({ kind: 'denied', at: nowIso(), name: call.name, reason: pre.reason ?? 'hook_blocked', toolCallId: call.id });
+      return { failed: true };
     }
   }
 
-  const context = {
-    purpose: 'coding',
-    channel,
-    workspace: workspace.root,
-    sessionId: session.id,
-    provenance: [...sessionProvenance],
-    onBehalfOf,
-  };
+  const context = resolveContext();
+
+  // Evaluate input-conditioned obligations via authorize({ proposedInput }) so conditional confirmation policies are never skipped
+  let inputConditionNeedsConfirm = false;
+  let preCheckDeniedReason: string | undefined;
+  if (authorizedCap) {
+    const capRes = grantbound.getResource(call.name);
+    const inputDecision = await grantbound.authorize({
+      subject: coder,
+      operation: authorizedCap.operation,
+      resource: capRes ?? { id: call.name },
+      proposedInput: input,
+      purpose,
+      context,
+    });
+    if (inputDecision.effect === 'deny') {
+      preCheckDeniedReason = inputDecision.reasonCode;
+    } else {
+      inputConditionNeedsConfirm = decisionNeedsConfirmation(inputDecision.obligations);
+    }
+  }
+
+  const forcedConfirm = Boolean(authorizedCap && forceConfirmation && forceConfirmation(call, authorizedCap));
+  const willNeedConfirm = Boolean(
+    !preCheckDeniedReason
+    && authorizedCap
+    && (needsConfirmation(authorizedCap) || inputConditionNeedsConfirm || forcedConfirm),
+  );
+  if (preCheckDeniedReason) {
+    callbacks?.onPolicyChecked?.(call, { effect: 'deny', requiresApproval: false, reasonCode: preCheckDeniedReason });
+  } else if (authorizedCap) {
+    callbacks?.onPolicyChecked?.(call, { effect: 'allow', requiresApproval: willNeedConfirm });
+  }
 
   // Check if confirmation is required via Grantbound prepare() + human approval callback
   let confirmation: Confirmation | undefined;
   let preparedRequestId: string | undefined;
 
-  if (authorizedCap && needsConfirmation(authorizedCap) && callbacks?.onApprovalRequired) {
+  if (willNeedConfirm && authorizedCap && callbacks?.onApprovalRequired) {
     try {
       const policyVersionBefore = grantbound.policy.version();
       const prepared = await grantbound.prepare({
         subject: coder,
         capability: call.name,
         input,
-        purpose: 'coding',
+        purpose,
         context,
       });
       const preparedNeedsConfirmation =
         authorizedCap.confirmation !== 'none'
-        || prepared.obligations.some(
-          o => o.type === 'require_confirmation' || o.type === 'preview_changes' || o.type === 'human_review',
-        );
+        || forcedConfirm
+        || decisionNeedsConfirmation(prepared.obligations);
       if (preparedNeedsConfirmation) {
         preparedRequestId = prepared.request.requestId;
+        const reqId = prepared.request.requestId ?? call.id;
         const approval = await callbacks.onApprovalRequired({
-          requestId: prepared.request.requestId ?? call.id,
+          requestId: reqId,
+          toolCallId: call.id,
           capability: authorizedCap,
           input,
           inputHash: prepared.inputHash,
@@ -475,10 +673,19 @@ async function dispatchTool(options: {
           obligations: prepared.obligations,
         });
         if (!approval.approved) {
-          const observation = `User denied ${call.name}: ${approval.reason ?? 'rejected'}`;
+          if (approval.deferred) {
+            const observation = approval.observation ?? `Waiting for approval: ${call.name}`;
+            messages.push({ role: 'tool', content: observation, toolCallId: call.id });
+            await session.append({ kind: 'denied', at: nowIso(), name: call.name, reason: 'AWAITING_APPROVAL', toolCallId: call.id });
+            return {
+              failed: false,
+              deferred: { call, requestId: reqId, inputHash: prepared.inputHash },
+            };
+          }
+          const observation = approval.observation ?? `User denied ${call.name}: ${approval.reason ?? 'rejected'}`;
           messages.push({ role: 'tool', content: observation, toolCallId: call.id });
-          await session.append({ kind: 'denied', at: nowIso(), name: call.name, reason: 'USER_DENIED' });
-          return true;
+          await session.append({ kind: 'denied', at: nowIso(), name: call.name, reason: 'USER_DENIED', toolCallId: call.id });
+          return { failed: true };
         }
         confirmation = approval.confirmation;
         // If policyVersion changed during approval (e.g. "Always Allow" added a new allowlist policy),
@@ -486,11 +693,13 @@ async function dispatchTool(options: {
         if (grantbound.policy.version() !== policyVersionBefore) {
           const refreshed = await refreshView();
           authorizedCap = refreshed.byId.get(call.name);
+          actionToken = refreshed.availableTokens.get(call.name);
+          if (actionToken) refreshed.availableTokens.delete(call.name);
           const rePrepared = await grantbound.prepare({
             subject: coder,
             capability: call.name,
             input,
-            purpose: 'coding',
+            purpose,
             context,
           });
           preparedRequestId = rePrepared.request.requestId;
@@ -510,8 +719,8 @@ async function dispatchTool(options: {
     subject: coder,
     capability: call.name,
     input,
-    purpose: 'coding',
-    actionToken: authorizedCap?.actionToken,
+    purpose,
+    actionToken,
     confirmation,
     onBehalfOf,
     signal,
@@ -564,8 +773,8 @@ async function dispatchTool(options: {
   callbacks?.onToolEnd?.(call, receipt, observation);
 
   if (receipt.status === 'denied') {
-    await session.append({ kind: 'denied', at: nowIso(), name: call.name, reason: receipt.decision.reasonCode });
-    return true;
+    await session.append({ kind: 'denied', at: nowIso(), name: call.name, reason: receipt.decision.reasonCode, toolCallId: call.id });
+    return { failed: true };
   }
   await session.append({
     kind: 'tool',
@@ -575,6 +784,7 @@ async function dispatchTool(options: {
     observation,
     receiptId: receipt.id,
     status: receipt.status,
+    toolCallId: call.id,
   });
-  return receipt.status !== 'succeeded';
+  return { failed: receipt.status !== 'succeeded' };
 }

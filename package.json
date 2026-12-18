@@ -41,8 +41,12 @@
     "node": ">=22.5"
   },
   "license": "MIT",
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org"
+  },
   "dependencies": {
-    "@grantbound/core": "git+https://github.com/Grantbound/grantbound.git#0c14b7836ad6409dd4cabd81b91f75b29578f3f2",
+    "@grantbound/core": "git+https://github.com/Grantbound/grantbound.git#a8ac10e8e003180bddf2e5cac28e17a71dcbfced",
     "@grantbound/harness-engine": "*",
     "@grantbound/harness-server": "*",
     "@grantbound/harness-tui": "*"

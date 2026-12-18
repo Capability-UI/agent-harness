@@ -1,8 +1,8 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { isAbsolute, relative, sep } from 'node:path';
+import { isAbsolute, join, relative, sep } from 'node:path';
 import type { ProgressChunk } from '@grantbound/core';
-import { BASH_TIMEOUT_MS } from './constants.js';
+import { BASH_TIMEOUT_MS, HARNESS_DIR } from './constants.js';
 import { getSensitiveHostDirs, type Workspace } from './workspace.js';
 
 const MAX_BUFFER_BYTES = 2 * 1024 * 1024;
@@ -50,16 +50,18 @@ export function escapeSbplString(value: string): string {
   return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 }
 
-/** Build a hardened macOS Seatbelt (SBPL) profile with escaped path literals and sensitive directory read denial. */
+/** Build a hardened macOS Seatbelt (SBPL) profile with escaped path literals, sensitive directory read denial, and .harness/ write protection. */
 export function buildSeatbeltProfile(workspaceRoot: string, allowNetwork: boolean, sensitiveDirs: string[] = getSensitiveHostDirs()): string {
   const wsEsc = escapeSbplString(workspaceRoot);
+  const harnessEsc = escapeSbplString(join(workspaceRoot, HARNESS_DIR));
   const denyReads = sensitiveDirs
     .filter(d => !isAncestorPath(d, workspaceRoot))
     .map(d => `(subpath "${escapeSbplString(d)}")`)
     .join(' ');
   const denyReadClause = denyReads ? `(deny file-read* ${denyReads})` : '';
   const netClause = allowNetwork ? '' : '(deny network*)';
-  return `(version 1)(allow default)${netClause}${denyReadClause}(deny file-write* (subpath "/"))(allow file-write* (subpath "${wsEsc}") (subpath "/tmp") (subpath "/private/tmp"))`;
+  // SBPL is last-match-wins: deny .harness/ writes AFTER allowing workspace writes so sandboxed shell commands cannot tamper with policies/DB/receipts.
+  return `(version 1)(allow default)${netClause}${denyReadClause}(deny file-write* (subpath "/"))(allow file-write* (subpath "${wsEsc}") (subpath "/tmp") (subpath "/private/tmp"))(deny file-write* (subpath "${harnessEsc}"))`;
 }
 
 function isAncestorPath(candidate: string, target: string): boolean {
@@ -117,8 +119,10 @@ export interface SandboxedCommandOptions {
   timeoutMs?: number;
   signal?: AbortSignal;
   onProgress?: (chunk: ProgressChunk) => void;
-  osSandbox?: 'auto' | 'off';
+  osSandbox?: 'auto' | 'strict' | 'off';
   allowNetwork?: boolean;
+  /** Optional POSIX resource limits applied to shell executions (CPU seconds, max open files). */
+  rlimits?: { cpuSeconds?: number; maxFiles?: number };
 }
 
 export interface SandboxedCommandResult {
@@ -151,14 +155,31 @@ function killProcessGroup(pid: number | undefined, sig: NodeJS.Signals): void {
 }
 
 export async function runSandboxedCommand(options: SandboxedCommandOptions): Promise<SandboxedCommandResult> {
-  const { workspace, command, argv, extraEnv, redact, redactMaxLen, timeoutMs = BASH_TIMEOUT_MS, signal, onProgress, osSandbox = 'off', allowNetwork = false } = options;
+  const { workspace, command, argv, extraEnv, redact, redactMaxLen, timeoutMs = BASH_TIMEOUT_MS, signal, onProgress, osSandbox = 'auto', allowNetwork = false, rlimits } = options;
   if (!argv && (!command || !command.trim())) throw new Error('COMMAND_REQUIRED');
 
   const env = { ...scrubEnv(process.env), ...(extraEnv ?? {}) };
-  const sandbox: OsSandboxKind = osSandbox === 'auto' ? detectOsSandbox() : 'none';
+  const sandbox: OsSandboxKind = osSandbox === 'off' ? 'none' : detectOsSandbox();
+  if (osSandbox === 'strict' && sandbox === 'none') {
+    throw new Error('OS_SANDBOX_UNAVAILABLE: osSandbox="strict" requires bwrap (Linux) or sandbox-exec (macOS)');
+  }
+
+  let effectiveCommand = command;
+  if (!argv && effectiveCommand && process.platform !== 'win32' && rlimits) {
+    const prefixes: string[] = [];
+    if (typeof rlimits.cpuSeconds === 'number' && Number.isFinite(rlimits.cpuSeconds) && rlimits.cpuSeconds > 0) {
+      prefixes.push(`ulimit -t ${Math.floor(rlimits.cpuSeconds)} 2>/dev/null || true`);
+    }
+    if (typeof rlimits.maxFiles === 'number' && Number.isFinite(rlimits.maxFiles) && rlimits.maxFiles > 0) {
+      prefixes.push(`ulimit -n ${Math.floor(rlimits.maxFiles)} 2>/dev/null || true`);
+    }
+    if (prefixes.length > 0) {
+      effectiveCommand = `${prefixes.join('; ')}; ${effectiveCommand}`;
+    }
+  }
 
   const targetBin = argv ? argv[0] : 'bash';
-  const targetArgs = argv ? argv[1] : ['--noprofile', '--norc', '-c', command!];
+  const targetArgs = argv ? argv[1] : ['--noprofile', '--norc', '-c', effectiveCommand!];
 
   let bin = targetBin;
   let args = targetArgs;
@@ -170,11 +191,14 @@ export async function runSandboxedCommand(options: SandboxedCommandOptions): Pro
         maskArgs.push('--tmpfs', dir);
       }
     }
+    const harnessDirPath = join(workspace.root, HARNESS_DIR);
+    const harnessRoArgs = existsSync(harnessDirPath) ? ['--ro-bind', harnessDirPath, harnessDirPath] : [];
     bin = 'bwrap';
     args = [
       '--ro-bind', '/', '/',
       ...maskArgs,
       '--bind', workspace.root, workspace.root,
+      ...harnessRoArgs,
       '--dev', '/dev',
       '--proc', '/proc',
       '--tmpfs', '/tmp',

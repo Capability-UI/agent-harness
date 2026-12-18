@@ -6,7 +6,7 @@ import { installSubagentResourcePolicies } from './grants.js';
 import { ensureHarnessLayout, loadHarnessState } from './harness-state.js';
 import { coderSubject } from './host.js';
 import { runAgentLoop, type LoopCallbacks, type LoopResult } from './loop.js';
-import type { LanguageModel } from './provider.js';
+import { createModel, type LanguageModel } from './provider.js';
 import { registerMemoryResource } from './resources.js';
 import { SecretManager } from './secrets.js';
 import { SessionLog } from './session.js';
@@ -41,6 +41,7 @@ export async function runNamedSubagent(options: {
   const sub = subagentSubject(spec.name, options.workspace.root);
   const parent = options.parentSubject ?? coderSubject(options.workspace.root);
   const ttlMs = options.ttlMs ?? 15 * 60_000;
+  const childSessionId = randomUUID();
 
   // Isolate subagent's own memory/session resources via Grantbound policies (read own only)
   installSubagentResourcePolicies(options.grantbound, sub.id);
@@ -54,6 +55,12 @@ export async function runNamedSubagent(options: {
   try {
     for (const capId of spec.allow) {
       if (!options.grantbound.getResource(capId)) continue;
+      const parentCtx = {
+        purpose: 'coding',
+        workspace: options.workspace.root,
+        ...(options.parentSessionId ? { sessionId: options.parentSessionId } : {}),
+        provenance: options.initialProvenance ?? [],
+      };
       const grant = await options.grantbound.delegate({
         from: parent,
         to: sub,
@@ -62,31 +69,27 @@ export async function runNamedSubagent(options: {
         purpose: 'coding',
         expiresInMs: ttlMs,
         maxDepth: 0,
+        context: parentCtx,
       });
       grants.push(grant);
 
-      // Propagate active parent approval obligations (e.g. ask/allowlist mode) onto the subagent
-      // so delegating a guarded capability to a subagent can never strip human confirmation requirements.
+      // Propagate active parent approval obligations (e.g. ask/allowlist mode) onto this specific child session
       const parentDecision = await options.grantbound.authorize({
         subject: parent,
         operation: 'execute',
         resource: { id: capId },
         purpose: 'coding',
-        context: {
-          purpose: 'coding',
-          workspace: options.workspace.root,
-          ...(options.parentSessionId ? { sessionId: options.parentSessionId } : {}),
-          provenance: options.initialProvenance ?? [],
-        },
+        context: parentCtx,
       });
       if (parentDecision.obligations.length > 0) {
-        const polId = `sub-mode-${sub.id}-${grant.id}-${capId}`;
+        const polId = `sub-mode-${sub.id}-${childSessionId}-${capId}`;
         options.grantbound.policy.replace({
           id: polId,
           effect: 'allow',
           principal: { id: sub.id },
           operation: 'execute',
           resource: { id: capId },
+          conditions: [{ field: 'context.sessionId', op: 'eq', value: childSessionId }],
           obligations: parentDecision.obligations,
           priority: 20,
         });
@@ -96,14 +99,15 @@ export async function runNamedSubagent(options: {
 
     const state = await loadHarnessState(options.workspace, options.store, sub.id);
     state.prompt = prompt;
-    const session = new SessionLog(options.workspace, randomUUID(), options.store, sub.id);
+    const session = new SessionLog(options.workspace, childSessionId, options.store, sub.id);
     const maxTurns = Math.max(1, Math.min(options.maxTurns ?? DEFAULT_MAX_TURNS, DEFAULT_MAX_TURNS));
+    const effectiveModel = spec.model ? (createModel({ model: spec.model }) ?? options.model) : options.model;
     const result = await runAgentLoop({
       grantbound: options.grantbound,
       coder: sub,
       workspace: options.workspace,
       state,
-      model: options.model,
+      model: effectiveModel,
       goal: options.goal,
       maxTurns,
       session,
@@ -126,7 +130,8 @@ export async function runNamedSubagent(options: {
       options.grantbound.policy.remove(polId);
     }
     for (const grant of grants) {
-      options.grantbound.revokeGrant(grant.id);
+      await options.grantbound.revokeGrant(grant.id).catch(() => {});
     }
+    await options.grantbound.flushPersistence().catch(() => {});
   }
 }

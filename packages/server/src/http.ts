@@ -9,6 +9,7 @@ import { promisify } from 'node:util';
 import { gzipSync } from 'node:zlib';
 import { createMCPServer, type MCPRequest, type Policy } from '@grantbound/core';
 import {
+  isSensitiveHostPath,
   loadUserConfig,
   type ApprovalMode,
   type McpServerConfig,
@@ -332,11 +333,18 @@ export async function startHarnessServer(
   let allowedHosts = new Set<string>();
 
   let controller = initialController;
+  let activeMcpSessionId: string | undefined;
   const buildMcp = (ctrl: HarnessSessionController) =>
     createMCPServer({
       grantbound: ctrl.grantbound,
       name: 'agent-harness',
       authenticate: () => ctrl.coder,
+      resolveContext: (_req, _sub, clientCtx) => ({
+        ...clientCtx,
+        channel: 'mcp',
+        workspace: ctrl.workspace.root,
+        ...(activeMcpSessionId ? { sessionId: activeMcpSessionId } : {}),
+      }),
     });
   let mcp = buildMcp(controller);
 
@@ -386,6 +394,9 @@ export async function startHarnessServer(
   ): Promise<HarnessSessionController> => {
     const run = async (): Promise<HarnessSessionController> => {
       const target = resolve(expandHomePath(workspaceDir));
+      if (isSensitiveHostPath(target)) {
+        throw new HttpClientError(403, 'Refusing to open sensitive host directory as workspace');
+      }
       const existingStat = await stat(target).catch(() => undefined);
       if (!existingStat) {
         if (opts?.create) {
@@ -401,13 +412,13 @@ export async function startHarnessServer(
         return controller;
       }
 
-      const userCfg = await loadUserConfig().catch(() => ({} as { approvalMode?: ApprovalMode; osSandbox?: 'auto' | 'off' }));
+      const userCfg = await loadUserConfig().catch(() => ({} as { approvalMode?: ApprovalMode; osSandbox?: 'auto' | 'strict' | 'off' }));
       const nextController = options.createController
         ? await options.createController(target)
         : await HarnessSessionController.create({
             workspaceDir: target,
             approvalMode: userCfg.approvalMode ?? controller.getMode(),
-            osSandbox: userCfg.osSandbox ?? controller.runtime.osSandbox ?? 'off',
+            osSandbox: userCfg.osSandbox ?? controller.runtime.osSandbox ?? 'auto',
           });
 
       const prevController = controller;
@@ -532,6 +543,10 @@ export async function startHarnessServer(
         const rawDir = urlObj.searchParams.get('dir')?.trim() || controller.workspace.root;
         const showHidden = urlObj.searchParams.get('showHidden') === '1';
         const targetDir = resolve(expandHomePath(rawDir));
+        if (isSensitiveHostPath(targetDir)) {
+          sendJson(req, res, 403, { error: 'Refusing to browse sensitive host directory' }, allowedOrigins);
+          return;
+        }
         const info = await stat(targetDir).catch(() => undefined);
         if (!info || !info.isDirectory()) {
           sendJson(req, res, 400, { error: `Directory not found: ${targetDir}` }, allowedOrigins);
@@ -541,7 +556,7 @@ export async function startHarnessServer(
           throw new HttpClientError(400, err instanceof Error ? err.message : `Cannot read directory: ${targetDir}`);
         });
         const entries = dirents
-          .filter(d => d.isDirectory() && (showHidden || !d.name.startsWith('.')))
+          .filter(d => d.isDirectory() && (showHidden || !d.name.startsWith('.')) && !isSensitiveHostPath(join(targetDir, d.name)))
           .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }))
           .map(d => {
             const full = join(targetDir, d.name);
@@ -602,6 +617,10 @@ export async function startHarnessServer(
               ? body.parentDir.trim()
               : dirname(controller.workspace.root);
           const parentPath = resolve(expandHomePath(rawParent));
+          if (isSensitiveHostPath(parentPath)) {
+            sendJson(req, res, 403, { error: 'Refusing to create workspace inside sensitive host directory' }, allowedOrigins);
+            return;
+          }
           const parentStat = await stat(parentPath).catch(() => undefined);
           if (!parentStat || !parentStat.isDirectory()) {
             sendJson(req, res, 400, { error: `Parent directory does not exist: ${parentPath}` }, allowedOrigins);
@@ -612,6 +631,10 @@ export async function startHarnessServer(
           target = resolve(expandHomePath(body.path));
         } else {
           sendJson(req, res, 400, { error: 'Project name or path is required' }, allowedOrigins);
+          return;
+        }
+        if (isSensitiveHostPath(target)) {
+          sendJson(req, res, 403, { error: 'Refusing to create workspace inside sensitive host directory' }, allowedOrigins);
           return;
         }
 
@@ -936,8 +959,13 @@ export async function startHarnessServer(
       }
       const policyDelMatch = path.match(/^\/api\/policies\/([^/]+)$/);
       if (method === 'DELETE' && policyDelMatch) {
-        const removed = await controller.removePolicy(safeDecodeParam(policyDelMatch[1]!));
-        sendJson(req, res, removed ? 200 : 404, { removed, policyVersion: controller.grantbound.policy.version() }, allowedOrigins);
+        try {
+          const removed = await controller.removePolicy(safeDecodeParam(policyDelMatch[1]!));
+          sendJson(req, res, removed ? 200 : 404, { removed, policyVersion: controller.grantbound.policy.version() }, allowedOrigins);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'forbidden';
+          sendJson(req, res, msg.startsWith('SYSTEM_POLICY_PROTECTED') ? 403 : 400, { error: msg }, allowedOrigins);
+        }
         return;
       }
 
@@ -1233,12 +1261,20 @@ export async function startHarnessServer(
           sendJson(req, res, 400, { error: 'actionToken is required (project /api/view?subject=human first)' }, allowedOrigins);
           return;
         }
-        const out = await controller.executeAction({
-          capability: String(body.capability ?? ''),
-          input: body.input ?? {},
-          actionToken: body.actionToken,
-        });
-        sendJson(req, res, 200, out, allowedOrigins);
+        try {
+          const out = await controller.executeAction({
+            capability: String(body.capability ?? ''),
+            input: body.input ?? {},
+            actionToken: body.actionToken,
+            confirmation: body.confirmation && typeof body.confirmation === 'object' && typeof (body.confirmation as { inputHash?: unknown }).inputHash === 'string'
+              ? { inputHash: (body.confirmation as { inputHash: string }).inputHash }
+              : undefined,
+          });
+          sendJson(req, res, 200, out, allowedOrigins);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'forbidden';
+          sendJson(req, res, msg.startsWith('VIEW_ACTION_FORBIDDEN_CAPABILITY') ? 403 : 400, { error: msg }, allowedOrigins);
+        }
         return;
       }
 
@@ -1315,8 +1351,15 @@ export async function startHarnessServer(
       // Grantbound MCP JSON-RPC endpoint
       if (method === 'POST' && path === '/mcp') {
         const body = await readJsonBody(req);
-        const response = await mcp.handle(body as unknown as MCPRequest);
-        sendJson(req, res, 200, response, allowedOrigins);
+        const headerSid = req.headers['x-grantbound-session'] ?? req.headers['mcp-session-id'];
+        const prevSid = activeMcpSessionId;
+        activeMcpSessionId = typeof headerSid === 'string' && headerSid.trim() ? headerSid.trim() : undefined;
+        try {
+          const response = await mcp.handle(body as unknown as MCPRequest);
+          sendJson(req, res, 200, response, allowedOrigins);
+        } finally {
+          activeMcpSessionId = prevSid;
+        }
         return;
       }
 

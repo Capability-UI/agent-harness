@@ -43,6 +43,7 @@ export {
   type LifecycleHooks,
   type ApprovalRequest,
   type ApprovalResponse,
+  type DeferredApprovalCall,
 } from './loop.js';
 export { Workspace, getSensitiveHostDirs, isSensitiveHostPath } from './workspace.js';
 export { createUnimplementedRlm } from './repl.js';

@@ -21,6 +21,7 @@ export interface AssistantTurn {
   text: string;
   toolCalls: ToolCall[];
   usage?: TokenUsage;
+  stopReason?: string;
 }
 
 export interface StreamOptions {
@@ -30,7 +31,7 @@ export interface StreamOptions {
 }
 
 export interface LanguageModel {
-  complete(messages: ChatMessage[], tools: ToolSpec[]): Promise<AssistantTurn>;
+  complete(messages: ChatMessage[], tools: ToolSpec[], signal?: AbortSignal): Promise<AssistantTurn>;
   stream?(messages: ChatMessage[], tools: ToolSpec[], options?: StreamOptions): Promise<AssistantTurn>;
 }
 
@@ -84,9 +85,29 @@ export function createToolNameCodec(originalNames: Iterable<string>): ToolNameCo
 
 const MAX_ATTEMPTS = 3;
 const RETRYABLE_STATUS = new Set([408, 429, 500, 502, 503, 504]);
+const DEFAULT_HTTP_TIMEOUT_MS = 120_000;
 
-function sleep(ms: number): Promise<void> {
-  return new Promise(resolve => setTimeout(resolve, ms));
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason ?? new Error('ABORTED'));
+      return;
+    }
+    const timer = setTimeout(resolve, ms);
+    signal?.addEventListener('abort', () => {
+      clearTimeout(timer);
+      reject(signal.reason ?? new Error('ABORTED'));
+    }, { once: true });
+  });
+}
+
+function parseRetryAfterMs(headerValue: string | null): number | undefined {
+  if (!headerValue) return undefined;
+  const secs = Number(headerValue);
+  if (Number.isFinite(secs) && secs >= 0) return Math.min(secs * 1000, 30_000);
+  const dateMs = Date.parse(headerValue);
+  if (Number.isFinite(dateMs)) return Math.min(Math.max(0, dateMs - Date.now()), 30_000);
+  return undefined;
 }
 
 function isRetryableStatus(status: number): boolean {
@@ -151,11 +172,13 @@ export class OpenAiCompatibleModel implements LanguageModel {
       apiKey: string;
       baseUrl: string;
       model: string;
+      timeoutMs?: number;
     },
   ) {}
 
-  async complete(messages: ChatMessage[], tools: ToolSpec[]): Promise<AssistantTurn> {
+  async complete(messages: ChatMessage[], tools: ToolSpec[], signal?: AbortSignal): Promise<AssistantTurn> {
     const url = `${this.options.baseUrl.replace(/\/$/, '')}/chat/completions`;
+    const timeoutMs = this.options.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
     const originalNames = new Set<string>();
     for (const tool of tools) originalNames.add(tool.name);
     for (const message of messages) {
@@ -196,6 +219,9 @@ export class OpenAiCompatibleModel implements LanguageModel {
     let lastError: unknown;
     for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
       let response: Response;
+      const reqSignal = signal
+        ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
+        : AbortSignal.timeout(timeoutMs);
       try {
         response = await fetch(url, {
           method: 'POST',
@@ -204,11 +230,13 @@ export class OpenAiCompatibleModel implements LanguageModel {
             authorization: `Bearer ${this.options.apiKey}`,
           },
           body: payload,
+          signal: reqSignal,
         });
       } catch (error) {
+        if (signal?.aborted) throw error;
         lastError = error;
         if (attempt < MAX_ATTEMPTS - 1) {
-          await sleep(150 * 2 ** attempt);
+          await sleep(150 * 2 ** attempt, signal);
           continue;
         }
         throw error;
@@ -218,16 +246,18 @@ export class OpenAiCompatibleModel implements LanguageModel {
         const error = new Error(`MODEL_HTTP_${response.status}: ${detail.slice(0, 500)}`);
         lastError = error;
         if (isRetryableStatus(response.status) && attempt < MAX_ATTEMPTS - 1) {
-          await sleep(150 * 2 ** attempt);
+          const retryMs = parseRetryAfterMs(response.headers?.get?.('retry-after') ?? null) ?? (150 * 2 ** attempt);
+          await sleep(retryMs, signal);
           continue;
         }
         throw error;
       }
       const json = await response.json() as {
-        choices?: Array<{ message?: OpenAiMessage }>;
+        choices?: Array<{ message?: OpenAiMessage; finish_reason?: string }>;
         usage?: { prompt_tokens?: number; completion_tokens?: number; prompt_tokens_details?: { cached_tokens?: number } };
       };
-      const message = json.choices?.[0]?.message;
+      const choice = json.choices?.[0];
+      const message = choice?.message;
       const toolCalls: ToolCall[] = (message?.tool_calls ?? []).map((call, index) => ({
         id: call.id ?? `call_${index}`,
         name: codec.fromWire(typeof call.function?.name === 'string' ? call.function.name : ''),
@@ -240,13 +270,14 @@ export class OpenAiCompatibleModel implements LanguageModel {
             cachedTokens: json.usage.prompt_tokens_details?.cached_tokens ?? 0,
           }
         : undefined;
-      return { text: normalizeText(message?.content), toolCalls, usage };
+      return { text: normalizeText(message?.content), toolCalls, usage, stopReason: choice?.finish_reason };
     }
     throw lastError instanceof Error ? lastError : new Error('MODEL_HTTP_UNKNOWN: request failed');
   }
 
   async stream(messages: ChatMessage[], tools: ToolSpec[], options?: StreamOptions): Promise<AssistantTurn> {
     const url = `${this.options.baseUrl.replace(/\/$/, '')}/chat/completions`;
+    const timeoutMs = this.options.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
     const originalNames = new Set<string>();
     for (const tool of tools) originalNames.add(tool.name);
     for (const message of messages) {
@@ -290,6 +321,9 @@ export class OpenAiCompatibleModel implements LanguageModel {
     let response: Response | undefined;
     let lastError: unknown;
     for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+      const reqSignal = options?.signal
+        ? AbortSignal.any([options.signal, AbortSignal.timeout(timeoutMs)])
+        : AbortSignal.timeout(timeoutMs);
       try {
         response = await fetch(url, {
           method: 'POST',
@@ -298,13 +332,13 @@ export class OpenAiCompatibleModel implements LanguageModel {
             authorization: `Bearer ${this.options.apiKey}`,
           },
           body: payloadStr,
-          signal: options?.signal,
+          signal: reqSignal,
         });
       } catch (err) {
         if (options?.signal?.aborted) throw err;
         lastError = err;
         if (attempt < MAX_ATTEMPTS - 1) {
-          await sleep(150 * 2 ** attempt);
+          await sleep(150 * 2 ** attempt, options?.signal);
           continue;
         }
         throw err;
@@ -314,7 +348,8 @@ export class OpenAiCompatibleModel implements LanguageModel {
         const error = new Error(`MODEL_HTTP_${response.status}: ${detail.slice(0, 500)}`);
         lastError = error;
         if (isRetryableStatus(response.status) && attempt < MAX_ATTEMPTS - 1) {
-          await sleep(150 * 2 ** attempt);
+          const retryMs = parseRetryAfterMs(response.headers?.get?.('retry-after') ?? null) ?? (150 * 2 ** attempt);
+          await sleep(retryMs, options?.signal);
           continue;
         }
         throw error;
@@ -329,8 +364,54 @@ export class OpenAiCompatibleModel implements LanguageModel {
     const decoder = new TextDecoder();
     let buffer = '';
     let text = '';
+    let stopReason: string | undefined;
     const toolAcc = new Map<number, { id: string; name: string; arguments: string }>();
     let usage: TokenUsage | undefined;
+
+    const processLine = (rawLine: string) => {
+      const line = rawLine.trim();
+      if (!line.startsWith('data:')) return;
+      const payload = line.slice(5).trim();
+      if (!payload || payload === '[DONE]') return;
+      let chunk: {
+        choices?: Array<{
+          finish_reason?: string;
+          delta?: {
+            content?: string;
+            reasoning_content?: string;
+            tool_calls?: Array<{ index?: number; id?: string; function?: { name?: string; arguments?: string } }>;
+          };
+        }>;
+        usage?: { prompt_tokens?: number; completion_tokens?: number; prompt_tokens_details?: { cached_tokens?: number } };
+      };
+      try { chunk = JSON.parse(payload); } catch { return; }
+      if (chunk.usage) {
+        usage = {
+          inputTokens: chunk.usage.prompt_tokens ?? 0,
+          outputTokens: chunk.usage.completion_tokens ?? 0,
+          cachedTokens: chunk.usage.prompt_tokens_details?.cached_tokens ?? 0,
+        };
+      }
+      const choice = chunk.choices?.[0];
+      if (choice?.finish_reason) stopReason = choice.finish_reason;
+      const delta = choice?.delta;
+      if (!delta) return;
+      if (delta.reasoning_content) {
+        options?.onReasoningDelta?.(delta.reasoning_content);
+      }
+      if (delta.content) {
+        text += delta.content;
+        options?.onTextDelta?.(delta.content);
+      }
+      for (const tc of delta.tool_calls ?? []) {
+        const idx = tc.index ?? 0;
+        const existing = toolAcc.get(idx) ?? { id: tc.id ?? `call_${idx}`, name: '', arguments: '' };
+        if (tc.id) existing.id = tc.id;
+        if (tc.function?.name) existing.name += tc.function.name;
+        if (tc.function?.arguments) existing.arguments += tc.function.arguments;
+        toolAcc.set(idx, existing);
+      }
+    };
 
     while (true) {
       const { value, done } = await reader.read();
@@ -338,47 +419,11 @@ export class OpenAiCompatibleModel implements LanguageModel {
       buffer += decoder.decode(value, { stream: true });
       const lines = buffer.split('\n');
       buffer = lines.pop() ?? '';
-      for (const rawLine of lines) {
-        const line = rawLine.trim();
-        if (!line.startsWith('data:')) continue;
-        const payload = line.slice(5).trim();
-        if (!payload || payload === '[DONE]') continue;
-        let chunk: {
-          choices?: Array<{
-            delta?: {
-              content?: string;
-              reasoning_content?: string;
-              tool_calls?: Array<{ index?: number; id?: string; function?: { name?: string; arguments?: string } }>;
-            };
-          }>;
-          usage?: { prompt_tokens?: number; completion_tokens?: number; prompt_tokens_details?: { cached_tokens?: number } };
-        };
-        try { chunk = JSON.parse(payload); } catch { continue; }
-        if (chunk.usage) {
-          usage = {
-            inputTokens: chunk.usage.prompt_tokens ?? 0,
-            outputTokens: chunk.usage.completion_tokens ?? 0,
-            cachedTokens: chunk.usage.prompt_tokens_details?.cached_tokens ?? 0,
-          };
-        }
-        const delta = chunk.choices?.[0]?.delta;
-        if (!delta) continue;
-        if (delta.reasoning_content) {
-          options?.onReasoningDelta?.(delta.reasoning_content);
-        }
-        if (delta.content) {
-          text += delta.content;
-          options?.onTextDelta?.(delta.content);
-        }
-        for (const tc of delta.tool_calls ?? []) {
-          const idx = tc.index ?? 0;
-          const existing = toolAcc.get(idx) ?? { id: tc.id ?? `call_${idx}`, name: '', arguments: '' };
-          if (tc.id) existing.id = tc.id;
-          if (tc.function?.name) existing.name += tc.function.name;
-          if (tc.function?.arguments) existing.arguments += tc.function.arguments;
-          toolAcc.set(idx, existing);
-        }
-      }
+      for (const rawLine of lines) processLine(rawLine);
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      for (const rawLine of buffer.split('\n')) processLine(rawLine);
     }
 
     const toolCalls: ToolCall[] = [...toolAcc.entries()]
@@ -389,7 +434,7 @@ export class OpenAiCompatibleModel implements LanguageModel {
         arguments: entry.arguments || '{}',
       }));
 
-    return { text, toolCalls, usage };
+    return { text, toolCalls, usage, stopReason };
   }
 }
 

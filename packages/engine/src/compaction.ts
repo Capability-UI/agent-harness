@@ -78,13 +78,40 @@ export async function compactMessages(
 
   const summaryBlock = `[Compacted history: ${middle.length} earlier messages summarized]\n${summaryText}`;
   // Preserve head[0] (system) and head[1] (initial goal) verbatim for prompt-cache prefix stability,
-  // and emit the summary as assistant when head[1] is user so user messages never repeat back-to-back.
+  // and guarantee strict role alternation with both head[1] and tail[0].
   const summaryRole: ChatMessage['role'] = head[1]?.role === 'user' ? 'assistant' : 'user';
-  const folded: ChatMessage[] = [
-    ...head,
-    { role: summaryRole, content: summaryBlock },
-    ...tail,
-  ];
+  let adjustedTail = [...tail];
+  const mergedMessages: ChatMessage[] = [...head, { role: summaryRole, content: summaryBlock }];
+  // If tail starts with the same role as summaryRole (e.g. assistant after assistant), merge or insert a synthetic bridge
+  if (adjustedTail.length > 0 && adjustedTail[0]!.role === summaryRole) {
+    if (summaryRole === 'assistant' && !adjustedTail[0]!.toolCalls?.length) {
+      mergedMessages[mergedMessages.length - 1] = {
+        role: 'assistant',
+        content: `${summaryBlock}\n\n${adjustedTail[0]!.content}`,
+      };
+      adjustedTail = adjustedTail.slice(1);
+    } else if (summaryRole === 'assistant') {
+      mergedMessages.push({ role: 'user', content: 'Continue from the compacted context above.' });
+    } else {
+      mergedMessages[mergedMessages.length - 1] = {
+        role: 'user',
+        content: `${summaryBlock}\n\n${adjustedTail[0]!.content}`,
+      };
+      adjustedTail = adjustedTail.slice(1);
+    }
+  }
+  // If tail alone still exceeds maxTokens, truncate oversized individual tail tool messages to stay within budget
+  let folded: ChatMessage[] = [...mergedMessages, ...adjustedTail];
+  if (estimateTokens(folded) > maxTokens) {
+    const perMsgCharCap = Math.max(512, Math.floor((maxTokens * 4) / Math.max(folded.length, 4)));
+    folded = folded.map((msg, idx) => {
+      if (idx < mergedMessages.length) return msg;
+      if (msg.role === 'tool' && msg.content.length > perMsgCharCap) {
+        return { ...msg, content: `${msg.content.slice(0, perMsgCharCap)}\n[truncated during compaction]` };
+      }
+      return msg;
+    });
+  }
   return {
     messages: folded,
     compacted: true,

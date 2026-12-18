@@ -29,9 +29,16 @@ export async function runEvaluatorSubagent(options: {
     ? ['workspace.read', 'workspace.glob', 'workspace.grep', 'workspace.bash', 'harness.features.read']
     : ['workspace.read', 'workspace.glob', 'workspace.grep', 'harness.features.read'];
 
+  let needsCreateOrUpdate = false;
   try {
-    await loadSubagent(options.workspace, EVALUATOR_NAME);
+    const existing = await loadSubagent(options.workspace, EVALUATOR_NAME);
+    const savedAllow = [...existing.spec.allow].sort().join(',');
+    const desiredAllow = [...allow].sort().join(',');
+    if (savedAllow !== desiredAllow) needsCreateOrUpdate = true;
   } catch {
+    needsCreateOrUpdate = true;
+  }
+  if (needsCreateOrUpdate) {
     await createSubagent(options.workspace, {
       name: EVALUATOR_NAME,
       displayName: 'Independent Evaluator',

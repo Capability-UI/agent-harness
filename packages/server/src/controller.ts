@@ -199,13 +199,18 @@ export interface ControllerOptions {
   workspaceDir: string;
   approvalMode?: ApprovalMode;
   model?: LanguageModel;
-  osSandbox?: 'auto' | 'off';
+  osSandbox?: 'auto' | 'strict' | 'off';
   postEditCommand?: string;
   verifyOnStopCommand?: string;
 }
 
 const VALID_MODES: ApprovalMode[] = ['autonomous', 'ask', 'allowlist', 'turbo'];
 const CONNECTOR_NAME_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+const PROTECTED_UI_ACTION_CAPABILITIES = new Set(['workspace.bash', 'workspace.exec', 'harness.subagent.run']);
+
+function isSystemProtectedPolicyId(id: string): boolean {
+  return id.startsWith('external-input-guard-') || id.startsWith('taint-guard-') || id.endsWith('-owner-all');
+}
 
 const POLICY_CATEGORY_ORDER: Record<PolicyCategory, number> = {
   capability: 0,
@@ -398,7 +403,7 @@ export class HarnessSessionController {
     const { grantbound, coder, human, runtime } = createHarnessCup(workspace, {
       store,
       approvalMode: mode,
-      osSandbox: options.osSandbox ?? 'off',
+      osSandbox: options.osSandbox ?? 'auto',
     });
     // Snapshot all default built-in policies before hydrating user/persisted policies
     const initialBuiltIns = grantbound.policy.list();
@@ -410,10 +415,10 @@ export class HarnessSessionController {
     const HYDRATED_POLICY_PRIORITY_MAX = 40;
     const builtInById = new Map(initialBuiltIns.map(p => [p.id, p]));
     for (const pol of grantbound.policy.list()) {
-      if (pol.id.startsWith('external-input-guard-') || pol.id.startsWith('taint-guard-') || pol.id.endsWith('-owner-all')) {
+      if (isSystemProtectedPolicyId(pol.id)) {
         const builtIn = builtInById.get(pol.id);
         if (builtIn) {
-          grantbound.policy.replace(builtIn);
+          grantbound.policy.registerSystemPolicy(builtIn);
         } else {
           grantbound.policy.remove(pol.id);
         }
@@ -574,7 +579,7 @@ export class HarnessSessionController {
       || typeof policy !== 'object'
       || typeof policy.id !== 'string'
       || !policy.id.trim()
-      || (policy.effect !== 'allow' && policy.effect !== 'deny')
+      || (policy.effect !== 'allow' && policy.effect !== 'deny' && policy.effect !== 'escalate')
       || !policy.principal
       || typeof policy.principal !== 'object'
       || (!policy.operation || (typeof policy.operation !== 'string' && !Array.isArray(policy.operation)))
@@ -586,9 +591,13 @@ export class HarnessSessionController {
     ) {
       throw new Error('INVALID_POLICY: id, effect, principal, operation, resource.id, and finite priority are required');
     }
-    // Protect Priority-50 system guardrails: clamp non-built-in policy priority to <= 40
+    if (isSystemProtectedPolicyId(policy.id)) {
+      throw new Error(`SYSTEM_POLICY_PROTECTED: cannot modify system guardrail or owner policy "${policy.id}"`);
+    }
+    // Protect Priority-50 system guardrails: clamp non-built-in policy priority to <= 40 and strip system flag
     const isBuiltIn = this.builtInPolicies.has(policy.id);
-    const safePolicy: Policy = !isBuiltIn && policy.priority > 40 ? { ...policy, priority: 40 } : policy;
+    const { system: _strippedSystem, ...cleanPol } = policy;
+    const safePolicy: Policy = !isBuiltIn && cleanPol.priority > 40 ? { ...cleanPol, priority: 40 } : cleanPol;
     this.grantbound.policy.replace(safePolicy);
     this.removedPolicies.delete(safePolicy.id);
     if (persist && this.store.persistence.savePolicy) {
@@ -598,6 +607,9 @@ export class HarnessSessionController {
 
   async removePolicy(policyId: string): Promise<boolean> {
     const existing = this.grantbound.policy.list().find(p => p.id === policyId);
+    if (isSystemProtectedPolicyId(policyId) || existing?.system) {
+      throw new Error(`SYSTEM_POLICY_PROTECTED: cannot delete system guardrail or owner policy "${policyId}"`);
+    }
     const removed = this.grantbound.policy.remove(policyId);
     if (removed && existing) {
       this.removedPolicies.set(policyId, existing);
@@ -616,6 +628,11 @@ export class HarnessSessionController {
     }
     const candidate = this.removedPolicies.get(policyId) ?? this.builtInPolicies.get(policyId);
     if (!candidate) return null;
+    if (isSystemProtectedPolicyId(candidate.id) || candidate.system) {
+      this.grantbound.policy.registerSystemPolicy(candidate);
+      this.removedPolicies.delete(candidate.id);
+      return candidate;
+    }
     const shouldPersist =
       candidate.id.startsWith('allowlist-') && !candidate.id.startsWith('allowlist-session-');
     await this.addPolicy(candidate, shouldPersist);
@@ -627,7 +644,11 @@ export class HarnessSessionController {
     let restored = 0;
     for (const [id, pol] of this.builtInPolicies) {
       if (!activeIds.has(id)) {
-        this.grantbound.policy.replace(pol);
+        if (isSystemProtectedPolicyId(id) || pol.system) {
+          this.grantbound.policy.registerSystemPolicy(pol);
+        } else {
+          this.grantbound.policy.replace(pol);
+        }
         this.removedPolicies.delete(id);
         restored += 1;
       }
@@ -1453,6 +1474,9 @@ export class HarnessSessionController {
 
   /** Execute a capability directly from a Grantbound UI view using its actionToken (as the human owner). */
   async executeAction(options: { capability: string; input: unknown; actionToken?: string; confirmation?: { inputHash: string } }) {
+    if (PROTECTED_UI_ACTION_CAPABILITIES.has(options.capability) && !options.confirmation) {
+      throw new Error(`VIEW_ACTION_FORBIDDEN_CAPABILITY:${options.capability} requires explicit confirmation before UI execution`);
+    }
     return this.grantbound.executeWithResult({
       subject: this.human,
       capability: options.capability,
@@ -1569,10 +1593,12 @@ export class HarnessSessionController {
         const secrets = this.getSecrets();
         const hooks = createDefaultHooks({
           workspace: this.workspace,
+          grantbound: this.grantbound,
+          subject: this.coder,
           postEditCommand: this.postEditCommand,
           verifyOnStopCommand: this.verifyOnStopCommand,
           redact: text => secrets.redactText(text),
-          osSandbox: this.runtime.osSandbox ?? 'off',
+          osSandbox: this.runtime.osSandbox ?? 'auto',
         });
 
         // Reconstruct prior conversation messages & persisted provenance when continuing an existing sessionId

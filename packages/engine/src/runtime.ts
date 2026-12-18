@@ -15,6 +15,6 @@ export interface HarnessRuntime {
   checkpoints?: CheckpointManager;
   secrets?: SecretManager;
   approvalMode?: ApprovalMode;
-  osSandbox?: 'auto' | 'off';
+  osSandbox?: 'auto' | 'strict' | 'off';
   onViewEmitted?: (view: AgentGeneratedView) => void;
 }

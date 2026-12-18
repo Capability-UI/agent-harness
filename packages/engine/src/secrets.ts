@@ -5,7 +5,7 @@ import {
   randomBytes,
 } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
-import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import type { Grantbound } from '@grantbound/core';
 import { HARNESS_DIR } from './constants.js';
@@ -149,21 +149,38 @@ function decryptSecret(key: Buffer, rec: EncryptedSecretRecord): string {
   return dec.toString('utf8');
 }
 
-function readVaultSync(path: string): SecretVaultFile {
+function readVaultSync(path: string, options: { strict?: boolean } = {}): SecretVaultFile {
   if (!existsSync(path)) return { version: 1, secrets: {} };
   try {
     const parsed = JSON.parse(readFileSync(path, 'utf8')) as SecretVaultFile;
     if (parsed && parsed.version === 1 && parsed.secrets && typeof parsed.secrets === 'object') {
       return parsed;
     }
-  } catch { /* ignore corrupt vault */ }
+    if (options.strict) {
+      throw new Error(`CORRUPT_SECRET_VAULT:${path}`);
+    }
+  } catch (err) {
+    if (options.strict) {
+      throw err instanceof Error && err.message.startsWith('CORRUPT_SECRET_VAULT:')
+        ? err
+        : new Error(`CORRUPT_SECRET_VAULT:${path}`);
+    }
+  }
   return { version: 1, secrets: {} };
 }
 
+async function atomicWriteFile(path: string, content: string, mode?: number): Promise<void> {
+  await mkdir(dirname(path), { recursive: true, ...(mode !== undefined ? { mode: 0o700 } : {}) });
+  const tmpPath = `${path}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+  await writeFile(tmpPath, content, { encoding: 'utf8', ...(mode !== undefined ? { mode } : {}) });
+  if (mode !== undefined) {
+    try { await chmod(tmpPath, mode); } catch { /* ignore */ }
+  }
+  await rename(tmpPath, path);
+}
+
 async function writeVault(path: string, vault: SecretVaultFile): Promise<void> {
-  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-  await writeFile(path, `${JSON.stringify(vault, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-  try { await chmod(path, 0o600); } catch { /* ignore */ }
+  await atomicWriteFile(path, `${JSON.stringify(vault, null, 2)}\n`, 0o600);
 }
 
 function readVarsSync(path: string): Record<string, string> {
@@ -184,8 +201,7 @@ function readVarsSync(path: string): Record<string, string> {
 }
 
 async function writeVars(path: string, vars: Record<string, string>): Promise<void> {
-  await mkdir(dirname(path), { recursive: true });
-  await writeFile(path, `${JSON.stringify(vars, null, 2)}\n`, 'utf8');
+  await atomicWriteFile(path, `${JSON.stringify(vars, null, 2)}\n`);
 }
 
 function secretAllowsTarget(allow: string[], target: string): boolean {
@@ -204,6 +220,7 @@ export class SecretManager {
     entries: Array<{ name: string; value: string }>;
     maxLen: number;
   };
+  private registeredCup?: Grantbound;
 
   constructor(
     private readonly workspaceRoot?: string,
@@ -238,7 +255,7 @@ export class SecretManager {
     const scope: SecretScope = options.scope ?? (this.workspaceRoot ? 'workspace' : 'global');
     const path = secretVaultPath(scope, this.workspaceRoot, this.env);
     const key = await ensureMasterKey(this.env);
-    const vault = readVaultSync(path);
+    const vault = readVaultSync(path, { strict: true });
     const prevAllow = vault.secrets[validName]?.allow ?? [];
     const allow = options.allow ?? prevAllow;
     const encrypted = encryptSecret(key, value);
@@ -251,6 +268,9 @@ export class SecretManager {
     };
     await writeVault(path, vault);
     this.invalidateRedactionCache();
+    if (this.registeredCup) {
+      this.registerSecretResources(this.registeredCup);
+    }
     return {
       name: validName,
       scope,
@@ -263,11 +283,14 @@ export class SecretManager {
   async deleteSecret(name: string, scope: SecretScope = this.workspaceRoot ? 'workspace' : 'global'): Promise<boolean> {
     const validName = assertValidVarName(name);
     const path = secretVaultPath(scope, this.workspaceRoot, this.env);
-    const vault = readVaultSync(path);
+    const vault = readVaultSync(path, { strict: true });
     if (!(validName in vault.secrets)) return false;
     delete vault.secrets[validName];
     await writeVault(path, vault);
     this.invalidateRedactionCache();
+    if (this.registeredCup && !this.listSecrets().some(s => s.name === validName)) {
+      this.registeredCup.unregister(`secret:${validName}`);
+    }
     return true;
   }
 
@@ -464,6 +487,7 @@ export class SecretManager {
 
   /** Register stored secrets as restricted Grantbound resources (metadata only, unreadable by agents). */
   registerSecretResources(grantbound: Grantbound): void {
+    this.registeredCup = grantbound;
     for (const meta of this.listSecrets()) {
       grantbound.register({
         id: `secret:${meta.name}`,

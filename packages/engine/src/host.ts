@@ -45,7 +45,7 @@ export interface CreateHarnessCupOptions {
   secrets?: SecretManager;
   approvalMode?: ApprovalMode;
   confirmationKey?: string;
-  osSandbox?: 'auto' | 'off';
+  osSandbox?: 'auto' | 'strict' | 'off';
 }
 
 export function createHarnessCup(
@@ -60,7 +60,7 @@ export function createHarnessCup(
 
   const store = opts.store ?? legacyStore;
   const receipts = opts.receipts ?? store?.receiptSink;
-  const confirmationKey = opts.confirmationKey ?? randomBytes(32).toString('hex');
+  const confirmationKey = opts.confirmationKey ?? store?.getOrCreateConfirmationKey?.() ?? randomBytes(32).toString('hex');
   const checkpoints = new CheckpointManager(store);
   const secrets = opts.secrets ?? new SecretManager(workspace.root);
   const approvalMode = opts.approvalMode ?? 'autonomous';
@@ -70,7 +70,7 @@ export function createHarnessCup(
     checkpoints,
     secrets,
     approvalMode,
-    osSandbox: opts.osSandbox ?? 'off',
+    osSandbox: opts.osSandbox ?? 'auto',
   };
 
   const grantbound = denyByDefault({
@@ -78,6 +78,7 @@ export function createHarnessCup(
     persistence: store?.persistence,
     confirmationKey,
     strictDelegation: true,
+    maxCustomPolicyPriority: 49,
   });
 
   const coder = coderSubject(workspace.root);

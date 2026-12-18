@@ -1,22 +1,26 @@
 import './sqlite-warning.js';
+import { createHash, randomBytes } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import {
   GRANTBOUND_SQLITE_SCHEMA,
+  PersistentReceiptSink,
   SqliteGrantboundPersistence,
   openNodeSqlite,
   subject as makeSubject,
   type Grantbound,
   type GrantboundPersistence,
-  type Receipt,
-  type ReceiptQuery,
   type ReceiptSink,
   type SqlClient,
 } from '@grantbound/core';
 import type { FileCheckpoint } from './checkpoints.js';
 import type { ApprovalMode } from './grants.js';
 import { memoryResourceId, registerMemoryResource, registerSessionResource, sessionResourceId } from './resources.js';
+import { userConfigDir } from './user-config.js';
 import type { Workspace } from './workspace.js';
 
 export const CODER_SUBJECT_ID = 'agent:coder';
+const MAX_RECEIPT_MIRROR = 5000;
 
 const APP_SCHEMA = `
 create table if not exists harness_memory (
@@ -81,6 +85,7 @@ export interface GrantboundStore {
   readonly persistence: GrantboundPersistence;
   readonly receiptSink: ReceiptSink;
   readonly ready: Promise<void>;
+  getOrCreateConfirmationKey?(): string;
   attachCup(grantbound: Grantbound): void;
   /** Raw storage reads used internally by Grantbound resource `read` handlers. */
   readProgressRaw(owner: string): Promise<string>;
@@ -111,49 +116,27 @@ function nowIso(): string {
   return new Date().toISOString();
 }
 
-/** A ReceiptSink that durably persists each receipt through Grantbound persistence and
- * keeps an in-memory mirror so `all()`/`find()` stay synchronous. */
-function createPersistentReceiptSink(persistence: GrantboundPersistence): {
-  sink: ReceiptSink;
-  hydrate(): Promise<void>;
-} {
-  const mirror: Receipt[] = [];
-  const seen = new Set<string>();
-  const sink: ReceiptSink = {
-    async append(receipt: Receipt): Promise<void> {
-      await persistence.appendReceipt(receipt);
-      if (!seen.has(receipt.id)) {
-        seen.add(receipt.id);
-        mirror.push(receipt);
-      }
-    },
-    all(): Receipt[] {
-      return [...mirror];
-    },
-    find(query: ReceiptQuery): Receipt[] {
-      return mirror.filter(receipt => {
-        if (query.actorId !== undefined && receipt.actor.id !== query.actorId) return false;
-        if (query.capability !== undefined && receipt.capability !== query.capability) return false;
-        if (query.status !== undefined && receipt.status !== query.status) return false;
-        if (query.requestId !== undefined && receipt.decision.requestId !== query.requestId) return false;
-        return true;
-      });
-    },
-  };
-  const hydrate = async (): Promise<void> => {
-    const existing = await persistence.receipts();
-    for (const receipt of existing) {
-      if (seen.has(receipt.id)) continue;
-      seen.add(receipt.id);
-      mirror.push(receipt);
+function loadOrCreateWorkspaceConfirmationKey(workspaceRoot: string): string {
+  try {
+    const wsHash = createHash('sha256').update(resolve(workspaceRoot)).digest('hex').slice(0, 16);
+    const keyPath = join(userConfigDir(), 'workspaces', wsHash, 'confirmation.key');
+    if (existsSync(keyPath)) {
+      const existing = readFileSync(keyPath, 'utf8').trim();
+      if (existing.length >= 32) return existing;
     }
-  };
-  return { sink, hydrate };
+    const generated = randomBytes(32).toString('hex');
+    mkdirSync(dirname(keyPath), { recursive: true, mode: 0o700 });
+    writeFileSync(keyPath, `${generated}\n`, { encoding: 'utf8', mode: 0o600 });
+    return generated;
+  } catch {
+    return randomBytes(32).toString('hex');
+  }
 }
 
 /** Open (and lazily create) the harness Grantbound database at `.harness/grantbound.db`,
  * apply the Grantbound core schema plus the harness app schema, and return the store. */
 export function openGrantboundStore(workspace: Workspace): GrantboundStore {
+  mkdirSync(workspace.join('.harness'), { recursive: true });
   const handle = openNodeSqlite(workspace.join('.harness', 'grantbound.db'));
   try {
     handle.exec('pragma journal_mode = WAL; pragma busy_timeout = 5000; pragma synchronous = NORMAL; pragma temp_store = MEMORY; pragma cache_size = -64000;');
@@ -163,13 +146,21 @@ export function openGrantboundStore(workspace: Workspace): GrantboundStore {
   try {
     handle.exec('create index if not exists harness_sessions_at_idx on harness_sessions(subject, run_id, at);');
   } catch { /* ignore */ }
-  // Idempotently ensure v0.4 provenance/delegation columns exist on pre-existing DBs synchronously
+  // Idempotently ensure v0.4/v0.5 columns exist on pre-existing DBs synchronously
   for (const ddl of [
     'alter table gb_receipts add column on_behalf_of text',
     'alter table gb_receipts add column delegation_chain text',
     'alter table gb_receipts add column approved_by text',
     'alter table gb_receipts add column provenance text',
     'alter table gb_receipts add column reversible_by text',
+    'alter table gb_receipts add column reversed_at text',
+    'alter table gb_receipts add column seq integer',
+    'alter table gb_receipts add column prev_hash text',
+    'alter table gb_receipts add column event_hash text',
+    'alter table gb_receipts add column signature text',
+    'alter table gb_receipts add column scrubbed integer not null default 0',
+    'alter table gb_resources add column description text',
+    'alter table gb_resources add column provenance_tags text',
     'alter table gb_delegation_grants add column parent_grant_id text',
     'alter table gb_delegation_grants add column max_depth integer not null default 0',
     'alter table harness_session_meta add column provenance text',
@@ -178,9 +169,10 @@ export function openGrantboundStore(workspace: Workspace): GrantboundStore {
   }
   const client = handle.client;
   const persistence = new SqliteGrantboundPersistence(client);
-  const { sink, hydrate } = createPersistentReceiptSink(persistence);
-  const ready = hydrate().catch(() => {});
+  const sink = new PersistentReceiptSink(persistence, { maxMirrorEntries: MAX_RECEIPT_MIRROR, hashChain: true });
+  const ready = sink.hydrate().catch(() => {});
   let attachedCup: Grantbound | undefined;
+  let cachedConfirmationKey: string | undefined;
 
   async function readMemoryRow(subject: string, kind: string): Promise<string | undefined> {
     const { rows } = await client.query<{ content: string }>(
@@ -203,6 +195,13 @@ export function openGrantboundStore(workspace: Workspace): GrantboundStore {
     persistence,
     receiptSink: sink,
     ready,
+
+    getOrCreateConfirmationKey(): string {
+      if (!cachedConfirmationKey) {
+        cachedConfirmationKey = loadOrCreateWorkspaceConfirmationKey(workspace.root);
+      }
+      return cachedConfirmationKey;
+    },
 
     attachCup(grantbound: Grantbound): void {
       attachedCup = grantbound;

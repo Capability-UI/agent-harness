@@ -32,6 +32,11 @@ export function getSensitiveHostDirs(env: NodeJS.ProcessEnv = process.env): stri
     join(home, '.ssh'),
     join(home, '.aws'),
     join(home, '.gnupg'),
+    join(home, '.kube'),
+    join(home, '.docker'),
+    join(home, '.npmrc'),
+    join(home, '.netrc'),
+    join(home, '.git-credentials'),
   ];
   const out = new Set<string>();
   for (const d of dirs) {

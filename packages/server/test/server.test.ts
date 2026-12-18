@@ -595,14 +595,20 @@ test('Policy catalog lists all active and removed policies with one-click restor
     assert.ok(afterRestore.policies.some(p => p.id === writePolicyId));
     assert.equal(afterRestore.catalog.find(e => e.id === writePolicyId)?.active, true);
 
-    // Remove two built-in policies and restore all defaults at once
+    // Priority-50 guardrails cannot be deleted via API (403)
+    const delGuard = await fetch(`${srv.url}/api/policies/${encodeURIComponent(guardrailPolicyId)}`, { method: 'DELETE' });
+    assert.equal(delGuard.status, 403);
+
+    // Remove two removable built-in capability policies and restore all defaults at once
+    const editPolicyId = 'agent:coder-cap-workspace.edit';
     await fetch(`${srv.url}/api/policies/${encodeURIComponent(writePolicyId)}`, { method: 'DELETE' });
-    await fetch(`${srv.url}/api/policies/${encodeURIComponent(guardrailPolicyId)}`, { method: 'DELETE' });
+    await fetch(`${srv.url}/api/policies/${encodeURIComponent(editPolicyId)}`, { method: 'DELETE' });
     const restoreAllRes = await fetch(`${srv.url}/api/policies/restore-defaults`, { method: 'POST' });
     assert.equal(restoreAllRes.status, 200);
     const restoreAllBody = await restoreAllRes.json() as { restored: number; catalog: PoliciesRes['catalog'] };
     assert.equal(restoreAllBody.restored, 2);
     assert.equal(restoreAllBody.catalog.find(e => e.id === writePolicyId)?.active, true);
+    assert.equal(restoreAllBody.catalog.find(e => e.id === editPolicyId)?.active, true);
     assert.equal(restoreAllBody.catalog.find(e => e.id === guardrailPolicyId)?.active, true);
 
     // Custom policy: add -> remove -> stays in catalog as inactive -> restore works

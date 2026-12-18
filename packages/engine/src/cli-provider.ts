@@ -1,8 +1,11 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { basename, isAbsolute } from 'node:path';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, isAbsolute, join } from 'node:path';
 import type { ChatMessage, ToolCall } from './context.js';
 import type { AssistantTurn, LanguageModel, StreamOptions, TokenUsage, ToolSpec } from './provider.js';
+import { scrubEnv } from './sandbox.js';
 
 export type CliProviderKind = 'claude-cli' | 'codex-cli';
 
@@ -66,10 +69,18 @@ export function validateCliBinaryPath(raw: string): string {
   return trimmed;
 }
 
-function sanitizeCliProviderEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  const clean: NodeJS.ProcessEnv = { ...env };
-  delete clean.GRANTBOUND_MASTER_KEY;
-  delete clean.GRANTBOUND_SERVER_TOKEN;
+function sanitizeCliProviderEnv(env: NodeJS.ProcessEnv = process.env, provider?: CliProviderKind): NodeJS.ProcessEnv {
+  // Scrub all ambient credentials (AWS, GITHUB, DATABASE_URL, etc.) and only pass through the specific CLI's own auth vars.
+  const clean: NodeJS.ProcessEnv = { ...scrubEnv(env) };
+  if (!provider || provider === 'claude-cli') {
+    if (env.ANTHROPIC_API_KEY) clean.ANTHROPIC_API_KEY = env.ANTHROPIC_API_KEY;
+    if (env.CLAUDE_CODE_USE_BEDROCK) clean.CLAUDE_CODE_USE_BEDROCK = env.CLAUDE_CODE_USE_BEDROCK;
+    if (env.CLAUDE_CODE_USE_VERTEX) clean.CLAUDE_CODE_USE_VERTEX = env.CLAUDE_CODE_USE_VERTEX;
+  }
+  if (!provider || provider === 'codex-cli') {
+    if (env.OPENAI_API_KEY) clean.OPENAI_API_KEY = env.OPENAI_API_KEY;
+    if (env.OPENAI_BASE_URL) clean.OPENAI_BASE_URL = env.OPENAI_BASE_URL;
+  }
   return clean;
 }
 
@@ -212,11 +223,23 @@ export function parseCliToolCalls(rawText: string, tools: ToolSpec[]): { text: s
   return { text: cleaned.trim(), toolCalls };
 }
 
+function killCliProcessGroup(pid: number | undefined, sig: NodeJS.Signals): void {
+  if (!pid) return;
+  try {
+    if (process.platform !== 'win32') {
+      process.kill(-pid, sig);
+      return;
+    }
+  } catch { /* fall back */ }
+  try { process.kill(pid, sig); } catch { /* already exited */ }
+}
+
 function defaultRunProcess(req: {
   binary: string;
   args: string[];
   stdin: string;
   cwd?: string;
+  provider?: CliProviderKind;
   signal?: AbortSignal;
   timeoutMs?: number;
   onStdoutLine?: (line: string) => void;
@@ -229,25 +252,30 @@ function defaultRunProcess(req: {
     const child = spawn(req.binary, req.args, {
       cwd: req.cwd,
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: sanitizeCliProviderEnv(process.env),
+      detached: process.platform !== 'win32',
+      env: sanitizeCliProviderEnv(process.env, req.provider),
     });
 
     let stdout = '';
     let stderr = '';
     let lineBuf = '';
     let settled = false;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const terminate = () => {
+      if (settled) return;
+      killCliProcessGroup(child.pid, 'SIGTERM');
+      killTimer = setTimeout(() => {
+        if (!settled) killCliProcessGroup(child.pid, 'SIGKILL');
+      }, 3000);
+      killTimer.unref?.();
+    };
 
     const timer = req.timeoutMs
-      ? setTimeout(() => {
-          if (!settled) {
-            child.kill('SIGTERM');
-          }
-        }, req.timeoutMs)
+      ? setTimeout(terminate, req.timeoutMs)
       : undefined;
 
-    const onAbort = () => {
-      try { child.kill('SIGTERM'); } catch { /* ignore */ }
-    };
+    const onAbort = () => terminate();
     req.signal?.addEventListener('abort', onAbort, { once: true });
 
     child.stdout.on('data', (chunk: Buffer) => {
@@ -267,11 +295,16 @@ function defaultRunProcess(req: {
       stderr += chunk.toString('utf8');
     });
 
+    const cleanup = () => {
+      if (timer) clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      req.signal?.removeEventListener('abort', onAbort);
+    };
+
     child.on('error', err => {
       if (settled) return;
       settled = true;
-      if (timer) clearTimeout(timer);
-      req.signal?.removeEventListener('abort', onAbort);
+      cleanup();
       const code = (err as NodeJS.ErrnoException).code;
       if (code === 'ENOENT') {
         reject(new Error(`CLI_NOT_FOUND: "${req.binary}" was not found on PATH. Install it or set a custom binary path in Settings → General & Models.`));
@@ -283,8 +316,7 @@ function defaultRunProcess(req: {
     child.on('close', code => {
       if (settled) return;
       settled = true;
-      if (timer) clearTimeout(timer);
-      req.signal?.removeEventListener('abort', onAbort);
+      cleanup();
       if (req.onStdoutLine && lineBuf.trim()) {
         req.onStdoutLine(lineBuf);
       }
@@ -368,7 +400,7 @@ function parseCodexStreamLine(line: string): { delta?: string; finalText?: strin
 
 /**
  * Local CLI LanguageModel provider wrapping Claude Code CLI (`claude`) or
- * OpenAI Codex CLI (`codex`). Native CLI tools are disabled/read-only so
+ * OpenAI Codex CLI (`codex`). Native CLI tools are disabled/isolated so
  * Grantbound remains the sole authorization and execution boundary.
  */
 export class CliModel implements LanguageModel {
@@ -377,6 +409,7 @@ export class CliModel implements LanguageModel {
   readonly model?: string;
   private readonly cwd?: string;
   private readonly timeoutMs: number;
+  private readonly customRunner: boolean;
   private readonly runner: NonNullable<CliModelOptions['runner']>;
 
   constructor(options: CliModelOptions) {
@@ -388,13 +421,15 @@ export class CliModel implements LanguageModel {
     this.model = options.model?.trim() || undefined;
     this.cwd = options.cwd;
     this.timeoutMs = options.timeoutMs ?? 180_000;
-    this.runner = options.runner ?? (req => defaultRunProcess({ ...req, timeoutMs: this.timeoutMs }));
+    this.customRunner = Boolean(options.runner);
+    this.runner = options.runner ?? (req => defaultRunProcess({ ...req, provider: this.provider, timeoutMs: this.timeoutMs }));
   }
 
   private buildCommand(messages: ChatMessage[], tools: ToolSpec[]): { args: string[]; stdin: string } {
     const { system, prompt } = buildCliPrompt(messages, tools);
 
     if (this.provider === 'claude-cli') {
+      // Pass system instructions via stdin (never argv) to prevent ps disclosure and OS ARG_MAX / E2BIG failures.
       const args = [
         '-p',
         '--output-format',
@@ -408,14 +443,12 @@ export class CliModel implements LanguageModel {
       if (this.model) {
         args.push('--model', this.model);
       }
-      if (system) {
-        args.push('--append-system-prompt', system);
-      }
-      return { args, stdin: prompt };
+      const combined = system ? `<system_instructions>\n${system}\n</system_instructions>\n\n---\n\n${prompt}` : prompt;
+      return { args, stdin: combined };
     }
 
-    // codex-cli
-    const args = ['exec', '--json', '--skip-git-repo-check', '--sandbox', 'read-only'];
+    // codex-cli: run in an isolated empty temp directory with read-only sandbox so Codex cannot natively inspect workspace files
+    const args = ['exec', '--json', '--skip-git-repo-check', '--sandbox', 'read-only', '-c', 'sandbox_workspace_write.writable_roots=[]'];
     if (this.model) {
       args.push('--model', this.model);
     }
@@ -424,8 +457,8 @@ export class CliModel implements LanguageModel {
     return { args, stdin: combined };
   }
 
-  async complete(messages: ChatMessage[], tools: ToolSpec[]): Promise<AssistantTurn> {
-    return this.stream(messages, tools);
+  async complete(messages: ChatMessage[], tools: ToolSpec[], signal?: AbortSignal): Promise<AssistantTurn> {
+    return this.stream(messages, tools, signal ? { signal } : undefined);
   }
 
   async stream(messages: ChatMessage[], tools: ToolSpec[], options?: StreamOptions): Promise<AssistantTurn> {
@@ -455,14 +488,29 @@ export class CliModel implements LanguageModel {
       }
     };
 
-    const res = await this.runner({
-      binary: this.binary,
-      args,
-      stdin,
-      cwd: this.cwd,
-      signal: options?.signal,
-      onStdoutLine: handleLine,
-    });
+    // Isolate real Codex CLI executions into an empty scratch directory so native reads cannot bypass Grantbound
+    let isolatedDir: string | undefined;
+    let effectiveCwd = this.cwd;
+    if (this.provider === 'codex-cli' && !this.customRunner) {
+      isolatedDir = mkdtempSync(join(tmpdir(), 'gb-codex-iso-'));
+      effectiveCwd = isolatedDir;
+    }
+
+    let res: { stdout: string; stderr: string; exitCode: number };
+    try {
+      res = await this.runner({
+        binary: this.binary,
+        args,
+        stdin,
+        cwd: effectiveCwd,
+        signal: options?.signal,
+        onStdoutLine: handleLine,
+      });
+    } finally {
+      if (isolatedDir) {
+        try { rmSync(isolatedDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      }
+    }
 
     if (res.exitCode !== 0 && !finalText && !streamedText) {
       const detail = (res.stderr || res.stdout).trim().slice(0, 500);

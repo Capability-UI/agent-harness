@@ -90,7 +90,7 @@ export class AnthropicModel implements LanguageModel {
     for (const msg of messages) {
       if (msg.role === 'system') continue;
       if (msg.role === 'tool') {
-        pushBlocks('user', [{ type: 'tool_result', tool_use_id: msg.toolCallId ?? 'unknown', content: msg.content }]);
+        pushBlocks('user', [{ type: 'tool_result', tool_use_id: msg.toolCallId ?? 'unknown', content: msg.content || '(empty)' }]);
       } else if (msg.role === 'assistant') {
         const blocks: Array<Record<string, unknown>> = [];
         if (msg.content) blocks.push({ type: 'text', text: msg.content });
@@ -99,9 +99,10 @@ export class AnthropicModel implements LanguageModel {
           try { parsed = JSON.parse(tc.arguments); } catch { parsed = {}; }
           blocks.push({ type: 'tool_use', id: tc.id, name: codec.toWire(tc.name), input: parsed });
         }
-        pushBlocks('assistant', blocks.length ? blocks : [{ type: 'text', text: '' }]);
+        // Guard against Anthropic's 400 error on empty text blocks
+        pushBlocks('assistant', blocks.length ? blocks : [{ type: 'text', text: ' ' }]);
       } else {
-        pushBlocks('user', [{ type: 'text', text: msg.content }]);
+        pushBlocks('user', [{ type: 'text', text: msg.content || ' ' }]);
       }
     }
 
@@ -138,10 +139,22 @@ export class AnthropicModel implements LanguageModel {
     };
   }
 
-  private async fetchWithRetry(payload: string, signal?: AbortSignal): Promise<Response> {
+  private parseRetryAfterMs(headerValue: string | null): number | undefined {
+    if (!headerValue) return undefined;
+    const secs = Number(headerValue);
+    if (Number.isFinite(secs) && secs >= 0) return Math.min(secs * 1000, 30_000);
+    const dateMs = Date.parse(headerValue);
+    if (Number.isFinite(dateMs)) return Math.min(Math.max(0, dateMs - Date.now()), 30_000);
+    return undefined;
+  }
+
+  private async fetchWithRetry(payload: string, signal?: AbortSignal, timeoutMs = 120_000): Promise<Response> {
     let lastError: unknown;
     for (let attempt = 0; attempt < ANTHROPIC_MAX_ATTEMPTS; attempt++) {
       let res: Response;
+      const reqSignal = signal
+        ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
+        : AbortSignal.timeout(timeoutMs);
       try {
         res = await fetch(`${this.baseUrl}/v1/messages`, {
           method: 'POST',
@@ -151,7 +164,7 @@ export class AnthropicModel implements LanguageModel {
             'anthropic-version': '2023-06-01',
           },
           body: payload,
-          signal,
+          signal: reqSignal,
         });
       } catch (err) {
         if (signal?.aborted) throw err;
@@ -167,7 +180,8 @@ export class AnthropicModel implements LanguageModel {
         const error = new Error(`ANTHROPIC_HTTP_${res.status}: ${detail.slice(0, 500)}`);
         lastError = error;
         if (isRetryableAnthropicStatus(res.status) && attempt < ANTHROPIC_MAX_ATTEMPTS - 1) {
-          await sleepMs(150 * 2 ** attempt, signal);
+          const retryMs = this.parseRetryAfterMs(res.headers?.get?.('retry-after') ?? null) ?? (150 * 2 ** attempt);
+          await sleepMs(retryMs, signal);
           continue;
         }
         throw error;
@@ -177,11 +191,12 @@ export class AnthropicModel implements LanguageModel {
     throw lastError instanceof Error ? lastError : new Error('ANTHROPIC_HTTP_UNKNOWN: request failed');
   }
 
-  async complete(messages: ChatMessage[], tools: ToolSpec[]): Promise<AssistantTurn> {
+  async complete(messages: ChatMessage[], tools: ToolSpec[], signal?: AbortSignal): Promise<AssistantTurn> {
     const { codec, body } = this.buildBody(messages, tools, false);
-    const res = await this.fetchWithRetry(JSON.stringify(body));
+    const res = await this.fetchWithRetry(JSON.stringify(body), signal);
     const json = (await res.json()) as {
       content?: Array<{ type: string; text?: string; id?: string; name?: string; input?: unknown }>;
+      stop_reason?: string;
       usage?: {
         input_tokens?: number;
         output_tokens?: number;
@@ -208,7 +223,7 @@ export class AnthropicModel implements LanguageModel {
           cachedTokens: json.usage.cache_read_input_tokens ?? 0,
         }
       : undefined;
-    return { text: textParts.join(''), toolCalls, usage };
+    return { text: textParts.join(''), toolCalls, usage, stopReason: json.stop_reason };
   }
 
   async stream(messages: ChatMessage[], tools: ToolSpec[], options?: StreamOptions): Promise<AssistantTurn> {
@@ -222,8 +237,61 @@ export class AnthropicModel implements LanguageModel {
     const decoder = new TextDecoder();
     let buffer = '';
     let text = '';
+    let stopReason: string | undefined;
     const toolAcc = new Map<number, { id: string; name: string; json: string }>();
     const usage: TokenUsage = { inputTokens: 0, outputTokens: 0, cachedTokens: 0 };
+
+    const processLine = (rawLine: string) => {
+      const line = rawLine.trim();
+      if (!line.startsWith('data:')) return;
+      const payload = line.slice(5).trim();
+      if (!payload || payload === '[DONE]') return;
+      let ev: Record<string, unknown>;
+      try { ev = JSON.parse(payload) as Record<string, unknown>; } catch { return; }
+      const type = String(ev.type ?? '');
+      if (type === 'error') {
+        const errObj = ev.error as { type?: string; message?: string } | undefined;
+        throw new Error(`ANTHROPIC_STREAM_ERROR:${errObj?.type ?? 'unknown'}: ${errObj?.message ?? payload.slice(0, 300)}`);
+      }
+      if (type === 'message_start') {
+        const u = (
+          ev.message as {
+            usage?: {
+              input_tokens?: number;
+              cache_read_input_tokens?: number;
+              cache_creation_input_tokens?: number;
+            };
+          } | undefined
+        )?.usage;
+        if (u) {
+          usage.inputTokens += (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0);
+          usage.cachedTokens = (usage.cachedTokens ?? 0) + (u.cache_read_input_tokens ?? 0);
+        }
+      } else if (type === 'message_delta') {
+        const delta = ev.delta as { stop_reason?: string } | undefined;
+        if (delta?.stop_reason) stopReason = delta.stop_reason;
+        const u = ev.usage as { output_tokens?: number } | undefined;
+        if (u?.output_tokens) usage.outputTokens += u.output_tokens;
+      } else if (type === 'content_block_start') {
+        const idx = Number(ev.index ?? 0);
+        const block = ev.content_block as { type?: string; id?: string; name?: string } | undefined;
+        if (block?.type === 'tool_use') {
+          toolAcc.set(idx, { id: block.id ?? `tool_${idx}`, name: codec.fromWire(block.name ?? ''), json: '' });
+        }
+      } else if (type === 'content_block_delta') {
+        const idx = Number(ev.index ?? 0);
+        const delta = ev.delta as { type?: string; text?: string; thinking?: string; partial_json?: string } | undefined;
+        if (delta?.type === 'text_delta' && delta.text) {
+          text += delta.text;
+          options?.onTextDelta?.(delta.text);
+        } else if (delta?.type === 'thinking_delta' && delta.thinking) {
+          options?.onReasoningDelta?.(delta.thinking);
+        } else if (delta?.type === 'input_json_delta' && delta.partial_json) {
+          const entry = toolAcc.get(idx);
+          if (entry) entry.json += delta.partial_json;
+        }
+      }
+    };
 
     while (true) {
       const { value, done } = await reader.read();
@@ -231,57 +299,17 @@ export class AnthropicModel implements LanguageModel {
       buffer += decoder.decode(value, { stream: true });
       const lines = buffer.split('\n');
       buffer = lines.pop() ?? '';
-      for (const rawLine of lines) {
-        const line = rawLine.trim();
-        if (!line.startsWith('data:')) continue;
-        const payload = line.slice(5).trim();
-        if (!payload || payload === '[DONE]') continue;
-        let ev: Record<string, unknown>;
-        try { ev = JSON.parse(payload) as Record<string, unknown>; } catch { continue; }
-        const type = String(ev.type ?? '');
-        if (type === 'message_start') {
-          const u = (
-            ev.message as {
-              usage?: {
-                input_tokens?: number;
-                cache_read_input_tokens?: number;
-                cache_creation_input_tokens?: number;
-              };
-            } | undefined
-          )?.usage;
-          if (u) {
-            usage.inputTokens += (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0);
-            usage.cachedTokens = (usage.cachedTokens ?? 0) + (u.cache_read_input_tokens ?? 0);
-          }
-        } else if (type === 'message_delta') {
-          const u = ev.usage as { output_tokens?: number } | undefined;
-          if (u?.output_tokens) usage.outputTokens += u.output_tokens;
-        } else if (type === 'content_block_start') {
-          const idx = Number(ev.index ?? 0);
-          const block = ev.content_block as { type?: string; id?: string; name?: string } | undefined;
-          if (block?.type === 'tool_use') {
-            toolAcc.set(idx, { id: block.id ?? `tool_${idx}`, name: codec.fromWire(block.name ?? ''), json: '' });
-          }
-        } else if (type === 'content_block_delta') {
-          const idx = Number(ev.index ?? 0);
-          const delta = ev.delta as { type?: string; text?: string; thinking?: string; partial_json?: string } | undefined;
-          if (delta?.type === 'text_delta' && delta.text) {
-            text += delta.text;
-            options?.onTextDelta?.(delta.text);
-          } else if (delta?.type === 'thinking_delta' && delta.thinking) {
-            options?.onReasoningDelta?.(delta.thinking);
-          } else if (delta?.type === 'input_json_delta' && delta.partial_json) {
-            const entry = toolAcc.get(idx);
-            if (entry) entry.json += delta.partial_json;
-          }
-        }
-      }
+      for (const rawLine of lines) processLine(rawLine);
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      for (const rawLine of buffer.split('\n')) processLine(rawLine);
     }
 
     const toolCalls: ToolCall[] = [...toolAcc.entries()]
       .sort(([a], [b]) => a - b)
       .map(([, entry]) => ({ id: entry.id, name: entry.name, arguments: entry.json || '{}' }));
 
-    return { text, toolCalls, usage };
+    return { text, toolCalls, usage, stopReason };
   }
 }

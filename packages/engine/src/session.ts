@@ -4,11 +4,15 @@ import { HARNESS_DIR, SESSIONS_DIR } from './constants.js';
 import { CODER_SUBJECT_ID, type GrantboundStore } from './grantbound-store.js';
 import type { Workspace } from './workspace.js';
 
+import type { ToolCall } from './context.js';
+import type { TokenUsage } from './provider.js';
+
 export type SessionEvent =
   | { kind: 'user'; at: string; text: string }
-  | { kind: 'assistant'; at: string; text: string }
-  | { kind: 'tool'; at: string; name: string; input: unknown; observation: string; receiptId: string; status: string }
-  | { kind: 'denied'; at: string; name: string; reason: string }
+  | { kind: 'assistant'; at: string; text: string; toolCalls?: ToolCall[]; usage?: TokenUsage }
+  | { kind: 'tool'; at: string; name: string; input: unknown; observation: string; receiptId: string; status: string; toolCallId?: string }
+  | { kind: 'denied'; at: string; name: string; reason: string; toolCallId?: string }
+  | { kind: 'compaction'; at: string; droppedCount: number; estimatedTokens: number; summary: string }
   | { kind: 'stop'; at: string; reason: string };
 
 export function describeSessionEvent(event: SessionEvent): string {
@@ -21,6 +25,8 @@ export function describeSessionEvent(event: SessionEvent): string {
       return `tool ${event.name} ${event.status}`;
     case 'denied':
       return `denied ${event.name}: ${event.reason}`;
+    case 'compaction':
+      return `compaction: folded ${event.droppedCount} messages (~${event.estimatedTokens} tokens)`;
     case 'stop':
       return `stop: ${event.reason}`;
     default: {

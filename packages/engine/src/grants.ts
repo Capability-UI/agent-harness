@@ -26,6 +26,9 @@ export const EXTERNAL_INPUT_GUARDED_CAPABILITIES = [
   'workspace.edit',
   'workspace.revert',
   'harness.subagent.run',
+  'harness.memory.append_progress',
+  'harness.memory.write_json',
+  'harness.view.emit',
 ] as const;
 
 /** Regex denying shell chaining/substitution/redirection/newline metacharacters in allowlisted commands. */
@@ -49,6 +52,20 @@ export function safePathPrefixConditions(prefix: string): DeclarativeCondition[]
     conditions.inputPrefix('path', prefix),
     { field: 'input.path', op: 'regex', value: SAFE_RELATIVE_PATH_REGEX },
   ];
+}
+
+/** Register a Priority-50 system external-input guardrail for a capability (including mounted MCP tools). */
+export function installExternalInputGuardrailForCapability(grantbound: Grantbound, capabilityId: string): void {
+  grantbound.policy.registerSystemPolicy({
+    id: `external-input-guard-${capabilityId}`,
+    effect: 'escalate',
+    principal: { type: 'agent' },
+    operation: 'execute',
+    resource: { id: capabilityId },
+    conditions: [conditions.provenancePresent('untrusted_external')],
+    obligations: [requireHumanReview()],
+    priority: 50,
+  });
 }
 
 /** Grant a subject discover/inspect/execute/delegate allow policies for a set of
@@ -81,18 +98,21 @@ export function installDefaultResourcePolicies(grantbound: Grantbound, coderId: 
   // Main coder: discover/inspect/read/delegate on workspace artifacts, skills, subagents, views, and all memory/sessions
   const coderPatterns = ['artifact:file:**', 'memory:*', 'session:*', 'skill:*', 'subagent:*', 'view:*'];
   for (const pattern of coderPatterns) {
+    const ops: Operation[] = pattern === 'subagent:*'
+      ? ['discover', 'inspect', 'read', 'execute', 'delegate']
+      : ['discover', 'inspect', 'read', 'delegate'];
     grantbound.policy.replace({
       id: `${coderId}-res-${pattern}`,
       effect: 'allow',
       principal: { id: coderId },
-      operation: ['discover', 'inspect', 'read', 'delegate'],
+      operation: ops,
       resource: { id: pattern },
       priority: 10,
     });
   }
 
-  // Human owner: full discover/inspect/read/execute/delegate on everything
-  grantbound.policy.replace({
+  // Human owner: full discover/inspect/read/execute/delegate on everything (system policy above maxCustomPolicyPriority)
+  grantbound.policy.registerSystemPolicy({
     id: `${humanId}-owner-all`,
     effect: 'allow',
     principal: { id: humanId },
@@ -103,18 +123,9 @@ export function installDefaultResourcePolicies(grantbound: Grantbound, coderId: 
 
   // Information-flow external-input guardrail (`effect: 'escalate'`): if session context carries
   // untrusted external provenance, require explicit human_review before running shell, exec, file
-  // mutations, or spawning subagents for ANY already-permitted agent — without ever granting
-  // access to agents (such as read-only subagents) that lack an allow policy.
+  // mutations, memory/view writes, mounted MCP tools, or spawning subagents for ANY already-permitted agent.
   for (const capId of EXTERNAL_INPUT_GUARDED_CAPABILITIES) {
-    grantbound.policy.guardrail({
-      id: `external-input-guard-${capId}`,
-      principal: { type: 'agent' },
-      operation: 'execute',
-      resource: { id: capId },
-      conditions: [conditions.provenancePresent('untrusted_external')],
-      obligations: [requireHumanReview()],
-      priority: 50,
-    });
+    installExternalInputGuardrailForCapability(grantbound, capId);
   }
 }
 

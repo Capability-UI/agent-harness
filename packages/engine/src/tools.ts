@@ -1,14 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { join, relative, sep } from 'node:path';
+import { basename, join, relative } from 'node:path';
 import './sqlite-warning.js';
 import {
   defineCapability,
+  subject as makeSubject,
   type Capability,
   type ExecutionContext,
   type UiHints,
 } from '@grantbound/core';
-import { FEATURE_LIST_FILE, HARNESS_DIR, MEMORY_FILE, PROGRESS_FILE } from './constants.js';
+import { ARTIFACTS_DIR, FEATURE_LIST_FILE, HARNESS_DIR, MEMORY_FILE, PROGRESS_FILE } from './constants.js';
 import { CODER_SUBJECT_ID, type GrantboundStore } from './grantbound-store.js';
 import { globWorkspace, grepWorkspace, formatBashObservation } from './fs-tools.js';
 import { loadHarnessState } from './harness-state.js';
@@ -21,7 +22,13 @@ import type { Workspace } from './workspace.js';
 const FORBIDDEN_VIEW_ACTION_CAPABILITIES = new Set<string>([
   'workspace.bash',
   'workspace.exec',
+  'workspace.write',
+  'workspace.edit',
+  'workspace.revert',
+  'harness.subagent.run',
 ]);
+
+const SAFE_ARTIFACT_NAME_RE = /^[a-zA-Z0-9._-]+\.txt$/;
 
 function isHarnessControlPath(workspace: Workspace, absPath: string): boolean {
   const rel = relative(workspace.root, absPath).replace(/\\/g, '/');
@@ -39,6 +46,28 @@ function assertNotHarnessControlPath(workspace: Workspace, relPath: string): str
 
 function actingSubject(context: ExecutionContext): string {
   return context.actorId ?? CODER_SUBJECT_ID;
+}
+
+async function assertResourceNotDenied(
+  runtime: HarnessRuntime | undefined,
+  context: ExecutionContext,
+  resourceId: string,
+  operation: 'read' | 'execute' = 'read',
+): Promise<void> {
+  const gb = runtime?.grantbound;
+  if (!gb) return;
+  const res = gb.getResource(resourceId);
+  if (!res) return;
+  const actorId = actingSubject(context);
+  const dec = await gb.authorize({
+    subject: makeSubject(actorId, {}, true),
+    operation,
+    resource: res,
+    context: { purpose: context.purpose ?? 'coding', channel: context.channel },
+  });
+  if (dec.effect !== 'allow' && (dec.reasonCode === 'EXPLICIT_DENY' || actorId === CODER_SUBJECT_ID)) {
+    throw new Error(`GB_NOT_AUTHORIZED:${dec.reasonCode}:${resourceId}`);
+  }
 }
 
 function asRecord(input: unknown): Record<string, unknown> {
@@ -94,6 +123,7 @@ export function codingCapabilities(workspace: Workspace, store?: GrantboundStore
         if (isHarnessControlPath(workspace, real)) {
           throw new Error('HARNESS_INTERNAL_PATH_DENIED: use dedicated harness.* capabilities instead of direct .harness/ file access');
         }
+        await assertResourceNotDenied(runtime, context, artifactResourceId(path), 'read');
         const content = await workspace.readText(path);
         if (runtime?.grantbound) {
           registerFileArtifact(runtime.grantbound, workspace, path, { owner: actingSubject(context), content });
@@ -187,7 +217,7 @@ export function codingCapabilities(workspace: Workspace, store?: GrantboundStore
           receiptId: { type: 'string', description: 'Receipt ID or request ID of the edit/write to undo.' },
         },
       },
-      handler: async (input: unknown) => {
+      handler: async (input: unknown, context: ExecutionContext) => {
         if (!runtime?.checkpoints) throw new Error('CHECKPOINTS_NOT_ENABLED');
         const rec = asRecord(input);
         const receiptId = str(rec, 'receiptId');
@@ -198,14 +228,25 @@ export function codingCapabilities(workspace: Workspace, store?: GrantboundStore
         if (cp) {
           assertNotHarnessControlPath(workspace, cp.path);
         }
+        let reverted: { reverted: boolean; path: string; action: 'restored' | 'deleted' };
         try {
-          return await runtime.checkpoints.revert(workspace, receiptId);
+          reverted = await runtime.checkpoints.revert(workspace, receiptId);
         } catch (err) {
           if (fallbackRequestId && fallbackRequestId !== receiptId) {
-            return runtime.checkpoints.revert(workspace, fallbackRequestId);
+            reverted = await runtime.checkpoints.revert(workspace, fallbackRequestId);
+          } else {
+            throw err;
           }
-          throw err;
         }
+        if (runtime?.grantbound && reverted.path) {
+          if (reverted.action === 'deleted') {
+            runtime.grantbound.unregister(artifactResourceId(reverted.path));
+          } else {
+            const restoredContent = await workspace.readText(reverted.path).catch(() => '');
+            registerFileArtifact(runtime.grantbound, workspace, reverted.path, { owner: actingSubject(context), content: restoredContent });
+          }
+        }
+        return reverted;
       },
     }),
     capabilityBase('workspace.glob', {
@@ -240,7 +281,11 @@ export function codingCapabilities(workspace: Workspace, store?: GrantboundStore
       },
       handler: async (input: unknown, context: ExecutionContext) => {
         const rec = asRecord(input);
-        const hits = await grepWorkspace(workspace, str(rec, 'pattern'), str(rec, 'path') || undefined);
+        const searchPath = str(rec, 'path') || undefined;
+        if (searchPath) {
+          assertNotHarnessControlPath(workspace, searchPath);
+        }
+        const hits = await grepWorkspace(workspace, str(rec, 'pattern'), searchPath);
         const text = hits.join('\n');
         return { hits: await capObservationSync(text, workspace, `grep-${context.requestId}`) };
       },
@@ -268,7 +313,7 @@ export function codingCapabilities(workspace: Workspace, store?: GrantboundStore
           redactMaxLen: runtime?.secrets?.maxSecretLength(),
           signal: context.signal,
           onProgress: context.onProgress,
-          osSandbox: runtime?.osSandbox ?? 'off',
+          osSandbox: runtime?.osSandbox ?? 'auto',
         });
         const observation = await formatBashObservation(workspace, result, `bash-${context.requestId}`);
         return { ...result, observation };
@@ -297,6 +342,7 @@ export function codingCapabilities(workspace: Workspace, store?: GrantboundStore
         if (isHarnessControlPath(workspace, abs)) {
           throw new Error('HARNESS_INTERNAL_PATH_DENIED: cannot execute files inside .harness/');
         }
+        await assertResourceNotDenied(runtime, context, artifactResourceId(relPath), 'read');
         const runner = str(rec, 'runner') || (relPath.endsWith('.py') ? 'python3' : relPath.endsWith('.sh') ? 'bash' : 'node');
         if (!['node', 'python3', 'bash'].includes(runner)) {
           throw new Error(`INVALID_RUNNER:${runner}`);
@@ -321,6 +367,45 @@ export function codingCapabilities(workspace: Workspace, store?: GrantboundStore
         });
         const observation = await formatBashObservation(workspace, result, `exec-${context.requestId}`);
         return { ...result, artifactId: artifactResourceId(relPath), observation };
+      },
+    }),
+    capabilityBase('harness.artifact.read', {
+      description: 'Read a slice of a truncated observation artifact stored under .harness/artifacts/*.txt.',
+      risk: 'low',
+      sideEffects: [],
+      reversibility: 'reversible',
+      uiHints: { label: 'Read Observation Artifact', group: 'harness', previewFormat: 'markdown' },
+      inputSchema: {
+        type: 'object',
+        required: ['name'],
+        properties: {
+          name: { type: 'string', description: 'Artifact filename (e.g. "read-123.txt" or ".harness/artifacts/read-123.txt").' },
+          offset: { type: 'number', description: 'Optional character offset (default 0).' },
+          limit: { type: 'number', description: 'Optional character limit (default 12000, max 32000).' },
+        },
+      },
+      handler: async (input: unknown) => {
+        const rec = asRecord(input);
+        const rawName = str(rec, 'name').trim().replace(/\\/g, '/');
+        const cleaned = rawName.startsWith(`${HARNESS_DIR}/${ARTIFACTS_DIR}/`)
+          ? rawName.slice(`${HARNESS_DIR}/${ARTIFACTS_DIR}/`.length)
+          : rawName;
+        if (!cleaned || cleaned.includes('/') || cleaned.includes('..') || !SAFE_ARTIFACT_NAME_RE.test(cleaned) || basename(cleaned) !== cleaned) {
+          throw new Error('INVALID_ARTIFACT_NAME');
+        }
+        const safePath = await workspace.resolveExisting(join(HARNESS_DIR, ARTIFACTS_DIR, cleaned));
+        const content = await readFile(safePath, 'utf8');
+        const offset = typeof rec.offset === 'number' && Number.isFinite(rec.offset) && rec.offset >= 0 ? Math.floor(rec.offset) : 0;
+        const limit = typeof rec.limit === 'number' && Number.isFinite(rec.limit) && rec.limit > 0
+          ? Math.min(Math.floor(rec.limit), 32_000)
+          : 12_000;
+        return {
+          name: cleaned,
+          totalChars: content.length,
+          offset,
+          content: content.slice(offset, offset + limit),
+          hasMore: offset + limit < content.length,
+        };
       },
     }),
     capabilityBase('harness.memory.read', {
@@ -391,6 +476,7 @@ export function codingCapabilities(workspace: Workspace, store?: GrantboundStore
       },
       handler: async (input: unknown, context: ExecutionContext) => {
         const name = str(asRecord(input), 'name');
+        await assertResourceNotDenied(runtime, context, `skill:${name}`, 'read');
         const state = await loadHarnessState(workspace);
         const skill = state.skills.find(item => item.name === name);
         if (!skill) throw new Error('SKILL_NOT_FOUND');
@@ -409,7 +495,11 @@ export function codingCapabilities(workspace: Workspace, store?: GrantboundStore
       handler: async () => {
         const path = join(HARNESS_DIR, FEATURE_LIST_FILE);
         const raw = await workspace.readText(path).catch(() => '[]');
-        return { path, value: JSON.parse(raw) as unknown };
+        try {
+          return { path, value: JSON.parse(raw) as unknown };
+        } catch {
+          return { path, value: [], error: 'INVALID_FEATURES_JSON' };
+        }
       },
     }),
     capabilityBase('harness.view.emit', {
@@ -438,6 +528,10 @@ export function codingCapabilities(workspace: Workspace, store?: GrantboundStore
             const capId = typeof act?.capabilityId === 'string' ? act.capabilityId.trim() : '';
             if (FORBIDDEN_VIEW_ACTION_CAPABILITIES.has(capId)) {
               throw new Error(`VIEW_ACTION_FORBIDDEN_CAPABILITY:${capId} cannot be bound to generative view buttons`);
+            }
+            const targetCap = runtime?.grantbound?.listCapabilities().find(c => c.id === capId);
+            if (targetCap && (targetCap.risk === 'high' || targetCap.risk === 'critical')) {
+              throw new Error(`VIEW_ACTION_FORBIDDEN_CAPABILITY:${capId} (${targetCap.risk} risk) cannot be bound to generative view buttons`);
             }
           }
         }

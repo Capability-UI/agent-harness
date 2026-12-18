@@ -86,9 +86,54 @@ export async function globWorkspace(workspace: Workspace, pattern: string): Prom
   return hits;
 }
 
+function isSafeGrepRegex(pattern: string): boolean {
+  if (pattern.length > MAX_PATTERN_LENGTH) return false;
+  // Reject backreferences, nested quantifiers, and huge repetition bounds
+  if (/\\[1-9]/.test(pattern)) return false;
+  if (/\{(\d+)(?:,(\d*))?\}/.test(pattern)) {
+    for (const m of pattern.matchAll(/\{(\d+)(?:,(\d*))?\}/g)) {
+      const lo = Number(m[1]);
+      const hi = m[2] ? Number(m[2]) : lo;
+      if (lo > 1000 || hi > 1000) return false;
+    }
+  }
+  let depth = 0;
+  const groupHasQuantifier: boolean[] = [];
+  let inClass = false;
+  let prevQuant = false;
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]!;
+    if (ch === '\\') { i++; prevQuant = false; continue; }
+    if (inClass) { if (ch === ']') inClass = false; continue; }
+    if (ch === '[') { inClass = true; prevQuant = false; continue; }
+    if (ch === '(') { depth++; groupHasQuantifier.push(false); prevQuant = false; continue; }
+    if (ch === ')') {
+      const hadInnerQuant = groupHasQuantifier.pop() ?? false;
+      depth = Math.max(0, depth - 1);
+      const next = pattern[i + 1];
+      if (hadInnerQuant && (next === '*' || next === '+' || next === '{')) return false;
+      if (hadInnerQuant && groupHasQuantifier.length > 0) groupHasQuantifier[groupHasQuantifier.length - 1] = true;
+      prevQuant = false;
+      continue;
+    }
+    if (ch === '*' || ch === '+' || ch === '{') {
+      if (prevQuant) return false;
+      prevQuant = true;
+      if (groupHasQuantifier.length > 0) groupHasQuantifier[groupHasQuantifier.length - 1] = true;
+      continue;
+    }
+    if (ch === '?') continue;
+    prevQuant = false;
+  }
+  return true;
+}
+
 export async function grepWorkspace(workspace: Workspace, pattern: string, pathPrefix?: string): Promise<string[]> {
   if (pattern.length > MAX_PATTERN_LENGTH) {
     throw new Error(`GREP_PATTERN_TOO_LONG: max ${MAX_PATTERN_LENGTH} chars`);
+  }
+  if (!isSafeGrepRegex(pattern)) {
+    throw new Error('UNSAFE_GREP_PATTERN');
   }
   let regex: RegExp;
   try {
@@ -97,6 +142,9 @@ export async function grepWorkspace(workspace: Workspace, pattern: string, pathP
     throw new Error('INVALID_GREP_PATTERN');
   }
   const normalizedPrefix = pathPrefix?.replace(/\\/g, '/').replace(/^\.\//, '');
+  if (normalizedPrefix && (normalizedPrefix === '.harness' || normalizedPrefix.startsWith('.harness/'))) {
+    throw new Error('HARNESS_INTERNAL_PATH_DENIED: cannot grep inside .harness/');
+  }
   let files: string[];
   if (normalizedPrefix) {
     // Fast path: if pathPrefix resolves to a specific directory or file inside workspace, walk only that subtree
@@ -107,6 +155,10 @@ export async function grepWorkspace(workspace: Workspace, pattern: string, pathP
       prefixAbs = undefined;
     }
     if (prefixAbs) {
+      const relPrefix = relative(workspace.root, prefixAbs).replace(/\\/g, '/');
+      if (relPrefix === '.harness' || relPrefix.startsWith('.harness/')) {
+        throw new Error('HARNESS_INTERNAL_PATH_DENIED: cannot grep inside .harness/');
+      }
       const info = await lstat(prefixAbs).catch(() => undefined);
       if (info && !info.isSymbolicLink() && info.isFile()) {
         files = [prefixAbs];
@@ -125,6 +177,7 @@ export async function grepWorkspace(workspace: Workspace, pattern: string, pathP
   const lines: string[] = [];
   for (const abs of files) {
     const rel = relative(workspace.root, abs).replace(/\\/g, '/');
+    if (rel === '.harness' || rel.startsWith('.harness/')) continue;
     if (normalizedPrefix && !rel.startsWith(normalizedPrefix)) continue;
     const info = await lstat(abs).catch(() => undefined);
     if (!info || info.size > MAX_GREP_FILE_BYTES) continue;

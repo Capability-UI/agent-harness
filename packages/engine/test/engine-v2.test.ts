@@ -37,7 +37,10 @@ test('compactMessages preserves prefix (system + goal) and folds middle turns ab
   assert.equal(res.messages[0]?.content, 'SYS');
   assert.equal(res.messages[1]?.content, 'GOAL');
   assert.match(res.messages[2]?.content ?? '', /Compacted history/);
-  assert.equal(res.messages.length, 7); // 2 head + 1 fold + 4 tail
+  assert.ok(res.messages.length >= 6 && res.messages.length <= 7);
+  for (let i = 1; i < res.messages.length; i++) {
+    assert.notEqual(res.messages[i - 1]?.role, res.messages[i]?.role, 'compaction must preserve role alternation');
+  }
 });
 
 test('stop-hook blocks premature model_halt and preTool blocks dangerous bash', async () => {

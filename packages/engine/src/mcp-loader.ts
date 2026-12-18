@@ -9,7 +9,7 @@ import {
   type MountedRemote,
 } from '@grantbound/core';
 import { HARNESS_DIR } from './constants.js';
-import { allowCapabilitiesFor } from './grants.js';
+import { allowCapabilitiesFor, installExternalInputGuardrailForCapability } from './grants.js';
 import { SecretManager } from './secrets.js';
 import type { Workspace } from './workspace.js';
 
@@ -48,13 +48,14 @@ export async function writeMcpConfigFile(workspace: Workspace, config: McpConfig
 }
 
 /** Create an HTTP JSON-RPC MCPClient for an external streamable-HTTP MCP server. */
-export function createHttpMcpClient(url: string, headers: Record<string, string> = {}): MCPClient {
+export function createHttpMcpClient(url: string, headers: Record<string, string> = {}, timeoutMs = 30_000): MCPClient {
   return new MCPClient({
     async send(request: MCPRequest): Promise<MCPResponse> {
       const res = await fetch(url, {
         method: 'POST',
         headers: { 'content-type': 'application/json', ...headers },
         body: JSON.stringify(request),
+        signal: AbortSignal.timeout(timeoutMs),
       });
       if (!res.ok) {
         return { jsonrpc: '2.0', id: request.id, error: { code: -32000, message: `HTTP ${res.status}` } };
@@ -64,7 +65,7 @@ export function createHttpMcpClient(url: string, headers: Record<string, string>
   });
 }
 
-/** Mount a single external MCP server onto Grantbound, applying secret interpolation and allow-list grants. */
+/** Mount a single external MCP server onto Grantbound, applying secret interpolation, Priority-50 guardrails, and allow-list grants. */
 export async function mountSingleMcpServer(
   namespace: string,
   cfg: McpServerConfig,
@@ -83,9 +84,15 @@ export async function mountSingleMcpServer(
     namespace,
     defaultConfirmation: cfg.defaultConfirmation ?? 'explicit',
   });
+  for (const cap of mounted.capabilities) {
+    installExternalInputGuardrailForCapability(grantbound, cap.id);
+  }
   if (cfg.allow && cfg.allow.length > 0) {
     const ids = cfg.allow.map(name => (name.startsWith(`${namespace}.`) ? name : `${namespace}.${name}`));
     allowCapabilitiesFor(grantbound, subjectId, ids);
+    for (const id of ids) {
+      installExternalInputGuardrailForCapability(grantbound, id);
+    }
   }
   return mounted;
 }

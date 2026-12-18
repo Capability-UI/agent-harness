@@ -1,9 +1,11 @@
 import {
   defineCapability,
+  subject as makeSubject,
   type Capability,
   type ExecutionContext,
 } from '@grantbound/core';
 import { DEFAULT_MAX_TURNS } from './constants.js';
+import { CODER_SUBJECT_ID } from './grantbound-store.js';
 import { lookupActiveApprovalCallback } from './loop.js';
 import { createModel } from './provider.js';
 import type { HarnessRuntime } from './runtime.js';
@@ -59,6 +61,26 @@ export function subagentRunCapability(workspace: Workspace, runtime: HarnessRunt
       const maxTurns = typeof maxTurnsRaw === 'number' && Number.isFinite(maxTurnsRaw) ? maxTurnsRaw : 20;
       const rawSessionId = (context as Record<string, unknown>).sessionId;
       const ctxSessionId = typeof rawSessionId === 'string' ? rawSessionId : undefined;
+      const actorId = context.actorId ?? CODER_SUBJECT_ID;
+      const parentSubject = makeSubject(
+        actorId,
+        { role: actorId === CODER_SUBJECT_ID ? 'coder' : 'subagent', workspaceId: workspace.root },
+        true,
+      );
+      const subResourceId = `subagent:${name.trim()}`;
+      const subResource = grantbound.getResource(subResourceId);
+      if (subResource) {
+        const subAuth = await grantbound.authorize({
+          subject: parentSubject,
+          operation: 'execute',
+          resource: subResource,
+          purpose: context.purpose ?? 'coding',
+          context: { channel: context.channel, workspace: workspace.root, provenance: context.provenance },
+        });
+        if (subAuth.effect !== 'allow') {
+          throw new Error(`GB_NOT_AUTHORIZED:${subAuth.reasonCode}:${subResourceId}`);
+        }
+      }
       const parentApprovalCb = lookupActiveApprovalCallback(grantbound, ctxSessionId);
       const result = await runNamedSubagent({
         workspace,
@@ -66,6 +88,7 @@ export function subagentRunCapability(workspace: Workspace, runtime: HarnessRunt
         goal,
         grantbound,
         model,
+        parentSubject,
         store: runtime.store,
         secrets: runtime.secrets,
         maxTurns,

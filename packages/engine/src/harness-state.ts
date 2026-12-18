@@ -134,8 +134,9 @@ export async function loadHarnessState(
   const root = workspace.join(HARNESS_DIR);
   const repoSkills = await listMarkdownEntries(workspace, workspace.join('skills'));
   const harnessSkills = await listMarkdownEntries(workspace, join(root, SKILLS_DIR));
-  const fileProgress = await readOptional(workspace, join(root, PROGRESS_FILE));
-  const fileMemory = await parseJsonFile(workspace, join(root, MEMORY_FILE));
+  const isSubagent = typeof subject === 'string' && subject.startsWith('agent:sub:');
+  const fileProgress = isSubagent ? '' : await readOptional(workspace, join(root, PROGRESS_FILE));
+  const fileMemory = isSubagent ? {} : await parseJsonFile(workspace, join(root, MEMORY_FILE));
   let progress = fileProgress;
   let memory = fileMemory;
   if (store && subject) {
