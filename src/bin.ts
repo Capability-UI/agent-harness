@@ -23,7 +23,7 @@ import {
 import { HarnessSessionController, startHarnessServer } from '@grantbound/harness-server';
 import { runHarnessTui } from '@grantbound/harness-tui';
 
-const CLI_VERSION = '0.3.5';
+const CLI_VERSION = '0.3.6';
 const QUIET_FLAG = '--no-warnings=ExperimentalWarning';
 const isSeaRuntime = process.env.GRANTBOUND_SEA === '1';
 const hasQuietFlag = isSeaRuntime || process.execArgv.includes(QUIET_FLAG);

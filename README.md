@@ -10,7 +10,7 @@ The future of software is a permissions table, because agents, not humans, will 
 
 As your product evolves, your background data structures will grow and change on your terms, while the permissions governing that data must expand across every permutation of roles, delegations, business rules, and regulations like HIPAA. Grantbound scopes that permission structure into your software and database in one consistent, expansible way. You focus on the goal of the system, the business rules, the business logic, and the database structures. Then you hand the permission structure to Grantbound so traditional UIs, generative UIs, APIs, MCP servers, and agentic surfaces can all be built off it simply, consistently, and with full control over every surface.
 
-Grantbound Agent Harness (`v0.3.5`) proves this model end-to-end: every file read, write, edit, shell execution, memory entry, session log, external MCP tool, subagent delegation, generative UI card, and secret handle runs through Grantbound's deny-by-default policy engine, cryptographically bound confirmations, and durable reversible receipts.
+Grantbound Agent Harness (`v0.3.6`) proves this model end-to-end: every file read, write, edit, shell execution, memory entry, session log, external MCP tool, subagent delegation, generative UI card, and secret handle runs through Grantbound's deny-by-default policy engine, cryptographically bound confirmations, and durable reversible receipts.
 
 - **Installable Studio App (Apple-Notarized macOS Desktop + Windows/Linux + PWA)**: Warm Dark & Warm Parchment Light themes, live project switcher (**Open Folder**, **New Project** with optional `git init`, Recent Projects), per-chat approval modes, editable Allowlist rules, Policy Catalog with one-click restore, Connectors & Memories UI, and one-click **Undo** checkpoints.
 - **Installable CLI (`grantbound` / `gb`)**: Standalone Node 22 SEA binaries (zero Node.js required), interactive Ink TUI, one-shot headless mode (`-p`), configuration (`login`, `config`, `doctor`), encrypted secret vault (`secret`, `var`), and background daemon (`launchd` / `systemd`).
@@ -50,7 +50,7 @@ Grantbound Agent Harness (`v0.3.5`) proves this model end-to-end: every file rea
 
 ### Prebuilt Installers (Recommended — No Node.js Required)
 
-- **Download Desktop & CLI releases**: [grantbound.com/download](https://grantbound.com/download/) or [GitHub Releases (`v0.3.5`)](https://github.com/Grantbound/agent-harness/releases/latest)
+- **Download Desktop & CLI releases**: [grantbound.com/download](https://grantbound.com/download/) or [GitHub Releases (`v0.3.6`)](https://github.com/Grantbound/agent-harness/releases/latest)
 - **macOS Studio Desktop (Apple-signed & notarized `.dmg`)**:
   ```bash
   curl -fsSL https://grantbound.com/install-desktop.sh | sh
@@ -296,7 +296,7 @@ All routes enforce exact-port `Host` and CORS `Origin` validation, strict `Conte
 
 | Path | Package / Role |
 |---|---|
-| `src/bin.ts` | Unified `grantbound` / `gb` / `harness` CLI entry point (`v0.3.5`) |
+| `src/bin.ts` | Unified `grantbound` / `gb` / `harness` CLI entry point (`v0.3.6`) |
 | `packages/engine` | `@grantbound/harness-engine`: `@grantbound/core` v0.5.0 wiring, tools, jail, sandbox, `SecretManager`, ReAct loop, prompt caching, parallel read-only tools, compaction, checkpoints, SQLite store, providers, local voice installer, subagents, MCP loader, user config/doctor/daemon |
 | `packages/server` | `@grantbound/harness-server`: Transport-agnostic `HarnessSessionController` + hardened HTTP/SSE/MCP/static GUI server (ETag/gzip caching, workspace switching) |
 | `packages/tui` | `@grantbound/harness-tui`: Interactive Ink terminal UI |
